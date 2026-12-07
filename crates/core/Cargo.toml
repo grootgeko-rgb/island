@@ -1,0 +1,12 @@
+[package]
+name = "island-core"
+description = "Pure, platform-free core for island: layout, animation, theme, lyrics."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+# Deliberately dependency-free. Everything here is deterministic and unit-tested
+# so the Windows shell, the GPU renderer and the audio engine only ever have to
+# draw what this crate decides.
+[dependencies]

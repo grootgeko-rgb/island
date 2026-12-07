@@ -1,0 +1,2219 @@
+//! The Windows shell: window(s), reveal behaviour, animation clock, stats.
+//!
+//! Usage:
+//!   island.exe                          hover the top-centre edge to reveal
+//!   island.exe --selftest               reveal, expand, hold, collapse, hide
+//!   island.exe --selftest --hold 3000   longer hold, to look at it
+//!   island.exe --selftest --idle 3000   also measure CPU while parked
+//!   island.exe --selftest --live        the same run against the real player
+//!   island.exe --print-track            what Windows says is playing, then exit
+//!   island.exe --print-track --follow 10   sample it for ten seconds
+//!   island.exe --sessions               every media session Windows knows about
+//!
+//! Why two windows: the island must be *hidden* by default but must still know
+//! when the pointer approaches, and a hidden window receives no mouse input.
+//! Polling `GetCursorPos` on a timer would break the 0 %-idle requirement, so a
+//! 6 px, alpha-1/255 sensor strip sits at the top centre and generates real
+//! `WM_MOUSEMOVE` events for free. It is invisible but hit-testable, and at
+//! 120x3 px the clicks it can swallow are negligible.
+
+mod art;
+mod autostart;
+mod lyrics;
+mod net;
+mod tray;
+mod render;
+mod smtc;
+mod text;
+
+use island_core::anim::{Animated, Spring};
+use island_core::layout;
+use island_core::playback::{DemoSource, PlaybackSource, PositionClock, Snapshot};
+use std::ffi::c_void;
+use std::ptr;
+use std::sync::mpsc::{Receiver, Sender};
+use std::time::{Duration, Instant};
+
+use std::boxed::Box;
+
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, FILETIME, HANDLE, HINSTANCE, HWND, LPARAM,
+    LRESULT, POINT, SIZE, WPARAM,
+};
+use windows_sys::Win32::Graphics::Gdi::{
+    CreateCompatibleDC, CreateDIBSection, DeleteObject, GetDC, ReleaseDC, SelectObject, AC_SRC_ALPHA,
+    AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC,
+    HGDIOBJ, RGBQUAD,
+};
+use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
+use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows_sys::Win32::System::Threading::{
+    CreateMutexW,GetCurrentProcess, GetProcessTimes};
+use windows_sys::Win32::UI::HiDpi::{
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, ReleaseCapture, SetCapture, MOD_ALT, MOD_CONTROL, VK_SPACE,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, KillTimer, LoadCursorW,
+    PostQuitMessage, RegisterClassW, SetLayeredWindowAttributes, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow,
+    CREATESTRUCTW, GWLP_USERDATA, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, MSG,
+    SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_DESTROY, WM_HOTKEY,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_NCHITTEST, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+};
+
+/// Transparent gutter reserved for the halo, in device pixels.
+const MARGIN: i32 = 16;
+/// Each timer is one-shot: killed on entry, re-armed only while something moves.
+const TIMER_ANIM: usize = 1;
+const TIMER_HOLD: usize = 2;
+const TIMER_IDLE: usize = 3;
+/// Hover watch: the only thing that polls, and only while the pointer is near.
+const TIMER_WATCH: usize = 4;
+const TIMER_POLL: usize = 5;
+/// How often to ask Windows what is playing, while the island is on screen.
+const POLL_MS: u32 = 500;
+const FRAME_MS: u32 = 16;
+/// While the island is on screen and playing, keep presenting. Nothing is
+/// animating once the card settles, so without this the picture is a still
+/// image: the bar, the karaoke fill and the level meter all froze. 10 Hz is
+/// smooth for motion this slow (the scrubber crosses ~2 px a second) and costs
+/// a fraction of the 60 Hz animation loop.
+const PRESENT_MS: u32 = 100;
+/// How often pointer messages may re-arm the hover watch. A continuously
+/// moving pointer still gets its grace period extended this often.
+const WATCH_TOUCH_MS: u32 = 1_000;
+/// How often the watch tick re-reads the real cursor position while near.
+const WATCH_MS: u32 = 150;
+
+/// Reveal sensor. Deliberately small: this strip swallows clicks, so it earns
+/// its size. 3 px at the very top edge is far less likely to be a deliberate
+/// click target than 6 px was. See ADR-0002.
+const SENSOR_W: i32 = 120;
+const SENSOR_H: i32 = 3;
+
+/// Global hotkey: an entry point that does not depend on the sensor at all.
+const HOTKEY_ID: i32 = 0xB1D;
+/// When the hotkey reveals the island, the pointer is elsewhere — hold it long
+/// enough to be seen and used before the hover watcher takes over.
+const HOTKEY_REVEAL_MS: u32 = 3_000;
+/// Wait before hiding once the pointer leaves (collapsed / expanded).
+const GRACE_COLLAPSED_MS: u32 = 320;
+const GRACE_EXPANDED_MS: u32 = 2_200;
+/// Show the island briefly at launch so it is discoverable at all.
+const STARTUP_MS: u32 = 1_600;
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Named-mutex guard so a second instance cannot silently steal the global
+/// hotkey and park a duplicate island on top of the first.
+///
+/// Windows already refuses the duplicate `RegisterHotKey`, but it does so with a
+/// warning buried in a console the user may never see, and the second window
+/// still appears. Failing fast at startup is the honest behaviour.
+struct SingleInstance(HANDLE);
+
+impl SingleInstance {
+    fn acquire(name: &str) -> Option<Self> {
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let handle = CreateMutexW(ptr::null_mut(), 1, wide.as_ptr());
+            if handle.is_null() {
+                // Cannot tell whether we are the only instance; do not block startup.
+                return Some(Self(ptr::null_mut()));
+            }
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                CloseHandle(handle);
+                return None;
+            }
+            Some(Self(handle))
+        }
+    }
+}
+
+impl Drop for SingleInstance {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.0.is_null() {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Which transport glyph is under a shape-local point, if any.
+///
+/// Kept pure so the click map can be tested without a window: a mis-sized
+/// button is otherwise only discoverable by clicking the real thing.
+fn transport_hit(expand: f32, playing: bool, sx: f32, sy: f32) -> Option<layout::Icon> {
+    if expand <= 0.55 {
+        return None;
+    }
+    layout::transport_buttons(expand, playing)
+        .into_iter()
+        // 24 px glyphs are still a modest target; allow a few px of slop.
+        // Neighbours are 34 px apart, so 5 px of slop meets exactly and never
+        // overlaps.
+        .find(|b| b.rect.inset(-5.0).contains(sx, sy))
+        .map(|b| b.icon)
+}
+
+/// Where a point on the scrub track lands in the track, in milliseconds.
+/// Pure, so the mapping is testable without a window or a media session.
+fn scrub_target_ms(track: island_core::Rect, sx: f32, duration_ms: f64) -> Option<f64> {
+    if track.w <= 0.0 || duration_ms <= 0.0 {
+        return None;
+    }
+    let fraction = ((sx - track.x) / track.w).clamp(0.0, 1.0) as f64;
+    Some(fraction * duration_ms)
+}
+
+/// Options resolved from the command line, kept in one struct so `App::new`
+/// stays readable and under the argument-count lint.
+#[derive(Clone, Debug)]
+struct Options {
+    selftest: bool,
+    demo: bool,
+    hold: Duration,
+    idle_ms: Option<u32>,
+    /// `--probe N`: drive frames for N ms, seeking once, and report what the
+    /// pixels do. It measures the shipped paint path rather than a mock.
+    probe_ms: Option<u32>,
+    /// Lyrics read from a file instead of the network, for offline use and for
+    /// checking the open card without waiting on LRCLIB.
+    sidecar: Option<island_core::lrc::Lyrics>,
+}
+
+/// Stand-in for a real spectrum analyser: three bars drifting at different
+/// rates while playing, flat when not. Honest about what it is — the artwork
+/// slot and the lyric line are the things worth attention.
+fn meter_levels(playing: bool, t: f32) -> [f32; 3] {
+    if !playing {
+        return [0.12; 3];
+    }
+    [
+        0.50 + 0.38 * (t * 2.1).sin(),
+        0.58 + 0.40 * (t * 3.3 + 1.1).sin(),
+        0.46 + 0.32 * (t * 1.7 + 2.4).sin(),
+    ]
+    .map(|v| v.clamp(0.08, 1.0))
+}
+
+/// SMTC by default; a fixed track for `--selftest` and `--demo`.
+fn make_source(demo: bool) -> Box<dyn PlaybackSource> {
+    if demo {
+        Box::new(DemoSource::new())
+    } else {
+        Box::new(smtc::SmtcSource::new())
+    }
+}
+
+/// Which line the island shows at a given moment.
+struct LyricLine {
+    index: usize,
+    next: Option<usize>,
+    /// How far through this line playback is, `0.0..=1.0` — the karaoke sweep.
+    fill: f32,
+}
+
+/// Timed lyrics only: a plain-text document carries no positions, so every
+/// line would sit at zero and the band would pin on the last one.
+fn lyric_at(lyrics: &island_core::lrc::Lyrics, at_ms: u64) -> Option<LyricLine> {
+    if !lyrics.synced {
+        return None;
+    }
+    let index = lyrics.index_at(at_ms)?;
+    Some(LyricLine {
+        index,
+        next: lyrics.next_index(index),
+        fill: lyrics.progress(index, at_ms),
+    })
+}
+
+/// Placeholder lyric pair until the Spotify + LRCLIB pipeline exists.
+struct LyricDemo {
+    text: String,
+    next: String,
+    fill: f32,
+}
+
+/// Everything needed to draw one frame, decoupled from `App` so the complete
+/// composition can be exercised headlessly in tests.
+struct Scene<'a> {
+    expand: f32,
+    shown: f32,
+    title: &'a str,
+    artist: &'a str,
+    progress: f32,
+    position_ms: f64,
+    duration_ms: f64,
+    meter: [f32; 3],
+    playing: bool,
+    lyric: Option<layout::LyricView<'a>>,
+}
+
+/// Draw one complete frame: shapes first, then text on top.
+fn compose_frame(
+    buf: &mut [u32],
+    w: u32,
+    h: u32,
+    scene: &Scene<'_>,
+    raster: &mut text::TextRaster,
+    cover: Option<&island_core::Artwork>,
+) {
+    // `UpdateLayeredWindow` blits the whole DIB, so any pixel not written this
+    // frame keeps last frame's value — old text haunted the card as faint ghost
+    // glyphs wherever the new frame drew nothing. Clearing here keeps the rule
+    // "compose_frame owns the whole surface" testable.
+    buf.fill(0);
+    let theme = island_core::theme::light();
+    let state = layout::State {
+        expand: scene.expand,
+        title: scene.title,
+        artist: scene.artist,
+        has_art: true,
+        playing: scene.playing,
+        progress: scene.progress,
+        position_ms: scene.position_ms,
+        duration_ms: scene.duration_ms,
+        meter: scene.meter,
+        lyric: scene.lyric,
+    };
+    // One draw list drives everything: shapes here, text just after. The layout
+    // owns positions and colours so the two passes cannot disagree.
+    let draws = layout::build(&state, &theme);
+
+    let show = scene.shown.clamp(0.0, 1.0);
+    let lift = (1.0 - show) * 7.0;
+    render::draw_shapes(
+        buf,
+        w,
+        h,
+        &draws,
+        MARGIN as f32,
+        render::Reveal { lift, alpha: show },
+        cover,
+    );
+
+    let margin = MARGIN as f32;
+    let items: Vec<text::Item<'_>> = draws
+        .iter()
+        .filter_map(|d| match d {
+            layout::Draw::Text { rect, px, weight, color, align, text, fill } => Some(text::Item {
+                text: text.as_str(),
+                x: rect.x + margin,
+                y: rect.y + margin - lift,
+                w: rect.w,
+                px: *px,
+                weight: *weight,
+                color: *color,
+                accent: theme.accent,
+                center: matches!(align, layout::Align::Center),
+                right: matches!(align, layout::Align::Right),
+                fill: *fill,
+                opacity: show,
+            }),
+            _ => None,
+        })
+        .collect();
+    text::draw_items(raster, buf, w, h, &items);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// Selftest only: growing open.
+    Expand,
+    Hold,
+    Collapse,
+    Hide,
+    IdleProbe,
+}
+
+struct App {
+    mem_dc: HDC,
+    bitmap: HBITMAP,
+    prev_obj: HGDIOBJ,
+    bits: *mut u32,
+    canvas: (i32, i32),
+    origin: (i32, i32),
+
+    hwnd_island: HWND,
+    hwnd_sensor: HWND,
+    sensor_rect: (i32, i32, i32, i32),
+
+    expand: Animated,
+    shown: Animated,
+    /// Expanded by click — pinned open, does not hide on pointer leave.
+    open: bool,
+
+    /// Where playback facts come from: SMTC by default, a fixed demo for
+    /// `--selftest` so measurements do not depend on Spotify being open.
+    source: Box<dyn PlaybackSource>,
+    snap: Snapshot,
+    /// Where in the track we are, advanced on the wall clock between readings.
+    /// The snapshot alone cannot answer this: a browser publishes its timeline
+    /// only on user actions, so the bar and the lyrics froze between them.
+    clock: PositionClock,
+    /// Only set in demo mode; real playback uses `lyrics` below.
+    lyric: Option<LyricDemo>,
+    /// Lyrics for the current track, once a lookup has landed.
+    lyrics: Option<island_core::lrc::Lyrics>,
+    /// Track the current `lyrics` belong to, and the one asked for but not yet
+    /// answered. A reply whose tag no longer matches is dropped on arrival.
+    lyrics_key: String,
+    lyrics_pending: String,
+    lyrics_tx: Sender<lyrics::Query>,
+    lyrics_rx: Receiver<lyrics::Fetched>,
+    /// Lyrics supplied on the command line; when set the network is never asked.
+    sidecar: Option<island_core::lrc::Lyrics>,
+    /// Cover for the current track. Held here rather than fetched per frame.
+    cover: Option<island_core::Artwork>,
+    /// Track the current `cover` belongs to, so it is only refreshed on change.
+    cover_key: String,
+    raster: text::TextRaster,
+    /// Should the island be on screen at all.
+    want_visible: bool,
+    /// Do not hide before this moment; refreshed on every observed pointer move.
+    hide_not_before: Instant,
+    /// Earliest moment at which pointer messages may re-arm the hover watch.
+    watch_due: Instant,
+    painted: bool,
+    /// Something other than the springs changed what a frame should show — new
+    /// playback data, a seek — so repaint even though nothing is animating.
+    /// Without this the transport glyphs stayed as first drawn: the audio
+    /// paused but the icon never became a triangle.
+    dirty: bool,
+    /// Dragging the scrub bar, which captures the mouse for the duration.
+    scrubbing: bool,
+    last_seek: Instant,
+
+    /// Tray menu ticks the Run key; cached so the menu opens with the truth.
+    autostart: bool,
+    /// The drawn tray icon, kept so it can be destroyed on quit.
+    tray_icon: Option<windows_sys::Win32::UI::WindowsAndMessaging::HICON>,
+
+    selftest: bool,
+    phase: Phase,
+    hold: Duration,
+    idle_ms: Option<u32>,
+    probe_ms: Option<u32>,
+    idle_baseline: Option<u64>,
+    finished: bool,
+
+    frames: u32,
+    /// Frames painted because the card is presenting, i.e. the settled-card
+    /// repaints that keep the bar and the lyric line current. Counted apart so
+    /// the selftest can show that the presentation path really runs.
+    presented: u32,
+    frame_ms_sum: f32,
+    worst_ms: f32,
+    ulp_failures: u32,
+    ulp_last_error: u32,
+
+    last_tick: Instant,
+    t_start: Instant,
+    announced: bool,
+}
+
+impl App {
+    fn new(
+        hwnd_island: HWND,
+        hwnd_sensor: HWND,
+        sensor_rect: (i32, i32, i32, i32),
+        opts: Options,
+        t_start: Instant,
+    ) -> Self {
+        unsafe {
+            let mem_dc = CreateCompatibleDC(ptr::null_mut());
+            let (bitmap, bits) = create_dib(mem_dc, 8, 8);
+            let prev_obj = SelectObject(mem_dc, bitmap);
+            let mut source = make_source(opts.demo);
+            // Take one reading up front so the first painted frame has real data
+            // instead of flashing the empty state.
+            let snap = source.snapshot();
+            let mut clock = PositionClock::new(t_start);
+            clock.anchor(&snap, t_start);
+            let (lyrics_tx, lyrics_rx) = lyrics::spawn();
+            Self {
+                mem_dc,
+                bitmap,
+                prev_obj,
+                bits,
+                canvas: (8, 8),
+                origin: (0, 0),
+                hwnd_island,
+                hwnd_sensor,
+                sensor_rect,
+                expand: Animated::new(0.0),
+                shown: Animated::new(0.0),
+                open: opts.selftest,
+                source,
+                snap,
+                clock,
+                autostart: autostart::enabled(&exe_path()),
+                tray_icon: None,
+                lyric: opts.demo.then(|| LyricDemo {
+                    text: "and the needle drops on a quiet room".to_string(),
+                    next: "we let the evening say the rest".to_string(),
+                    fill: 0.0,
+                }),
+                lyrics: None,
+                lyrics_key: String::new(),
+                lyrics_pending: String::new(),
+                lyrics_tx,
+                lyrics_rx,
+                sidecar: opts.sidecar,
+                cover: None,
+                cover_key: String::new(),
+                raster: text::TextRaster::new(),
+                want_visible: true,
+                hide_not_before: t_start + Duration::from_millis(STARTUP_MS as u64),
+                watch_due: t_start,
+                painted: false,
+                dirty: true,
+                scrubbing: false,
+                last_seek: t_start,
+                selftest: opts.selftest,
+                phase: Phase::Expand,
+                hold: opts.hold,
+                idle_ms: opts.idle_ms,
+                probe_ms: opts.probe_ms,
+                idle_baseline: None,
+                finished: false,
+                frames: 0,
+                presented: 0,
+                frame_ms_sum: 0.0,
+                worst_ms: 0.0,
+                ulp_failures: 0,
+                ulp_last_error: 0,
+                last_tick: t_start,
+                t_start,
+                announced: false,
+            }
+        }
+    }
+
+    // --- painting ---------------------------------------------------------
+
+    fn ensure_canvas(&mut self, w: i32, h: i32) {
+        if self.canvas == (w, h) {
+            return;
+        }
+        unsafe {
+            if !self.bitmap.is_null() {
+                SelectObject(self.mem_dc, self.prev_obj);
+                DeleteObject(self.bitmap);
+            }
+            let (bitmap, bits) = create_dib(self.mem_dc, w, h);
+            self.prev_obj = SelectObject(self.mem_dc, bitmap);
+            self.bitmap = bitmap;
+            self.bits = bits;
+        }
+        self.canvas = (w, h);
+    }
+
+    /// The pixels just painted, as BGRA rows. Only for `--probe`, which measures
+    /// what the island draws instead of trusting what it believes.
+    fn painted_pixels(&self) -> &[u8] {
+        let len = (self.canvas.0 * self.canvas.1).max(0) as usize;
+        // SAFETY: `bits` starts a DIB of exactly `canvas` BGRA pixels, see
+        // `ensure_canvas`. Bytes rather than pixels, so every channel is read.
+        unsafe {
+            let bytes = std::ptr::slice_from_raw_parts(self.bits as *const u8, len * 4);
+            &*bytes
+        }
+    }
+
+    fn paint(&mut self) {
+        let (shape_w, shape_h) = layout::window_size(self.expand.value);
+        let cw = shape_w.ceil() as i32 + MARGIN * 2;
+        let ch = shape_h.ceil() as i32 + MARGIN * 2;
+        self.ensure_canvas(cw, ch);
+
+        let len = (cw * ch) as usize;
+        // SAFETY: `bits` points at a DIB section of exactly cw*ch BGRA pixels
+        // owned by `bitmap`, recreated whenever the size changes.
+        let buf = unsafe { std::slice::from_raw_parts_mut(self.bits, len) };
+        let now = Instant::now();
+        // What the island's clock believes, not what the player's status flag
+        // says: a browser's flag is wrong often enough that the transport glyph
+        // and the level meter must agree with the bar that is actually moving.
+        let playing = self.clock.is_running();
+        let position_ms = self.position_ms(now);
+        let duration_ms = self.snap.track.as_ref().map_or(0.0, |t| t.duration_ms);
+        // Idle sources say so plainly instead of pretending to play something.
+        let title = match self.snap.track.as_ref() {
+            Some(t) if !t.title.is_empty() => t.title.clone(),
+            Some(_) => "Untitled".to_string(),
+            None => "Nothing playing".to_string(),
+        };
+        let artist = match self.snap.track.as_ref() {
+            Some(t) if !t.artist.is_empty() => t.artist.clone(),
+            _ => {
+                if self.snap.track.is_some() {
+                    String::new()
+                } else {
+                    "Open Spotify to begin".to_string()
+                }
+            }
+        };
+        // The current lyric line, owned here so the scene can borrow it. The
+        // demo loop only runs under --demo; real playback resolves the line
+        // from the fetched lyrics at the interpolated position.
+        let at_ms = position_ms.max(0.0) as u64;
+        let (lyric_text, lyric_next, lyric_fill);
+        if let Some(demo) = self.lyric.as_mut() {
+            let t = self.t_start.elapsed().as_secs_f32();
+            demo.fill = (t % 6.0) / 6.0;
+            lyric_text = Some(demo.text.clone());
+            lyric_next = Some(demo.next.clone());
+            lyric_fill = demo.fill;
+        } else {
+            match self.lyrics.as_ref().and_then(|l| lyric_at(l, at_ms).map(|v| (l, v))) {
+                Some((l, view)) => {
+                    lyric_text = Some(l.lines[view.index].text.clone());
+                    lyric_next = view.next.map(|j| l.lines[j].text.clone());
+                    lyric_fill = view.fill;
+                }
+                None => {
+                    lyric_text = None;
+                    lyric_next = None;
+                    lyric_fill = 0.0;
+                }
+            }
+        }
+
+        let scene = Scene {
+            expand: self.expand.value,
+            shown: self.shown.value,
+            title: &title,
+            artist: &artist,
+            progress: self.clock.progress(now, duration_ms),
+            position_ms,
+            duration_ms,
+            meter: meter_levels(playing, self.t_start.elapsed().as_secs_f32()),
+            playing,
+            lyric: lyric_text.as_ref().map(|text| layout::LyricView {
+                text: text.as_str(),
+                next: lyric_next.as_deref(),
+                fill: lyric_fill,
+            }),
+        };
+        compose_frame(
+            buf,
+            cw as u32,
+            ch as u32,
+            &scene,
+            &mut self.raster,
+            self.cover.as_ref(),
+        );
+
+        let (sw, _) = screen_size();
+        let x = (sw - cw) / 2;
+        let y = -MARGIN;
+        self.origin = (x, y);
+
+        unsafe {
+            let screen_dc = GetDC(ptr::null_mut());
+            let dst = POINT { x, y };
+            let size = SIZE { cx: cw, cy: ch };
+            let src = POINT { x: 0, y: 0 };
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            // UpdateLayeredWindow doubles as the resize: passing a new dst size
+            // resizes the window, so no SetWindowPos churn during the morph.
+            let ok = UpdateLayeredWindow(
+                self.hwnd_island,
+                screen_dc,
+                &dst,
+                &size,
+                self.mem_dc,
+                &src,
+                0,
+                &blend,
+                ULW_ALPHA,
+            );
+            if ok == 0 {
+                self.ulp_failures += 1;
+                self.ulp_last_error = GetLastError();
+            }
+            ReleaseDC(ptr::null_mut(), screen_dc);
+        }
+    }
+
+    // --- clock ------------------------------------------------------------
+
+    fn arm_anim(&self) {
+        unsafe { SetTimer(self.hwnd_island, TIMER_ANIM, FRAME_MS, None) };
+    }
+
+    fn frame(&mut self) {
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_tick).as_secs_f32().min(0.05);
+        self.last_tick = now;
+
+        let expand_target = if self.open { 1.0 } else { 0.0 };
+        let shown_target = if self.want_visible { 1.0 } else { 0.0 };
+
+        let mut moving = self.expand.advance(Spring::snappy(), expand_target, dt);
+        moving |= self.shown.advance(Spring::smooth(), shown_target, dt);
+
+        // Presenting counts as a reason to paint: the springs are settled, so
+        // nothing else would ever redraw the clock-derived bar and lyric line.
+        if moving || !self.painted || self.dirty || self.presenting() {
+            self.dirty = false;
+            let paint_start = Instant::now();
+            self.paint();
+            self.painted = true;
+            let frame_ms = paint_start.elapsed().as_secs_f32() * 1000.0;
+            self.frames += 1;
+            if !moving && self.presenting() {
+                self.presented += 1;
+            }
+            self.frame_ms_sum += frame_ms;
+            self.worst_ms = self.worst_ms.max(frame_ms);
+
+            if !self.announced {
+                self.announced = true;
+                println!(
+                    "[m0] first frame at {:.0} ms from process start",
+                    self.t_start.elapsed().as_secs_f32() * 1000.0
+                );
+            }
+        }
+
+        if moving {
+            self.arm_anim();
+            return;
+        }
+
+        self.on_settled();
+        if self.presenting() {
+            trace(&format!("repaint at {} ms", self.t_start.elapsed().as_millis()));
+            unsafe { SetTimer(self.hwnd_island, TIMER_ANIM, PRESENT_MS, None) };
+        }
+    }
+
+    /// Whether frames must keep arriving although nothing is animating.
+    ///
+    /// The card's content is derived from a clock, so it goes stale unless it is
+    /// repainted. A hidden island paints nothing at all, which is what keeps
+    /// parked CPU at zero; a paused one is static, so it needs nothing either.
+    fn presenting(&self) -> bool {
+        self.want_visible && self.clock.is_running()
+    }
+
+    fn on_settled(&mut self) {
+        // Fully hidden: take the window off the compositor entirely.
+        if self.shown.value <= 0.01 && !self.selftest {
+            unsafe { ShowWindow(self.hwnd_island, SW_HIDE) };
+        }
+        if !self.selftest {
+            return;
+        }
+
+        match self.phase {
+            Phase::Expand => {
+                if self.shown.value >= 0.99 && self.expand.value >= 0.99 {
+                    self.phase = Phase::Hold;
+                    let ms = (self.hold.as_millis() as u32).max(1);
+                    unsafe { SetTimer(self.hwnd_island, TIMER_HOLD, ms, None) };
+                }
+            }
+            Phase::Collapse => {
+                if self.expand.value <= 0.01 {
+                    self.phase = Phase::Hide;
+                    self.want_visible = false;
+                    self.arm_anim();
+                }
+            }
+            Phase::Hide if self.shown.value <= 0.01 => match self.idle_ms {
+                Some(ms) => {
+                    self.phase = Phase::IdleProbe;
+                    self.idle_baseline = Some(process_cpu_100ns());
+                    unsafe { SetTimer(self.hwnd_island, TIMER_IDLE, ms.max(1), None) };
+                }
+                None => self.finish(),
+            },
+            _ => {}
+        }
+    }
+
+    fn on_timer(&mut self, timer_id: usize) {
+        trace(&format!("timer {timer_id}"));
+        unsafe { KillTimer(self.hwnd_island, timer_id) };
+        match timer_id {
+            TIMER_ANIM => self.frame(),
+            TIMER_HOLD => {
+                self.open = false;
+                self.phase = Phase::Collapse;
+                self.last_tick = Instant::now();
+                self.arm_anim();
+            }
+            TIMER_WATCH => self.on_watch(),
+            TIMER_POLL => {
+                // Only follow playback while the island is on screen: a hidden
+                // island with no timers is what makes idle CPU exactly zero.
+                if self.want_visible {
+                    self.refresh();
+                    self.arm_anim();
+                    unsafe { SetTimer(self.hwnd_island, TIMER_POLL, POLL_MS, None) };
+                }
+            }
+            TIMER_IDLE => {
+                self.report_idle();
+                self.finish();
+            }
+            _ => {}
+        }
+    }
+
+    /// Re-read playback. Called on reveal and twice a second while visible.
+    fn refresh(&mut self) {
+        // What a frame shows, before the reading lands. Repainting on every poll
+        // is a needless frame: while playing, the presentation timer is already
+        // drawing, and while paused nothing moves at all.
+        let before = (
+            self.snap.state,
+            self.snap.track.as_ref().map(|t| (t.title.clone(), t.artist.clone())),
+            self.snap.position_ms,
+            self.clock.is_running(),
+        );
+
+        self.snap = self.source.snapshot();
+        // A reading with no track says nothing about playback: there is no
+        // session to describe, so it must not freeze the clock the way a real
+        // pause would.
+        if self.snap.track.is_some() {
+            // Anchor the clock on the instant the reading was taken, not on when
+            // it landed: a snapshot costs a few milliseconds of round trips.
+            self.clock.anchor(&self.snap, Instant::now());
+        }
+        // Decoding a cover costs a round trip, so take the new one only when the
+        // track actually changed.
+        let key = self.track_key();
+        if key != self.cover_key {
+            self.cover_key = key;
+            self.cover = self.source.artwork().cloned();
+        }
+        self.sync_lyrics();
+
+        trace(&format!(
+            "poll state={:?} pos={:.0} dur={:.0} running={} presenting={} frames={}",
+            self.snap.state,
+            self.snap.position_ms,
+            self.snap.track.as_ref().map_or(0.0, |t| t.duration_ms),
+            self.clock.is_running(),
+            self.presenting(),
+            self.frames
+        ));
+        let changed = before.0 != self.snap.state
+            || before.1 != self.snap.track.as_ref().map(|t| (t.title.clone(), t.artist.clone()))
+            || before.3 != self.clock.is_running()
+            || (before.2 - self.snap.position_ms).abs() >= 1.0;
+        self.dirty |= changed;
+    }
+
+    /// Identity of the track, used to notice changes without comparing fields.
+    fn track_key(&self) -> String {
+        self.snap
+            .track
+            .as_ref()
+            .map(|t| format!("{}|{}", t.title, t.artist))
+            .unwrap_or_default()
+    }
+
+    /// Position in ms, from the island's own clock. It is corrected by every
+    /// reading, but it does not depend on the player publishing anything, which
+    /// is what makes the bar and the lyrics move at all in a browser.
+    fn position_ms(&self, now: Instant) -> f64 {
+        let duration_ms = self.snap.track.as_ref().map_or(0.0, |t| t.duration_ms);
+        self.clock.clamped_position_ms(now, duration_ms)
+    }
+
+    /// Ask for lyrics when the track changes, and take a result when it lands.
+    /// Both are non-blocking; the fetch itself runs on the lyrics thread. A
+    /// miss is remembered as firmly as a hit, so a track LRCLIB does not know
+    /// is not re-requested on every poll.
+    fn sync_lyrics(&mut self) {
+        // The demo loop is the lyric line in demo mode; nothing to look up.
+        if self.lyric.is_some() {
+            return;
+        }
+        if let Some(sidecar) = self.sidecar.as_ref() {
+            if self.lyrics.is_none() {
+                self.lyrics = Some(sidecar.clone());
+                self.dirty = true;
+            }
+            return;
+        }
+        let query = self.snap.track.as_ref().and_then(|t| {
+            let tag = self.track_key();
+            (!tag.is_empty() && t.duration_ms > 0.0).then(|| lyrics::Query {
+                tag,
+                artist: t.artist.clone(),
+                title: t.title.clone(),
+                album: t.album.clone(),
+                duration_ms: t.duration_ms,
+            })
+        });
+        match query {
+            Some(q) if q.tag != self.lyrics_key && q.tag != self.lyrics_pending => {
+                self.lyrics_pending = q.tag.clone();
+                self.lyrics = None;
+                self.dirty = true;
+                // If the worker is gone the request never answers, which only
+                // costs the lyric band, never the frame.
+                let _ = self.lyrics_tx.send(q);
+            }
+            None if !self.lyrics_key.is_empty() => {
+                self.lyrics_key.clear();
+                self.lyrics_pending.clear();
+                self.lyrics = None;
+                self.dirty = true;
+            }
+            _ => {}
+        }
+        // Collect what the worker finished. The tag check drops a reply that
+        // arrived after the track changed under it.
+        while let Ok(fetched) = self.lyrics_rx.try_recv() {
+            if fetched.tag != self.lyrics_pending {
+                continue;
+            }
+            self.lyrics_key = fetched.tag;
+            self.lyrics = fetched.lyrics;
+            self.lyrics_pending.clear();
+            self.dirty = true;
+        }
+    }
+
+    // --- reveal / hide ----------------------------------------------------
+
+    fn reveal(&mut self) {
+        trace(&format!("reveal want={} shown={:.2}", self.want_visible, self.shown.value));
+        if self.want_visible {
+            return;
+        }
+        self.want_visible = true;
+        // Fresh data before the first painted frame, then poll while visible.
+        self.refresh();
+        unsafe { SetTimer(self.hwnd_island, TIMER_POLL, POLL_MS, None) };
+        unsafe {
+            ShowWindow(self.hwnd_island, SW_SHOWNOACTIVATE);
+            SetWindowPos(
+                self.hwnd_island,
+                HWND_TOPMOST,
+                self.origin.0,
+                self.origin.1,
+                self.canvas.0,
+                self.canvas.1,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+        self.last_tick = Instant::now();
+        self.arm_anim();
+    }
+
+    fn hide(&mut self) {
+        trace(&format!("hide want={} open={}", self.want_visible, self.open));
+        if !self.want_visible {
+            return;
+        }
+        self.open = false;
+        self.want_visible = false;
+        self.last_tick = Instant::now();
+        self.arm_anim();
+    }
+
+    fn arm_watch(&self) {
+        unsafe { SetTimer(self.hwnd_island, TIMER_WATCH, WATCH_MS, None) };
+    }
+
+    fn grace(&self) -> Duration {
+        Duration::from_millis(if self.open {
+            GRACE_EXPANDED_MS as u64
+        } else {
+            GRACE_COLLAPSED_MS as u64
+        })
+    }
+
+    /// The pointer is over one of our windows.
+    ///
+    /// Movement messages keep arriving at the frame rate even when the pointer
+    /// is standing still, so this only re-arms the hover watch at a sensible
+    /// rate. Re-arming on every message starved the frame timer: the animation
+    /// and presentation timers were repeatedly superseded and the card decayed
+    /// into redraws of the same instant.
+    fn on_pointer(&mut self) {
+        self.reveal();
+        let now = Instant::now();
+        self.hide_not_before = now + self.grace();
+        if now < self.watch_due {
+            return;
+        }
+        self.watch_due = now + Duration::from_millis(WATCH_TOUCH_MS as u64);
+        self.arm_watch();
+    }
+
+    /// Single hover watcher. Replaces `WM_MOUSELEAVE`/`TrackMouseEvent`, which is
+    /// easy to miss when a window resizes underneath a stationary cursor — and
+    /// the island resizes on every animation frame. It only ever runs while the
+    /// pointer is near; when the island is hidden or parked, zero timers exist.
+    fn on_watch(&mut self) {
+        unsafe { KillTimer(self.hwnd_island, TIMER_WATCH) };
+        let now = Instant::now();
+
+        if self.cursor_on_sensor() || self.cursor_on_island() {
+            self.hide_not_before = now + self.grace();
+            self.arm_watch();
+            return;
+        }
+        if now < self.hide_not_before {
+            self.arm_watch();
+            return;
+        }
+        self.hide();
+    }
+
+    fn cursor_on_sensor(&self) -> bool {
+        let mut p = POINT { x: 0, y: 0 };
+        if unsafe { GetCursorPos(&mut p) } == 0 {
+            return false;
+        }
+        let (sx, sy, sw, sh) = self.sensor_rect;
+        p.x >= sx && p.x < sx + sw && p.y >= sy && p.y < sy + sh
+    }
+
+    fn cursor_on_island(&self) -> bool {
+        if !self.want_visible {
+            return false;
+        }
+        let mut p = POINT { x: 0, y: 0 };
+        if unsafe { GetCursorPos(&mut p) } == 0 {
+            return false;
+        }
+        let lx = (p.x - self.origin.0) as f32 - MARGIN as f32;
+        let ly = (p.y - self.origin.1) as f32 - MARGIN as f32;
+        layout::hit_local(self.expand.value, lx, ly)
+    }
+
+    /// Client coordinates → shape-local, undoing the halo margin and the lift
+    /// the reveal animation applies.
+    fn shape_point(&self, cx: i32, cy: i32) -> (f32, f32) {
+        let lift = (1.0 - self.shown.value.clamp(0.0, 1.0)) * 7.0;
+        (cx as f32 - MARGIN as f32, cy as f32 - MARGIN as f32 + lift)
+    }
+
+    /// A click on the island. Transport buttons win while the bar is open;
+    /// anywhere else toggles the expansion.
+    fn on_click(&mut self, cx: i32, cy: i32) {
+        self.reveal();
+        let (sx, sy) = self.shape_point(cx, cy);
+
+        if let Some(icon) = transport_hit(self.expand.value, self.snap.is_playing(), sx, sy) {
+            match icon {
+                layout::Icon::Play | layout::Icon::Pause => self.source.toggle_play_pause(),
+                layout::Icon::Next => self.source.next(),
+                layout::Icon::Prev => self.source.previous(),
+            }
+            self.after_transport();
+            return;
+        }
+
+        self.toggle_expand();
+    }
+
+    /// Re-read straight after a transport call: the source call blocks until
+    /// Windows has applied it. Browsers finalise the change slightly later, so
+    /// also schedule a quick follow-up poll rather than waiting the full 500 ms.
+    fn after_transport(&mut self) {
+        self.refresh();
+        self.last_tick = Instant::now();
+        self.arm_anim();
+        unsafe { SetTimer(self.hwnd_island, TIMER_POLL, 150, None) };
+    }
+
+    // --- tray -------------------------------------------------------------
+
+    /// Left click shows and expands; right click opens the menu.
+    fn on_tray(&mut self, lparam: LPARAM) {
+        match tray::event(lparam) {
+            tray::Event::LeftClick => {
+                self.reveal();
+                if !self.open {
+                    self.toggle_expand();
+                }
+                self.hide_not_before =
+                    Instant::now() + Duration::from_millis(HOTKEY_REVEAL_MS as u64);
+                self.arm_watch();
+            }
+            tray::Event::RightClick => {
+                let playing = self.snap.is_playing();
+                let cmd = tray::popup(self.hwnd_island, self.open, playing, self.autostart);
+                if let Some(cmd) = cmd {
+                    self.tray_command(cmd);
+                }
+            }
+            tray::Event::None => {}
+        }
+    }
+
+    fn tray_command(&mut self, cmd: usize) {
+        match cmd {
+            tray::CMD_TOGGLE => {
+                self.reveal();
+                self.toggle_expand();
+            }
+            tray::CMD_PLAY => {
+                self.source.toggle_play_pause();
+                self.after_transport();
+            }
+            tray::CMD_AUTOSTART => {
+                let want = !self.autostart;
+                if autostart::set(&exe_path(), want) {
+                    self.autostart = want;
+                    println!("[m0] start with Windows: {}", if want { "on" } else { "off" });
+                } else {
+                    eprintln!("[m0] warn: could not update the login entry");
+                }
+            }
+            tray::CMD_QUIT => self.quit(),
+            _ => {}
+        }
+    }
+
+    /// Quit from the tray. The icon goes first, so no ghost is left behind.
+    fn quit(&mut self) {
+        tray::remove(self.hwnd_island, tray::TRAY_ID, self.tray_icon.take());
+        unsafe { PostQuitMessage(0) };
+    }
+
+    /// Pressing on the scrub bar starts a drag. Anywhere else the press is left
+    /// to the button-up handler, so a click stays a click.
+    fn on_lbutton_down(&mut self, cx: i32, cy: i32) {
+        if self.expand.value < 0.6 {
+            return;
+        }
+        let (sx, sy) = self.shape_point(cx, cy);
+        let (w, h) = layout::window_size(self.expand.value);
+        // The bar is 3 px tall; a forgiving band is the difference between
+        // "seekable" and "I have to aim".
+        if !layout::scrub_track(w, h).inset(-7.0).contains(sx, sy) {
+            return;
+        }
+        self.scrubbing = true;
+        self.reveal();
+        // Capture so the drag keeps working when the pointer leaves the bar.
+        unsafe { SetCapture(self.hwnd_island) };
+        self.seek_to(sx, true);
+    }
+
+    fn on_drag(&mut self, cx: i32) {
+        if !self.scrubbing {
+            return;
+        }
+        self.on_pointer();
+        let (sx, _) = self.shape_point(cx, 0);
+        self.seek_to(sx, false);
+    }
+
+    /// Ends a drag. Returns whether one was in progress, so the button-up
+    /// handler does not also toggle the island.
+    fn end_scrub(&mut self, cx: i32) -> bool {
+        if !self.scrubbing {
+            return false;
+        }
+        self.scrubbing = false;
+        unsafe { ReleaseCapture() };
+        let (sx, _) = self.shape_point(cx, 0);
+        // The last position of a drag always wins, even inside the throttle.
+        self.seek_to(sx, true);
+        true
+    }
+
+    /// Seek to a shape-local x on the scrub track.
+    fn seek_to(&mut self, sx: f32, force: bool) {
+        let Some(duration) = self.snap.track.as_ref().map(|t| t.duration_ms) else {
+            return;
+        };
+        if duration <= 0.0 {
+            return;
+        }
+        // A seek is a round trip into another process; a drag would otherwise
+        // queue dozens of them and the position would lag the pointer.
+        if !force && self.last_seek.elapsed() < Duration::from_millis(60) {
+            return;
+        }
+        let (w, h) = layout::window_size(self.expand.value);
+        let track = layout::scrub_track(w, h);
+        if track.w <= 0.0 {
+            return;
+        }
+        let Some(ms) = scrub_target_ms(track, sx, duration) else {
+            return;
+        };
+
+        self.last_seek = Instant::now();
+        self.source.seek(ms);
+        // Move the knob at once: seeking is how a player starts playing, and the
+        // lyric line must land on the new position without waiting a poll.
+        self.clock.jump(ms, Instant::now());
+        self.snap.position_ms = ms;
+        // Painting follows the springs. Nothing is moving when the card is open
+        // and settled, so a seek has to arm the frame loop itself or the bar
+        // moves in the clock and nowhere on screen.
+        self.dirty = true;
+        self.arm_anim();
+    }
+
+    /// Expand or collapse, independent of how the gesture arrived.
+    fn toggle_expand(&mut self) {
+        self.open = !self.open;
+        trace(&format!("toggle open={} expand={:.2}", self.open, self.expand.value));
+        self.last_tick = Instant::now();
+        self.arm_anim();
+    }
+
+    /// Ctrl+Alt+Space. Works whether or not the sensor is hit: hidden → reveal,
+    /// visible → expand or collapse. So the keyboard alone reaches every state.
+    fn on_hotkey(&mut self) {
+        if !self.want_visible {
+            self.reveal();
+            self.hide_not_before = Instant::now() + Duration::from_millis(HOTKEY_REVEAL_MS as u64);
+            self.arm_watch();
+        } else {
+            self.toggle_expand();
+        }
+    }
+
+
+    // --- probe ------------------------------------------------------------
+
+    /// Where the scrub fill visibly ends, in canvas pixels: the design row for
+    /// the bar, scanned for the accent blue. `None` when the bar is not drawn.
+    fn measured_fill_x(&self) -> Option<usize> {
+        let (shape_w, shape_h) = layout::window_size(self.expand.value);
+        let track = layout::scrub_track(shape_w, shape_h);
+        let (cw, ch) = self.canvas;
+        let row = MARGIN + track.y.round() as i32 + 1;
+        if row >= ch || track.w <= 0.0 {
+            return None;
+        }
+        let pixels = self.painted_pixels();
+        let mut last = None;
+        for x in 0..cw.max(0) {
+            let i = ((row * cw + x) * 4) as usize;
+            let (b, g, r) = (pixels[i], pixels[i + 1], pixels[i + 2]);
+            if b > 180 && r < 120 && g < 190 {
+                last = Some(x as usize);
+            }
+        }
+        last
+    }
+
+    /// One reporting line, so the caller can diff two moments by eye.
+    fn probe_line(&self, tag: &str) -> String {
+        let now = Instant::now();
+        format!(
+            "[probe] {tag} pos={:.0}ms running={} progress={:.4} fill_x={:?}",
+            self.position_ms(now),
+            self.clock.is_running(),
+            self.clock.progress(now, self.snap.track.as_ref().map_or(0.0, |t| t.duration_ms)),
+            self.measured_fill_x(),
+        )
+    }
+
+    /// Drive real frames and report what the pixels do. Seeking happens
+    /// halfway through, so a single run answers both halves of the question:
+    /// does the bar advance, and does it keep advancing after a jump.
+    fn run_probe(&mut self, ms: u32) {
+        let start = Instant::now();
+        let seek_at = Duration::from_millis(ms as u64 / 2);
+        let mut seeked = false;
+        let mut next_report = Duration::ZERO;
+        self.open = true;
+        self.last_tick = start;
+        
+        loop {
+            let elapsed = start.elapsed();
+            if elapsed >= Duration::from_millis(ms as u64) {
+                break;
+            }
+            if !seeked && elapsed >= seek_at {
+                seeked = true;
+                let (sw, sh) = layout::window_size(1.0);
+                let track = layout::scrub_track(sw, sh);
+                let sx = track.x + track.w * 0.6;
+                println!("{} -> seeking to 60%", self.probe_line("before-seek"));
+                self.seek_to(sx, true);
+            }
+            // Same cadence as the shipped frame loop: animate while moving, then
+            // present at PRESENT_MS. Sleeping models the timer instead of
+            // blocking on the message queue.
+            self.frame();
+            if elapsed >= next_report {
+                next_report = elapsed + Duration::from_millis(1_000);
+                println!("{}", self.probe_line(&format!("t={}ms", elapsed.as_millis())));
+            }
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        println!("{}", self.probe_line("end"));
+    }
+    // --- reporting --------------------------------------------------------
+
+    fn report_idle(&self) {
+        let (Some(base), Some(window_ms)) = (self.idle_baseline, self.idle_ms) else {
+            return;
+        };
+        let used_ms = process_cpu_100ns().saturating_sub(base) as f64 / 10_000.0;
+        let pct = used_ms / window_ms as f64 * 100.0;
+        println!(
+            "[m0] hidden and parked for {} ms with no timers armed: cpu={:.3} ms ({:.3}% of one core)",
+            window_ms, used_ms, pct
+        );
+    }
+
+    fn finish(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        self.report();
+        unsafe { PostQuitMessage(0) };
+    }
+
+    fn report(&self) {
+        let (ws, private) = process_memory();
+        let avg = if self.frames > 0 {
+            self.frame_ms_sum / self.frames as f32
+        } else {
+            0.0
+        };
+        let (w, h) = layout::window_size(1.0);
+        let elapsed_s = self.t_start.elapsed().as_secs_f64().max(0.001);
+        println!("[m0] ---- results ----");
+        println!(
+            "[m0] frames={} ({:.1} fps over {:.1} s) avg_paint={:.2}ms worst_paint={:.2}ms",
+            self.frames,
+            self.frames as f64 / elapsed_s,
+            elapsed_s,
+            avg,
+            self.worst_ms
+        );
+        println!(
+            "[m0] presentation: {} frames repainted the settled card",
+            self.presented
+        );
+        println!(
+            "[m0] compositing: {} frames updated, {} failures (last err {})",
+            self.frames.saturating_sub(self.ulp_failures),
+            self.ulp_failures,
+            self.ulp_last_error
+        );
+        println!(
+            "[m0] rss workingset={:.2} MB  private={:.2} MB",
+            ws as f64 / 1_048_576.0,
+            private as f64 / 1_048_576.0
+        );
+        println!(
+            "[m0] expanded surface={}x{} px (+{} px margin each side)",
+            w as i32, h as i32, MARGIN
+        );
+        println!(
+            "[m0] elapsed {:.0} ms",
+            self.t_start.elapsed().as_secs_f32() * 1000.0
+        );
+    }
+}
+
+unsafe fn create_dib(dc: HDC, w: i32, h: i32) -> (HBITMAP, *mut u32) {
+    let bi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            // Negative height = top-down rows, which is what we write.
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            biSizeImage: 0,
+            biXPelsPerMeter: 0,
+            biYPelsPerMeter: 0,
+            biClrUsed: 0,
+            biClrImportant: 0,
+        },
+        bmiColors: [RGBQUAD { rgbBlue: 0, rgbGreen: 0, rgbRed: 0, rgbReserved: 0 }],
+    };
+    let mut bits: *mut c_void = ptr::null_mut();
+    let bitmap = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
+    (bitmap, bits as *mut u32)
+}
+
+fn screen_size() -> (i32, i32) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+    unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) }
+}
+
+fn process_memory() -> (usize, usize) {
+    unsafe {
+        let mut pmc: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+        pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        if GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) != 0 {
+            (pmc.WorkingSetSize, pmc.PagefileUsage)
+        } else {
+            (0, 0)
+        }
+    }
+}
+
+/// The running executable as a path. The login entry has to name exactly what
+/// Windows will launch, so it is read from the process, not guessed.
+fn exe_path() -> String {
+    let mut buf = [0u16; 1024];
+    let n = unsafe { GetModuleFileNameW(ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    String::from_utf16_lossy(&buf[..n.min(buf.len())])
+}
+
+fn process_cpu_100ns() -> u64 {
+    unsafe {
+        let mut create = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        if GetProcessTimes(GetCurrentProcess(), &mut create, &mut exit, &mut kernel, &mut user) == 0 {
+            return 0;
+        }
+        let k = ((kernel.dwHighDateTime as u64) << 32) | kernel.dwLowDateTime as u64;
+        let u = ((user.dwHighDateTime as u64) << 32) | user.dwLowDateTime as u64;
+        k + u
+    }
+}
+
+/// State transitions are invisible from outside, so `ISLAND_TRACE=1` narrates
+/// them on stderr. Off by default and free when unset.
+fn trace(line: &str) {
+    if std::env::var_os("ISLAND_TRACE").is_some() {
+        eprintln!("[trace] {line}");
+    }
+}
+
+/// Mouse coordinates from an `lparam`: low word then high word, both signed.
+fn client_point(lparam: LPARAM) -> (i32, i32) {
+    (
+        (lparam & 0xFFFF) as u16 as i16 as i32,
+        ((lparam >> 16) & 0xFFFF) as u16 as i16 as i32,
+    )
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_NCCREATE => {
+            let cs = &*(lparam as *const CREATESTRUCTW);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+            1
+        }
+        WM_TIMER => {
+            let app = app_ptr(hwnd);
+            if !app.is_null() {
+                (*app).on_timer(wparam);
+            }
+            0
+        }
+        WM_LBUTTONDOWN => {
+            let app = app_ptr(hwnd);
+            if !app.is_null() {
+                let (cx, cy) = client_point(lparam);
+                (*app).on_lbutton_down(cx, cy);
+            }
+            0
+        }
+        WM_MOUSEMOVE => {
+            let app = app_ptr(hwnd);
+            if !app.is_null() {
+                if (*app).scrubbing {
+                    let (cx, _) = client_point(lparam);
+                    (*app).on_drag(cx);
+                } else {
+                    (*app).on_pointer();
+                }
+            }
+            0
+        }
+        WM_HOTKEY => {
+            let app = app_ptr(hwnd);
+            trace("hotkey");
+            if !app.is_null() {
+                (*app).on_hotkey();
+            }
+            0
+        }
+        WM_LBUTTONUP => {
+            let app = app_ptr(hwnd);
+            if !app.is_null() {
+                let (cx, cy) = client_point(lparam);
+                trace(&format!("lbuttonup {cx},{cy}"));
+                // A finished drag consumes the gesture: releasing over the bar
+                // must not also collapse the island.
+                if !(*app).end_scrub(cx) {
+                    (*app).on_click(cx, cy);
+                }
+            }
+            0
+        }
+        WM_NCHITTEST => {
+            let app = app_ptr(hwnd);
+            if app.is_null() {
+                return HTTRANSPARENT as LRESULT;
+            }
+            // The sensor strip is invisible and must swallow its clicks by
+            // design; the island only claims the shape itself, so clicks in its
+            // transparent corners fall through to whatever is underneath.
+            if (*app).hwnd_sensor == hwnd {
+                return HTCLIENT as LRESULT;
+            }
+            let sx = (((lparam as u32) & 0xFFFF) as u16 as i16) as i32;
+            let sy = ((((lparam as u32) >> 16) & 0xFFFF) as u16 as i16) as i32;
+            let lx = (sx - (*app).origin.0) as f32 - MARGIN as f32;
+            let ly = (sy - (*app).origin.1) as f32 - MARGIN as f32;
+            if layout::hit_local((*app).expand.value, lx, ly) {
+                HTCLIENT as LRESULT
+            } else {
+                HTTRANSPARENT as LRESULT
+            }
+        }
+        tray::WM_TRAY => {
+            let app = app_ptr(hwnd);
+            if !app.is_null() {
+                (*app).on_tray(lparam);
+            }
+            0
+        }
+        WM_DESTROY => {
+            let app = app_ptr(hwnd);
+            if !app.is_null() {
+                tray::remove(hwnd, tray::TRAY_ID, (*app).tray_icon.take());
+            }
+            PostQuitMessage(0);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe fn app_ptr(hwnd: HWND) -> *mut App {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW;
+    GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App
+}
+
+fn arg_value(args: &[String], flag: &str) -> Option<String> {
+    args.iter()
+        .position(|a| a == flag)
+        .and_then(|i| args.get(i + 1))
+        .cloned()
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let selftest = args.iter().any(|a| a == "--selftest");
+    // Selftest uses the fixed source so measurements are reproducible, unless
+    // --live asks for the real player: same phases, real data, which is the only
+    // way to see the bar and the lyric line move against actual playback.
+    let live = args.iter().any(|a| a == "--live");
+    let demo = !live && (selftest || args.iter().any(|a| a == "--demo"));
+    let hold_ms: u64 = arg_value(&args, "--hold")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(if selftest { 700 } else { 0 });
+    let idle_ms: Option<u32> = arg_value(&args, "--idle").and_then(|v| v.parse().ok());
+    let probe_ms: Option<u32> = arg_value(&args, "--probe").and_then(|v| v.parse().ok());
+    let sidecar = arg_value(&args, "--lyrics-file").and_then(|p| {
+        let parsed = lyrics::parse_file(std::path::Path::new(&p));
+        if parsed.is_none() {
+            eprintln!("[island] no lyrics in {p}");
+        }
+        parsed
+    });
+
+    let t_start = Instant::now();
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+
+    // Every session Windows knows about, with its state and timeline: the only
+    // way to tell a live session from one that was reaped while its audio kept
+    // playing. A browser that goes stale here is the bug the island's own clock
+    // exists to survive.
+    if args.iter().any(|a| a == "--sessions") {
+        for line in smtc::SmtcSource::new().dump_sessions() {
+            println!("[sessions] {line}");
+        }
+        return;
+    }
+
+    // One-shot diagnostic: report what the source sees and exit. Useful for
+    // checking the SMTC handshake without a window on screen.
+    if args.iter().any(|a| a == "--print-track") {
+        let mut source = make_source(demo);
+        // Sampling playback over a few seconds is the only way to see whether
+        // the clock actually moves in this player: the island advancing is not
+        // the same claim as Windows reporting an advance.
+        if let Some(secs) = arg_value(&args, "--follow").and_then(|v| v.parse::<u64>().ok()) {
+            let t0 = Instant::now();
+            let mut previous: Option<f64> = None;
+            while t0.elapsed() < Duration::from_secs(secs) {
+                let s = source.snapshot();
+                let delta = previous.map(|p| s.position_ms - p);
+                previous = Some(s.position_ms);
+                println!(
+                    "[follow] t={:.0}ms state={:?} pos={:.0}ms dpos={:.0}ms",
+                    t0.elapsed().as_secs_f64() * 1000.0,
+                    s.state,
+                    s.position_ms,
+                    delta.unwrap_or(0.0),
+                );
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            return;
+        }
+        let snap = source.snapshot();
+        println!("[track] source={} state={:?} pos={:.0}ms", source.name(), snap.state, snap.position_ms);
+        match snap.track.as_ref() {
+            Some(t) => println!(
+                "[track] title={:?} artist={:?} album={:?} dur={:.0}ms origin={:?}",
+                t.title, t.artist, t.album, t.duration_ms, snap.source
+            ),
+            None => println!("[track] no track (nothing playing, or no session)"),
+        }
+        match source.artwork() {
+            Some(a) => println!(
+                "[track] art=ok {}x{} bytes={}",
+                a.width,
+                a.height,
+                a.pixels.len() * 4
+            ),
+            None => println!("[track] art=none (no thumbnail, or it failed to decode)"),
+        }
+        let detail = source.diagnose();
+        if !detail.is_empty() {
+            println!("[track] {detail}");
+        }
+        return;
+    }
+
+    // The login entry is a single per-user registry value, so it can be set or
+    // cleared from a script without ever showing a window.
+    if let Some(mode) = arg_value(&args, "--autostart") {
+        let on = !matches!(mode.as_str(), "off" | "no" | "0");
+        let exe = exe_path();
+        if autostart::set(&exe, on) {
+            println!(
+                "[island] start with Windows: {} ({exe})",
+                if on { "on" } else { "off" }
+            );
+        } else {
+            eprintln!("[island] could not update the login entry");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    // One-shot diagnostic for the lyrics pipeline: fetch, parse and print the
+    // first line without opening a window.
+    if args.iter().any(|a| a == "--lyrics") {
+        let mut source = make_source(demo);
+        let snap = source.snapshot();
+        let Some(t) = snap.track.as_ref() else {
+            println!("[lyrics] no track");
+            return;
+        };
+        let query = lyrics::Query {
+            tag: String::new(),
+            artist: t.artist.clone(),
+            title: t.title.clone(),
+            album: t.album.clone(),
+            duration_ms: t.duration_ms,
+        };
+        match lyrics::probe(&query) {
+            Some(l) => println!(
+                "[lyrics] ok lines={} synced={} first={:?}",
+                l.lines.len(),
+                l.synced,
+                l.lines.first().map(|x| x.text.as_str()).unwrap_or("")
+            ),
+            None => println!("[lyrics] none"),
+        }
+        return;
+    }
+
+    // `Local\` scopes the mutex to this login session, which is what a
+    // per-user desktop widget wants.
+    let Some(_instance) = SingleInstance::acquire(r"Local\island.single_instance") else {
+        eprintln!("[island] already running - close the existing instance first");
+        return;
+    };
+
+    let class_island = wide("island_window");
+    let class_sensor = wide("island_sensor");
+    let title = wide("island");
+
+    unsafe {
+        let hinstance: HINSTANCE = GetModuleHandleW(ptr::null());
+        for name in [&class_island, &class_sensor] {
+            let wc = WNDCLASSW {
+                style: 0,
+                lpfnWndProc: Some(wndproc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: hinstance,
+                hIcon: ptr::null_mut(),
+                hCursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
+                hbrBackground: ptr::null_mut(),
+                lpszMenuName: ptr::null(),
+                lpszClassName: name.as_ptr(),
+            };
+            if RegisterClassW(&wc) == 0 {
+                eprintln!("RegisterClassW failed");
+                std::process::exit(1);
+            }
+        }
+
+        let (sw, _) = screen_size();
+        let sensor_w = SENSOR_W.min(sw / 2);
+        let sensor_x = (sw - sensor_w) / 2;
+
+        let ex_style = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
+        let (w, h) = layout::window_size(0.0);
+        let win_w = w.ceil() as i32 + MARGIN * 2;
+        let win_h = h.ceil() as i32 + MARGIN * 2;
+
+        // Both windows get the same App pointer during creation; the island is
+        // patched into the struct once its HWND exists.
+        let app = Box::into_raw(Box::new(App::new(
+            ptr::null_mut(),
+            ptr::null_mut(),
+            (sensor_x, 0, sensor_w, SENSOR_H),
+            Options {
+                selftest,
+                demo,
+                hold: Duration::from_millis(hold_ms),
+                idle_ms,
+                probe_ms,
+                sidecar,
+            },
+            t_start,
+        )));
+
+        let hwnd_sensor = CreateWindowExW(
+            ex_style,
+            class_sensor.as_ptr(),
+            title.as_ptr(),
+            WS_POPUP,
+            sensor_x,
+            0,
+            sensor_w,
+            SENSOR_H,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            hinstance,
+            app as *const c_void,
+        );
+        let hwnd_island = CreateWindowExW(
+            ex_style,
+            class_island.as_ptr(),
+            title.as_ptr(),
+            WS_POPUP,
+            (sw - win_w) / 2,
+            -MARGIN,
+            win_w,
+            win_h,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            hinstance,
+            app as *const c_void,
+        );
+        if hwnd_island.is_null() || hwnd_sensor.is_null() {
+            eprintln!("CreateWindowExW failed");
+            std::process::exit(1);
+        }
+        (*app).hwnd_island = hwnd_island;
+        (*app).hwnd_sensor = hwnd_sensor;
+
+        // Sensor: alpha 1/255 — invisible to the eye, still hit-testable, so it
+        // generates real mouse events without polling for the cursor.
+        SetLayeredWindowAttributes(hwnd_sensor, 0, 1, LWA_ALPHA);
+        SetWindowPos(
+            hwnd_sensor,
+            HWND_TOPMOST,
+            sensor_x,
+            0,
+            sensor_w,
+            SENSOR_H,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+
+        // Island starts revealed so the app is discoverable, then fades away.
+        ShowWindow(hwnd_island, SW_SHOWNOACTIVATE);        SetWindowPos(
+            hwnd_island,
+            HWND_TOPMOST,
+            (sw - win_w) / 2,
+            -MARGIN,
+            win_w,
+            win_h,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+        SetTimer(hwnd_island, TIMER_ANIM, FRAME_MS, None);
+        // The island starts visible and only hides itself if the pointer is
+        // away, so following playback starts here as well as on a later hover.
+        // Without this a card that begins open shows its first reading forever.
+        SetTimer(hwnd_island, TIMER_POLL, POLL_MS, None);
+        if !selftest {
+            SetTimer(hwnd_island, TIMER_WATCH, WATCH_MS, None);
+        }
+
+        // Hotkey fallback. Failure is not fatal — another app may already own
+        // Ctrl+Alt+Space — but it must be visible, not silent.
+        let hotkey_ok = RegisterHotKey(
+            hwnd_island,
+            HOTKEY_ID,
+            MOD_CONTROL | MOD_ALT,
+            VK_SPACE as u32,
+        );
+        if hotkey_ok == 0 {
+            eprintln!("[m0] warn: Ctrl+Alt+Space is already registered by another app; use the sensor");
+        } else {
+            println!("[m0] hotkey Ctrl+Alt+Space registered");
+        }
+
+        if !selftest {
+            match tray::add(hwnd_island, tray::TRAY_ID, "island - music, kept small") {
+                Some(icon) => {
+                    (*app).tray_icon = Some(icon);
+                    println!("[m0] tray icon ready (right click for the menu)");
+                }
+                None => eprintln!("[m0] warn: no tray icon; the hotkey still works"),
+            }
+        }
+
+        if let Some(ms) = (*app).probe_ms {
+            // One measured run of the shipped paint path, then exit like the
+            // other reporting modes. No timers fire while it sleeps, so it
+            // reports exactly what `frame()` produced.
+            (*app).run_probe(ms);
+            std::process::exit(0);
+        }
+
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scene<'a>(expand: f32, lyric: Option<layout::LyricView<'a>>) -> Scene<'a> {
+        Scene {
+            expand,
+            shown: 1.0,
+            title: "Basement Sessions",
+            artist: "Karriem Riggins",
+            progress: 0.38,
+            position_ms: 71_000.0,
+            duration_ms: 189_000.0,
+            meter: [0.4, 0.85, 0.25],
+            playing: true,
+            lyric,
+        }
+    }
+
+    /// The canvas the shell must allocate for a given morph progress.
+    fn canvas(expand: f32) -> (u32, u32) {
+        let (sw, sh) = layout::window_size(expand);
+        (
+            sw.ceil() as u32 + MARGIN as u32 * 2,
+            sh.ceil() as u32 + MARGIN as u32 * 2,
+        )
+    }
+
+    /// Pixels dark enough to be text rather than the near-white body.
+    fn dark_pixels(buf: &[u32], y0: u32, y1: u32, w: u32) -> usize {
+        let mut n = 0;
+        for y in y0..y1 {
+            for x in 0..w {
+                let p = buf[(y * w + x) as usize];
+                let a = p >> 24;
+                let r = (p >> 16) & 0xFF;
+                if a == 255 && r < 128 {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+
+    /// Width of the painted scrub fill, measured on the composed frame.
+    fn bar_fill_width(buf: &[u32], w: u32, expand: f32) -> u32 {
+        let (sw, sh) = layout::window_size(expand);
+        let track = layout::scrub_track(sw, sh);
+        let y = MARGIN as u32 + track.y.round() as u32 + 1;
+        (0..w)
+            .filter(|x| {
+                let p = buf[(y * w + x) as usize];
+                let a = p >> 24;
+                let r = (p >> 16) & 0xFF;
+                let b = p & 0xFF;
+                a == 255 && b > 180 && r < 120
+            })
+            .max()
+            .map_or(0, |x| x + 1)
+    }
+
+    /// Compose two frames a few seconds of playback apart and require the
+    /// visible fill to have grown. `from_ms` is where the track stands at the
+    /// first frame, so a caller can model ordinary playback or a fresh seek.
+    fn assert_bar_advances_from(from_ms: f64) {
+        let duration_ms = 200_000.0;
+        let after_ms = 20_000.0;
+        let mut raster = text::TextRaster::new();
+        let (w, h) = canvas(1.0);
+        let scene_at = |at_ms: f64| Scene {
+            expand: 1.0,
+            shown: 1.0,
+            title: "Basement Sessions",
+            artist: "Karriem Riggins",
+            progress: (at_ms / duration_ms) as f32,
+            position_ms: at_ms,
+            duration_ms,
+            meter: [0.5; 3],
+            playing: true,
+            lyric: None,
+        };
+        let mut buf = vec![0u32; (w * h) as usize];
+        compose_frame(&mut buf, w, h, &scene_at(from_ms), &mut raster, None);
+        let first = bar_fill_width(&buf, w, 1.0);
+        compose_frame(&mut buf, w, h, &scene_at(from_ms + after_ms), &mut raster, None);
+        let second = bar_fill_width(&buf, w, 1.0);
+        assert!(first > 0, "the bar must be drawn at {from_ms} ms");
+        assert!(
+            second > first,
+            "the fill must advance: {first} px at {from_ms} ms, {second} px at {} ms",
+            from_ms + after_ms
+        );
+    }
+
+
+    /// The bar must be painted further along as playback continues. It was
+    /// frozen in both directions before: the clock trusted a timeline a browser
+    /// never republishes, and nothing repainted once the card had settled.
+    #[test]
+    fn the_bar_advances_across_frames() {
+        assert_bar_advances_from(0.0);
+    }
+
+    /// A seek lands the bar where it was clicked and keeps it moving from
+    /// there. The clock is driven directly here, because `seek_to` needs a
+    /// live window to jump: what matters is that the jump is adopted and then
+    /// keeps advancing, which is what the reported bug was missing.
+    #[test]
+    fn a_seek_lands_and_keeps_moving() {
+        let t0 = Instant::now();
+        let mut clock = PositionClock::new(t0);
+        let mut snap = DemoSource::new().snapshot();
+        assert!(
+            matches!(snap.state, island_core::playback::PlaybackState::Playing),
+            "the demo source plays, so the clock must advance"
+        );
+        clock.anchor(&snap, t0);
+        let duration = snap.track.as_ref().expect("a demo track").duration_ms;
+
+        // A second in, the bar has moved on its own.
+        let natural = clock.progress(t0 + Duration::from_secs(1), duration);
+        assert!(natural > 0.0, "the bar must advance while playing");
+
+        // Then a click at 60 % of the track.
+        let target = duration * 0.6;
+        clock.jump(target, t0);
+        snap.position_ms = target;
+        let landed = clock.progress(t0, duration);
+        assert!(
+            (landed - 0.6).abs() < 0.005,
+            "the bar must land on the seek, got {landed}"
+        );
+
+        // And it must keep moving from the new position, not freeze there.
+        let later = clock.progress(t0 + Duration::from_secs(2), duration);
+        assert!(
+            later > landed,
+            "the bar must move on after a seek: {landed} then {later}"
+        );
+    }
+
+    /// The guard itself: the same name cannot be acquired twice, and releasing
+    /// it makes the name available again.
+    #[test]
+    fn a_second_instance_is_refused() {
+        let name = r"Local\island.test_instance";
+        let first = SingleInstance::acquire(name).expect("first acquire should succeed");
+        assert!(
+            SingleInstance::acquire(name).is_none(),
+            "a second acquire on the same name must be refused"
+        );
+        drop(first);
+        assert!(
+            SingleInstance::acquire(name).is_some(),
+            "the name should be free again once released"
+        );
+    }
+
+    /// A composed frame owns the whole surface: pixels the new frame does not
+    /// draw must go transparent, not keep whatever the last frame left there.
+    #[test]
+    fn composing_clears_stale_pixels() {
+        let mut raster = text::TextRaster::new();
+        let mut buf = vec![0xFF12_3456; 792 * 200]; // stale magenta everywhere
+        let s = Scene {
+            expand: 0.0,
+            shown: 1.0,
+            title: "t",
+            artist: "a",
+            progress: 0.0,
+            position_ms: 0.0,
+            duration_ms: 0.0,
+            meter: [0.0; 3],
+            playing: false,
+            lyric: None,
+        };
+        compose_frame(&mut buf, 792, 200, &s, &mut raster, None);
+        // Top-left is outside the pill: it must be cleared, not left stale.
+        assert_eq!(buf[0], 0, "stale pixels must be cleared each frame");
+        assert!(buf.iter().all(|p| p >> 24 <= 0xFF));
+    }
+
+    /// The card shows the line being sung, the one coming up, and how far
+    /// through the current line playback is.
+    #[test]
+    fn the_card_picks_the_line_being_sung() {
+        let lyrics = island_core::lrc::Lyrics::parse_lrc("[00:01.00]one\n[00:10.00]two\n[00:20.00]three")
+            .expect("timed lyrics");
+        let at = lyric_at(&lyrics, 11_500).expect("a line is playing");
+        assert_eq!(lyrics.lines[at.index].text, "two");
+        assert_eq!(at.next.map(|i| lyrics.lines[i].text.as_str()), Some("three"));
+        assert!(
+            (at.fill - 0.15).abs() < 0.02,
+            "1.5 s into a 10 s line should be 15 %, got {}",
+            at.fill
+        );
+
+        // Before the first timestamp, and for untimed lyrics, nothing shows.
+        assert!(lyric_at(&lyrics, 0).is_none());
+        let plain = island_core::lrc::Lyrics::plain("a\nb");
+        assert!(lyric_at(&plain, 5_000).is_none(), "untimed lyrics have no position");
+    }
+
+    /// Ink inside a card-local rect, in buffer coordinates.
+    fn ink_in(buf: &[u32], w: u32, rect: island_core::geometry::Rect) -> usize {
+        let m = MARGIN as f32;
+        let h = (buf.len() as u32) / w;
+        let x0 = (rect.x + m).max(0.0) as u32;
+        let x1 = (rect.x + rect.w + m).min(w as f32) as u32;
+        let y0 = (rect.y + m).max(0.0) as u32;
+        let y1 = (rect.y + rect.h + m).min(h as f32) as u32;
+        let mut n = 0;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let p = buf[(y * w + x) as usize];
+                if (p >> 24) == 255 && ((p >> 16) & 0xFF) < 170 {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    /// The clock is what makes the scrub bar read as progress: both ends of
+    /// the row must carry real glyphs, and neither when the length is unknown.
+    #[test]
+    fn the_open_card_shows_the_track_clock() {
+        let (w, h) = canvas(1.0);
+        let mut raster = text::TextRaster::new();
+        let lyric = layout::LyricView { text: "a line of lyric", next: None, fill: 0.3 };
+        let mut buf = vec![0u32; (w * h) as usize];
+        compose_frame(&mut buf, w, h, &scene(1.0, Some(lyric)), &mut raster, None);
+
+        let (elapsed, total) = layout::scrub_labels(layout::BAR_W, layout::BAR_H);
+        let left = ink_in(&buf, w, elapsed);
+        let right = ink_in(&buf, w, total);
+        assert!(left > 15, "elapsed time is not legible: {left} ink px");
+        assert!(right > 15, "total time is not legible: {right} ink px");
+
+        // An unknown length shows no clock at all rather than a false 0:00.
+        let mut unknown = scene(1.0, Some(lyric));
+        unknown.duration_ms = 0.0;
+        let mut blank = vec![0u32; (w * h) as usize];
+        compose_frame(&mut blank, w, h, &unknown, &mut raster, None);
+        assert_eq!(ink_in(&blank, w, elapsed), 0);
+        assert_eq!(ink_in(&blank, w, total), 0);
+    }
+
+    /// Dragging the scrub bar must map pixels to the right moment, and must
+    /// clamp instead of seeking outside the track.
+    #[test]
+    fn scrub_clicks_map_to_the_right_moment() {
+        let track = layout::scrub_track(760.0, layout::BAR_H);
+        let dur = 200_000.0;
+
+        assert_eq!(scrub_target_ms(track, track.x, dur), Some(0.0));
+        assert_eq!(scrub_target_ms(track, track.right(), dur), Some(dur));
+        let mid = scrub_target_ms(track, track.mid_x(), dur).unwrap();
+        assert!((mid - dur / 2.0).abs() < 1.0, "midpoint should be half, got {mid}");
+
+        // Dragging past either end clamps rather than seeking out of range.
+        assert_eq!(scrub_target_ms(track, track.x - 500.0, dur), Some(0.0));
+        assert_eq!(scrub_target_ms(track, track.right() + 500.0, dur), Some(dur));
+        // A track of unknown length cannot be seeked, and neither can a void.
+        assert_eq!(scrub_target_ms(track, track.mid_x(), 0.0), None);
+        assert_eq!(scrub_target_ms(island_core::Rect::default(), 10.0, dur), None);
+    }
+
+    /// The click map must agree with the drawn buttons, and must not react at
+    /// all while the bar is closed.
+    #[test]
+    fn transport_clicks_land_on_the_drawn_buttons() {
+        let playing = true;
+        let buttons = layout::transport_buttons(1.0, playing);
+        assert_eq!(buttons.len(), 3);
+
+        for b in &buttons {
+            let hit = transport_hit(1.0, playing, b.rect.mid_x(), b.rect.mid_y());
+            assert_eq!(hit, Some(b.icon), "centre of {:?} should hit it", b.icon);
+        }
+        // The central glyph reflects playback state.
+        assert_eq!(transport_hit(1.0, true, buttons[1].rect.mid_x(), buttons[1].rect.mid_y()), Some(layout::Icon::Pause));
+        assert_eq!(transport_hit(1.0, false, buttons[1].rect.mid_x(), buttons[1].rect.mid_y()), Some(layout::Icon::Play));
+
+        // Well away from the row, and in the collapsed pill, nothing is hit.
+        assert_eq!(transport_hit(1.0, playing, 5.0, 5.0), None);
+        assert_eq!(transport_hit(0.0, playing, buttons[0].rect.mid_x(), buttons[0].rect.mid_y()), None);
+    }
+
+    #[test]
+    fn meter_is_flat_when_paused_and_bounded_when_playing() {
+        assert_eq!(meter_levels(false, 1.23), [0.12; 3]);
+        for i in 0..200 {
+            let t = i as f32 * 0.037;
+            for v in meter_levels(true, t) {
+                assert!((0.08..=1.0).contains(&v), "meter level out of range: {v}");
+            }
+        }
+    }
+
+    #[test]
+    fn canvas_matches_the_designed_sizes() {
+        // The pill is 200x34 and the bar 760x180, plus the shadow margin.
+        assert_eq!(canvas(0.0), (200 + 32, 34 + 32));
+        assert_eq!(canvas(1.0), (760 + 32, 180 + 32));
+    }
+
+    /// Regression: the first version of the text pass replaced the mask DIB with
+    /// a stock 1x1 bitmap on the first font switch, so nothing was drawn at all.
+    #[test]
+    fn collapsed_pill_draws_title_and_artist() {
+        let mut raster = text::TextRaster::new();
+        let (w, h) = canvas(0.0);
+        let mut buf = vec![0u32; (w * h) as usize];
+        compose_frame(&mut buf, w, h, &scene(0.0, None), &mut raster, None);
+
+        let ink = dark_pixels(&buf, 0, h, w);
+        assert!(ink > 40, "expected title and artist ink, found {ink} dark pixels");
+    }
+
+    #[test]
+    fn expanded_bar_draws_title_artist_and_lyrics() {
+        let mut raster = text::TextRaster::new();
+        let (w, h) = canvas(1.0);
+        let mut buf = vec![0u32; (w * h) as usize];
+        let lyric = layout::LyricView {
+            text: "and the needle drops on a quiet room",
+            next: Some("we let the evening say the rest"),
+            fill: 0.5,
+        };
+        compose_frame(&mut buf, w, h, &scene(1.0, Some(lyric)), &mut raster, None);
+
+        let ink = dark_pixels(&buf, 0, h, w);
+        assert!(ink > 150, "expected title, artist and lyric ink, found {ink}");
+
+        // The karaoke fill must actually recolour part of the line blue.
+        let blue = buf
+            .iter()
+            .filter(|p| {
+                let a = **p >> 24;
+                let r = (**p >> 16) & 0xFF;
+                let b = **p & 0xFF;
+                a == 255 && b > 140 && r < 120
+            })
+            .count();
+        assert!(blue > 30, "karaoke fill should tint the sung half, found {blue}");
+    }
+
+    /// Text has to stay inside the surface. A rect outside the canvas used to
+    /// pass silently because the composite loop just skipped the pixels.
+    #[test]
+    fn every_text_run_stays_on_the_canvas() {
+        let mut raster = text::TextRaster::new();
+        for expand in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            let (w, h) = canvas(expand);
+            let lyric = layout::LyricView { text: "a line of lyric", next: None, fill: 0.3 };
+            let mut buf = vec![0u32; (w * h) as usize];
+            compose_frame(&mut buf, w, h, &scene(expand, Some(lyric)), &mut raster, None);
+
+            let theme = island_core::theme::light();
+            let state = layout::State {
+                expand,
+                title: "Basement Sessions",
+                artist: "Karriem Riggins",
+                has_art: true,
+                playing: true,
+                progress: 0.38,
+                position_ms: 71_000.0,
+                duration_ms: 189_000.0,
+                meter: [0.4, 0.85, 0.25],
+                lyric: Some(lyric),
+            };
+            for d in layout::build(&state, &theme) {
+                if let layout::Draw::Text { rect, .. } = d {
+                    assert!(
+                        rect.x + MARGIN as f32 >= 0.0
+                            && rect.y + MARGIN as f32 >= 0.0
+                            && rect.x + rect.w + MARGIN as f32 <= w as f32
+                            && rect.y + rect.h + MARGIN as f32 <= h as f32,
+                        "text rect {rect:?} escapes {w}x{h} at expand={expand}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hidden_frame_has_no_ink() {
+        let mut raster = text::TextRaster::new();
+        let (w, h) = canvas(0.0);
+        let mut buf = vec![0u32; (w * h) as usize];
+        let mut s = scene(0.0, None);
+        s.shown = 0.0;
+        compose_frame(&mut buf, w, h, &s, &mut raster, None);
+        assert!(buf.iter().all(|p| *p == 0), "a hidden island must be fully transparent");
+    }
+}

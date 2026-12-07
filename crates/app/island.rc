@@ -1,0 +1,2 @@
+// The exe icon. Pulled in by build.rs when the Windows SDK's rc.exe is around.
+101 ICON "../../assets/island.ico"
