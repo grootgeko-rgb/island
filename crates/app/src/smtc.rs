@@ -16,7 +16,6 @@ use island_core::playback::{Artwork, PlaybackSource, PlaybackState, Snapshot, Tr
 use crate::art;
 use std::ptr;
 
-use windows::Foundation::TimeSpan;
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession, GlobalSystemMediaTransportControlsSessionManager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus,
@@ -24,6 +23,15 @@ use windows::Media::Control::{
 
 pub struct SmtcSource {
     manager: Option<GlobalSystemMediaTransportControlsSessionManager>,
+    /// The session currently being followed.
+    ///
+    /// Finding it means enumerating every session Windows knows and asking each
+    /// for its playback status. That is a cross-process round trip per session,
+    /// and it used to run again for every transport button — so a click waited
+    /// on an enumeration before it could do anything. While a session is
+    /// playing it is cached; a paused one is re-resolved, because that is
+    /// exactly when a different app may have taken over.
+    session: Option<GlobalSystemMediaTransportControlsSession>,
     /// Last good reading, returned when Windows has no session at all so a
     /// transient failure does not blank the island mid-song.
     last: Snapshot,
@@ -43,6 +51,7 @@ impl SmtcSource {
         }
         Self {
             manager: None,
+            session: None,
             last: Snapshot::default(),
             art: None,
             art_key: String::new(),
@@ -66,8 +75,25 @@ impl SmtcSource {
     /// browser window, can hold "current" while another tab is the one making
     /// sound. So prefer an actively playing session and fall back to current.
     fn session(&mut self) -> Option<GlobalSystemMediaTransportControlsSession> {
+        use GlobalSystemMediaTransportControlsSessionPlaybackStatus as S;
+
+        // Fast path: the session we are following is still playing, so nothing
+        // else can be the one making sound. This is the case on every transport
+        // click and on most polls.
+        if let Some(cached) = self.session.clone() {
+            let status = cached.GetPlaybackInfo().and_then(|i| i.PlaybackStatus());
+            match status {
+                Ok(S::Playing) => return Some(cached),
+                Err(_) => self.session = None,
+                // Paused or stopped: another session may have taken over, which
+                // is the whole reason the enumeration exists.
+                Ok(_) => {}
+            }
+        }
+
         let manager = self.manager()?;
         let current = manager.GetCurrentSession().ok();
+        let mut found = None;
 
         if let Ok(sessions) = manager.GetSessions() {
             let count = sessions.Size().unwrap_or(0);
@@ -78,17 +104,19 @@ impl SmtcSource {
                 let is_playing = session
                     .GetPlaybackInfo()
                     .and_then(|info| info.PlaybackStatus())
-                    .map(|st| st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
+                    .map(|st| st == S::Playing)
                     .unwrap_or(false);
                 playing.push(is_playing);
                 handles.push(session);
             }
             if let Some(i) = first_playing(&playing) {
-                return handles.into_iter().nth(i);
+                found = handles.into_iter().nth(i);
             }
         }
 
-        current
+        let chosen = found.or(current);
+        self.session = chosen.clone();
+        chosen
     }
 
     /// Every session Windows knows about, with enough detail to tell a live one
@@ -281,7 +309,6 @@ impl PlaybackSource for SmtcSource {
         let _ = session
             .TryChangePlaybackPositionAsync(ticks)
             .and_then(|op| op.join());
-        let _: Option<TimeSpan> = None;
     }
 
     fn artwork(&mut self) -> Option<&Artwork> {

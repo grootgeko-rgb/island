@@ -10,8 +10,12 @@
 //! the whole visual design unit-testable and keeps per-frame work to a handful
 //! of spring steps.
 //!
-//! Note: `Draw` owns its strings. That allocates on *state change*, not per
-//! frame, which is the distinction that keeps the render loop allocation-free.
+//! Note: `Draw` owns its strings, so a build allocates a handful of small
+//! `String`s (title, artist, two lyric runs, two clocks). That was once
+//! described here as "state change only", which was wrong — `build` runs per
+//! frame. It is a few hundred nanoseconds against a multi-millisecond raster, so
+//! it is left alone deliberately; if the paint path ever gets cheap enough for
+//! it to matter, the fix is borrowed `&str` in `Draw::Text`, not a cache.
 
 use crate::geometry::{hit_rounded, lerp, smoothstep, Color, Radii, Rect};
 use crate::theme::Theme;
@@ -66,6 +70,15 @@ pub enum Draw {
         color: Color,
     },
     Fill {
+        rect: Rect,
+        radii: Radii,
+        color: Color,
+    },
+    /// The island's own opaque surface. Its own variant rather than another
+    /// `Fill` because it is the one layer that never changes once the shape has
+    /// settled: the renderer caches it together with the shadow and the ring,
+    /// and anything that is *not* the body can be redrawn on top of that cache.
+    Body {
         rect: Rect,
         radii: Radii,
         color: Color,
@@ -176,7 +189,7 @@ pub fn build(state: &State<'_>, theme: &Theme) -> Vec<Draw> {
         blur: lerp(10.0, 26.0, t),
         color: theme.shadow,
     });
-    out.push(Draw::Fill { rect: outer, radii: Radii::all(radius), color: theme.surface });
+    out.push(Draw::Body { rect: outer, radii: Radii::all(radius), color: theme.surface });
 
     // Artwork: circle → rounded square, on the same curve as the window.
     let art = art_rect(t);
@@ -610,8 +623,11 @@ mod tests {
             let mut s = state();
             s.expand = i as f32 / 20.0;
             for d in build(&s, &th) {
-                if let Draw::Fill { rect, .. } = d {
-                    assert!(rect.x.is_finite() && rect.w.is_finite() && rect.w >= 0.0);
+                match d {
+                    Draw::Fill { rect, .. } | Draw::Body { rect, .. } => {
+                        assert!(rect.x.is_finite() && rect.w.is_finite() && rect.w >= 0.0);
+                    }
+                    _ => {}
                 }
             }
         }

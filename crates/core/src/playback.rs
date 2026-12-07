@@ -178,6 +178,9 @@ pub struct PositionClock {
     /// Consecutive readings that agreed with a frozen clock and kept it
     /// stopped. Bounded, so a permanently stuck `Paused` cannot hold the bar.
     since_freeze: u32,
+    /// Whether any reading has been taken yet. The first one has nothing to
+    /// compare against, so movement cannot be inferred from it.
+    anchored: bool,
 }
 
 impl PositionClock {
@@ -188,6 +191,7 @@ impl PositionClock {
             running: false,
             previous_ms: None,
             since_freeze: 0,
+            anchored: false,
         }
     }
 
@@ -195,6 +199,21 @@ impl PositionClock {
     /// normally a moment before this call, not now.
     pub fn anchor(&mut self, snap: &Snapshot, read_at: Instant) {
         let claims_stopped = matches!(snap.state, PlaybackState::Paused | PlaybackState::Stopped);
+
+        // The first reading has nothing to compare against, so there is no
+        // movement to infer: adopt its position and believe its status flag.
+        // Inferring movement from the initial zero anchor made a player that was
+        // already paused at launch look like it was running.
+        if !self.anchored {
+            self.anchored = true;
+            self.anchor_ms = snap.position_ms;
+            self.anchor_at = read_at;
+            self.running = !claims_stopped;
+            self.previous_ms = Some(snap.position_ms);
+            self.since_freeze = 0;
+            return;
+        }
+
         // Two readings with the same position are a pause. While we are frozen
         // the comparison has to be against the frozen position rather than the
         // last reading: a browser can hand out a stale, unchanging figure from
@@ -207,7 +226,7 @@ impl PositionClock {
         };
         // A position that moved since the last reading proves the player is
         // running, whatever its status flag says.
-        let moved = reference.is_none_or(|prev| (snap.position_ms - prev).abs() >= 1.0);
+        let moved = reference.is_some_and(|prev| (snap.position_ms - prev).abs() >= 1.0);
         self.previous_ms = Some(snap.position_ms);
         // A stale figure only counts as a pause once it has repeated: a single
         // repeat is what every poll looks like the moment a browser stops
@@ -241,10 +260,15 @@ impl PositionClock {
     /// A seek we performed ourselves. The player answers a poll later, and its
     /// answer is often still the old position, so nothing that arrives in the
     /// meantime may undo this.
-    pub fn jump(&mut self, ms: f64, at: Instant) {
+    ///
+    /// `running` is whether the clock was advancing *before* the seek. It must
+    /// be passed in rather than assumed: seeking a paused player used to set the
+    /// clock running, so the bar crept away from the point that was clicked and
+    /// then froze a poll later, roughly half a second past it.
+    pub fn jump(&mut self, ms: f64, at: Instant, running: bool) {
         self.anchor_ms = ms;
         self.anchor_at = at;
-        self.running = true;
+        self.running = running;
         self.previous_ms = None;
         self.since_freeze = 0;
     }
@@ -606,7 +630,7 @@ mod tests {
         // our clock has run past any figure the player still holds.
         clock.anchor(&browser_snap(PlaybackState::Playing, 0.0), t0);
         let seek_at = t0 + Duration::from_secs(60);
-        clock.jump(74_000.0, seek_at);
+        clock.jump(74_000.0, seek_at, true);
         assert_eq!(clock.position_ms(seek_at), 74_000.0);
         let t1 = seek_at + Duration::from_secs(2);
         assert!((clock.position_ms(t1) - 76_000.0).abs() < 1.0, "seeking resumes playback");
@@ -618,6 +642,26 @@ mod tests {
         // A reading at least as far along as we are finally agrees with us.
         clock.anchor(&browser_snap(PlaybackState::Playing, 80_000.0), t1);
         assert_eq!(clock.position_ms(t1), 80_000.0);
+    }
+
+    /// Seeking a paused player must leave the bar exactly where it was put.
+    /// The seek used to start the clock unconditionally, so the bar crept for a
+    /// poll and then froze about half a second past the point that was clicked.
+    #[test]
+    fn seeking_a_paused_track_does_not_start_the_clock() {
+        let t0 = Instant::now();
+        let mut clock = PositionClock::new(t0);
+        clock.anchor(&browser_snap(PlaybackState::Paused, 40_000.0), t0);
+        assert!(!clock.is_running(), "a paused reading stops the clock");
+
+        let seek_at = t0 + Duration::from_secs(1);
+        clock.jump(120_000.0, seek_at, false);
+        assert!(!clock.is_running(), "a paused seek must not start the clock");
+        assert_eq!(
+            clock.position_ms(seek_at + Duration::from_secs(5)),
+            120_000.0,
+            "the bar must stay on the seek, not drift off it"
+        );
     }
 
     #[test]

@@ -131,14 +131,14 @@ fn make_icon(n: u32) -> Option<HICON> {
         );
         // All-zero mask: transparency comes from the alpha channel.
         let mask = CreateBitmap(n as i32, n as i32, 1, 1, ptr::null());
-        let mut icon_info = ICONINFO {
+        let icon_info = ICONINFO {
             fIcon: 1,
             xHotspot: 0,
             yHotspot: 0,
             hbmMask: mask,
             hbmColor: color,
         };
-        let icon = CreateIconIndirect(&mut icon_info);
+        let icon = CreateIconIndirect(&icon_info);
         DeleteObject(color as HGDIOBJ);
         DeleteObject(mask as HGDIOBJ);
         DeleteDC(dc);
@@ -293,7 +293,7 @@ mod tests {
         let mut blobs: Vec<Vec<u8>> = Vec::new();
         for (n, px) in &images {
             // BITMAPINFOHEADER + BGRA rows bottom-up + 1bpp AND mask.
-            let mask_stride = ((n + 31) / 32) * 4;
+            let mask_stride = n.div_ceil(32) * 4;
             let mut blob: Vec<u8> = Vec::new();
             // BITMAPINFOHEADER: biPlanes and biBitCount are 16-bit, not 32.
             blob.extend_from_slice(&40u32.to_le_bytes());

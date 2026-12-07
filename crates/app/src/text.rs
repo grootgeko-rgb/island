@@ -122,7 +122,12 @@ impl TextRaster {
             }
 
             TextOutW(self.dc, 0, 0, wide.as_ptr(), wide.len() as i32);
-            self.extent = (size.cx, size.cy);
+            // Clamped to the mask: `coverage` indexes `y * cap.0 + x`, so an
+            // extent wider than the DIB would read the next row's pixels (and
+            // run off the allocation on the last row). Nothing currently asks
+            // for a 640 px run, but the invariant belongs here, not in the
+            // layout's good manners.
+            self.extent = (size.cx.min(self.cap.0), size.cy.min(self.cap.1));
         }
         self.extent
     }
@@ -227,26 +232,39 @@ unsafe fn make_dib(dc: HDC, w: i32, h: i32) -> (HBITMAP, *mut u32) {    let bi =
 
 /// Composite a list of strings into the premultiplied BGRA surface.
 ///
+/// `scale` is device pixels per logical pixel, applied to the font size: the
+/// layout asks for 22 px of lyric type and a 150 % display gets 33 device px of
+/// it, so the card grows with the desktop instead of shrinking against it.
+///
 /// Text is never hard-cut mid-glyph. Centred runs (lyrics) shrink to fit the
 /// available width; left-aligned runs (titles) truncate on an ellipsis.
-pub fn draw_items(raster: &mut TextRaster, buf: &mut [u32], cw: u32, ch: u32, items: &[Item<'_>]) {
+pub fn draw_items(
+    raster: &mut TextRaster,
+    buf: &mut [u32],
+    cw: u32,
+    ch: u32,
+    items: &[Item<'_>],
+    scale: f32,
+) {
+    let scale = if scale > 0.0 { scale } else { 1.0 };
     for item in items {
         if item.text.is_empty() || item.opacity <= 0.003 {
             continue;
         }
         let limit = item.w.max(1.0);
-        let requested = item.px.round().max(6.0) as i32;
+        let base = item.px * scale;
+        let requested = base.round().max(6.0) as i32;
         let mut px = requested;
 
-        let width = raster.measure(item.text, item.px, item.weight);
+        let width = raster.measure(item.text, base, item.weight);
         let mut owned = String::new();
         if item.center && width as f32 > limit {
             // Shrink rather than clip: an oversized lyric line should still be
             // readable, just smaller. The floor stops it becoming a smudge.
-            let floor = (item.px * 0.62).max(11.0);
-            px = ((item.px * limit / width as f32).max(floor).round() as i32).min(requested);
+            let floor = (base * 0.62).max(11.0 * scale);
+            px = ((base * limit / width as f32).max(floor).round() as i32).min(requested);
         } else if !item.center && width as f32 > limit {
-            owned = ellipsise(raster, item.text, px, item.weight, limit);
+            owned = ellipsise(raster, item.text, requested, item.weight, limit);
         }
         let text = if owned.is_empty() { item.text } else { owned.as_str() };
 
@@ -399,7 +417,7 @@ mod tests {
 
     fn run(raster: &mut TextRaster, item: &Item<'_>, w: u32, h: u32) -> Vec<u32> {
         let mut buf = vec![0u32; (w * h) as usize];
-        draw_items(raster, &mut buf, w, h, std::slice::from_ref(item));
+        draw_items(raster, &mut buf, w, h, std::slice::from_ref(item), 1.0);
         buf
     }
 

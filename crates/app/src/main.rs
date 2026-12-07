@@ -50,7 +50,7 @@ use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_ME
 use windows_sys::Win32::System::Threading::{
     CreateMutexW,GetCurrentProcess, GetProcessTimes};
 use windows_sys::Win32::UI::HiDpi::{
-    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, ReleaseCapture, SetCapture, MOD_ALT, MOD_CONTROL, VK_SPACE,
@@ -61,9 +61,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     PostQuitMessage, RegisterClassW, SetLayeredWindowAttributes, SetTimer,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow,
     CREATESTRUCTW, GWLP_USERDATA, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, MSG,
-    SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_DESTROY, WM_HOTKEY,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_NCHITTEST, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE,
+    WM_NCHITTEST, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 /// Transparent gutter reserved for the halo, in device pixels.
@@ -84,6 +85,11 @@ const FRAME_MS: u32 = 16;
 /// smooth for motion this slow (the scrubber crosses ~2 px a second) and costs
 /// a fraction of the 60 Hz animation loop.
 const PRESENT_MS: u32 = 100;
+/// The same tick, faster, while the lyric band is on screen. A lyric line
+/// changes on a timestamp, so a 100 ms tick can put it up to 100 ms late — and
+/// "the lyrics are a little behind" is exactly what that looks like. At 20 Hz
+/// the worst case is 50 ms, and the repaint itself is a cached-chrome blit.
+const PRESENT_LYRICS_MS: u32 = 50;
 /// How often pointer messages may re-arm the hover watch. A continuously
 /// moving pointer still gets its grace period extended this often.
 const WATCH_TOUCH_MS: u32 = 1_000;
@@ -188,6 +194,24 @@ struct Options {
     /// Lyrics read from a file instead of the network, for offline use and for
     /// checking the open card without waiting on LRCLIB.
     sidecar: Option<island_core::lrc::Lyrics>,
+    /// Milliseconds added to the playback position before it picks a lyric line.
+    lyric_offset: f64,
+    /// Which script the lyrics should be in when the source offers both.
+    script: lyrics::Script,
+}
+
+/// How often a settled card is redrawn.
+///
+/// Faster while the lyric band is up: a line change is an event at a timestamp
+/// rather than a smooth motion, so the tick *is* the quantisation error on it.
+/// A 100 ms tick put every line change up to 100 ms late, which is what "the
+/// lyrics are a little behind" looks like when nothing else is wrong.
+fn present_interval(expand: f32) -> u32 {
+    if expand > 0.9 {
+        PRESENT_LYRICS_MS
+    } else {
+        PRESENT_MS
+    }
 }
 
 /// Stand-in for a real spectrum analyser: three bars drifting at different
@@ -259,19 +283,18 @@ struct Scene<'a> {
 }
 
 /// Draw one complete frame: shapes first, then text on top.
+///
+/// `surface` carries the device size, the halo gutter and the DPI scale; the
+/// layout is always evaluated in logical pixels, so everything the text pass
+/// receives is multiplied here rather than in `island-core`.
 fn compose_frame(
     buf: &mut [u32],
-    w: u32,
-    h: u32,
+    surface: render::Surface,
     scene: &Scene<'_>,
     raster: &mut text::TextRaster,
+    renderer: &mut render::Renderer,
     cover: Option<&island_core::Artwork>,
 ) {
-    // `UpdateLayeredWindow` blits the whole DIB, so any pixel not written this
-    // frame keeps last frame's value — old text haunted the card as faint ghost
-    // glyphs wherever the new frame drew nothing. Clearing here keeps the rule
-    // "compose_frame owns the whole surface" testable.
-    buf.fill(0);
     let theme = island_core::theme::light();
     let state = layout::State {
         expand: scene.expand,
@@ -291,25 +314,19 @@ fn compose_frame(
 
     let show = scene.shown.clamp(0.0, 1.0);
     let lift = (1.0 - show) * 7.0;
-    render::draw_shapes(
-        buf,
-        w,
-        h,
-        &draws,
-        MARGIN as f32,
-        render::Reveal { lift, alpha: show },
-        cover,
-    );
+    // `renderer.draw` clears the surface itself. It used to be cleared here as
+    // well, which meant a 792 x 200 memset twice per frame for no reason.
+    renderer.draw(buf, surface, &draws, render::Reveal { lift, alpha: show }, cover);
 
-    let margin = MARGIN as f32;
+    let (m, s) = (surface.margin, surface.scale);
     let items: Vec<text::Item<'_>> = draws
         .iter()
         .filter_map(|d| match d {
             layout::Draw::Text { rect, px, weight, color, align, text, fill } => Some(text::Item {
                 text: text.as_str(),
-                x: rect.x + margin,
-                y: rect.y + margin - lift,
-                w: rect.w,
+                x: rect.x * s + m,
+                y: rect.y * s + m - lift * s,
+                w: rect.w * s,
                 px: *px,
                 weight: *weight,
                 color: *color,
@@ -322,7 +339,7 @@ fn compose_frame(
             _ => None,
         })
         .collect();
-    text::draw_items(raster, buf, w, h, &items);
+    text::draw_items(raster, buf, surface.w, surface.h, &items, s);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -377,6 +394,18 @@ struct App {
     /// Track the current `cover` belongs to, so it is only refreshed on change.
     cover_key: String,
     raster: text::TextRaster,
+    /// Keeps the shadow, body and ring between frames. The card repaints from a
+    /// clock, so without this ~90 % of every repaint redraws pixels that cannot
+    /// have changed.
+    renderer: render::Renderer,
+    /// Device pixels per logical pixel, from the window's DPI. The layout is
+    /// logical; this is the only place it becomes physical.
+    scale: f32,
+    /// Milliseconds added to the playback position before it is used to pick a
+    /// lyric line. Cancels output latency the player cannot report.
+    lyric_offset: f64,
+    /// Which script the lyrics should be in when the source has both.
+    script: lyrics::Script,
     /// Should the island be on screen at all.
     want_visible: bool,
     /// Do not hide before this moment; refreshed on every observed pointer move.
@@ -411,6 +440,9 @@ struct App {
     /// repaints that keep the bar and the lyric line current. Counted apart so
     /// the selftest can show that the presentation path really runs.
     presented: u32,
+    /// Paint time of those settled repaints, kept apart so the number the
+    /// chrome cache is supposed to improve can actually be read out.
+    presented_ms_sum: f32,
     frame_ms_sum: f32,
     worst_ms: f32,
     ulp_failures: u32,
@@ -472,6 +504,10 @@ impl App {
                 cover: None,
                 cover_key: String::new(),
                 raster: text::TextRaster::new(),
+                renderer: render::Renderer::cached(),
+                scale: 1.0,
+                lyric_offset: opts.lyric_offset,
+                script: opts.script,
                 want_visible: true,
                 hide_not_before: t_start + Duration::from_millis(STARTUP_MS as u64),
                 watch_due: t_start,
@@ -488,6 +524,7 @@ impl App {
                 finished: false,
                 frames: 0,
                 presented: 0,
+                presented_ms_sum: 0.0,
                 frame_ms_sum: 0.0,
                 worst_ms: 0.0,
                 ulp_failures: 0,
@@ -531,9 +568,13 @@ impl App {
     }
 
     fn paint(&mut self) {
+        let scale = self.scale;
+        // The gutter scales with the card, or the halo would be clipped on a
+        // high-DPI display exactly where it is most visible.
+        let margin = (MARGIN as f32 * scale).round();
         let (shape_w, shape_h) = layout::window_size(self.expand.value);
-        let cw = shape_w.ceil() as i32 + MARGIN * 2;
-        let ch = shape_h.ceil() as i32 + MARGIN * 2;
+        let cw = (shape_w * scale).ceil() as i32 + (margin * 2.0) as i32;
+        let ch = (shape_h * scale).ceil() as i32 + (margin * 2.0) as i32;
         self.ensure_canvas(cw, ch);
 
         let len = (cw * ch) as usize;
@@ -566,7 +607,11 @@ impl App {
         // The current lyric line, owned here so the scene can borrow it. The
         // demo loop only runs under --demo; real playback resolves the line
         // from the fetched lyrics at the interpolated position.
-        let at_ms = position_ms.max(0.0) as u64;
+        //
+        // The offset is applied here, not to the clock: it is a correction for
+        // the listener's output latency, so the bar keeps telling the truth
+        // about the track while the words land on the beat they are sung to.
+        let at_ms = (position_ms + self.lyric_offset).max(0.0) as u64;
         let (lyric_text, lyric_next, lyric_fill);
         if let Some(demo) = self.lyric.as_mut() {
             let t = self.t_start.elapsed().as_secs_f32();
@@ -607,16 +652,16 @@ impl App {
         };
         compose_frame(
             buf,
-            cw as u32,
-            ch as u32,
+            render::Surface::new(cw as u32, ch as u32, margin, scale),
             &scene,
             &mut self.raster,
+            &mut self.renderer,
             self.cover.as_ref(),
         );
 
         let (sw, _) = screen_size();
         let x = (sw - cw) / 2;
-        let y = -MARGIN;
+        let y = -(margin as i32);
         self.origin = (x, y);
 
         unsafe {
@@ -679,6 +724,7 @@ impl App {
             self.frames += 1;
             if !moving && self.presenting() {
                 self.presented += 1;
+                self.presented_ms_sum += frame_ms;
             }
             self.frame_ms_sum += frame_ms;
             self.worst_ms = self.worst_ms.max(frame_ms);
@@ -700,7 +746,8 @@ impl App {
         self.on_settled();
         if self.presenting() {
             trace(&format!("repaint at {} ms", self.t_start.elapsed().as_millis()));
-            unsafe { SetTimer(self.hwnd_island, TIMER_ANIM, PRESENT_MS, None) };
+            let ms = present_interval(self.expand.value);
+            unsafe { SetTimer(self.hwnd_island, TIMER_ANIM, ms, None) };
         }
     }
 
@@ -790,14 +837,18 @@ impl App {
             self.clock.is_running(),
         );
 
+        // Anchor on the instant the reading was *requested*, not on when it
+        // landed. A snapshot is several cross-process round trips — and a cover
+        // decode on a track change — so anchoring at the end made the island's
+        // clock permanently that much behind the audio, which is exactly how a
+        // lyric line ends up a little late.
+        let read_at = Instant::now();
         self.snap = self.source.snapshot();
         // A reading with no track says nothing about playback: there is no
         // session to describe, so it must not freeze the clock the way a real
         // pause would.
         if self.snap.track.is_some() {
-            // Anchor the clock on the instant the reading was taken, not on when
-            // it landed: a snapshot costs a few milliseconds of round trips.
-            self.clock.anchor(&self.snap, Instant::now());
+            self.clock.anchor(&self.snap, read_at);
         }
         // Decoding a cover costs a round trip, so take the new one only when the
         // track actually changed.
@@ -865,6 +916,7 @@ impl App {
                 title: t.title.clone(),
                 album: t.album.clone(),
                 duration_ms: t.duration_ms,
+                script: self.script,
             })
         });
         match query {
@@ -1002,16 +1054,29 @@ impl App {
         if unsafe { GetCursorPos(&mut p) } == 0 {
             return false;
         }
-        let lx = (p.x - self.origin.0) as f32 - MARGIN as f32;
-        let ly = (p.y - self.origin.1) as f32 - MARGIN as f32;
+        let (lx, ly) = self.screen_to_shape(p.x, p.y);
         layout::hit_local(self.expand.value, lx, ly)
+    }
+
+    /// Screen coordinates → shape-local logical coordinates. The layout is
+    /// logical; the window is physical, so the DPI scale has to be undone here
+    /// or a click lands somewhere other than where the pointer is.
+    fn screen_to_shape(&self, sx: i32, sy: i32) -> (f32, f32) {
+        let s = self.scale.max(0.01);
+        let m = (MARGIN as f32 * s).round();
+        (
+            ((sx - self.origin.0) as f32 - m) / s,
+            ((sy - self.origin.1) as f32 - m) / s,
+        )
     }
 
     /// Client coordinates → shape-local, undoing the halo margin and the lift
     /// the reveal animation applies.
     fn shape_point(&self, cx: i32, cy: i32) -> (f32, f32) {
-        let lift = (1.0 - self.shown.value.clamp(0.0, 1.0)) * 7.0;
-        (cx as f32 - MARGIN as f32, cy as f32 - MARGIN as f32 + lift)
+        let s = self.scale.max(0.01);
+        let m = (MARGIN as f32 * s).round();
+        let lift = (1.0 - self.shown.value.clamp(0.0, 1.0)) * 7.0 * s;
+        ((cx as f32 - m) / s, (cy as f32 - m + lift) / s)
     }
 
     /// A click on the island. Transport buttons win while the bar is open;
@@ -1166,8 +1231,11 @@ impl App {
         self.last_seek = Instant::now();
         self.source.seek(ms);
         // Move the knob at once: seeking is how a player starts playing, and the
-        // lyric line must land on the new position without waiting a poll.
-        self.clock.jump(ms, Instant::now());
+        // lyric line must land on the new position without waiting a poll. The
+        // clock keeps whatever running state it had — a seek on a paused player
+        // must not start the bar drifting away from the point that was clicked.
+        let running = self.clock.is_running();
+        self.clock.jump(ms, Instant::now(), running);
         self.snap.position_ms = ms;
         // Painting follows the springs. Nothing is moving when the card is open
         // and settled, so a seek has to arm the frame loop itself or the bar
@@ -1180,6 +1248,32 @@ impl App {
     fn toggle_expand(&mut self) {
         self.open = !self.open;
         trace(&format!("toggle open={} expand={:.2}", self.open, self.expand.value));
+        self.last_tick = Instant::now();
+        self.arm_anim();
+    }
+
+    /// The window's DPI changed — it moved to a display with a different scale,
+    /// or the user changed it. Rebuild the canvas at the new size.
+    fn set_dpi(&mut self, dpi: u32) {
+        let scale = if dpi == 0 { 1.0 } else { (dpi as f32 / 96.0).clamp(0.5, 4.0) };
+        if (scale - self.scale).abs() < 0.01 {
+            return;
+        }
+        trace(&format!("dpi scale {:.2} -> {:.2}", self.scale, scale));
+        self.scale = scale;
+        // Force `ensure_canvas` to allocate at the new size.
+        self.canvas = (0, 0);
+        self.painted = false;
+        self.dirty = true;
+        self.last_tick = Instant::now();
+        self.arm_anim();
+    }
+
+    /// Re-anchor after a display change. `paint` recomputes the origin from the
+    /// screen size every frame, so asking for a repaint is enough.
+    fn recenter(&mut self) {
+        self.painted = false;
+        self.dirty = true;
         self.last_tick = Instant::now();
         self.arm_anim();
     }
@@ -1205,7 +1299,8 @@ impl App {
         let (shape_w, shape_h) = layout::window_size(self.expand.value);
         let track = layout::scrub_track(shape_w, shape_h);
         let (cw, ch) = self.canvas;
-        let row = MARGIN + track.y.round() as i32 + 1;
+        let margin = (MARGIN as f32 * self.scale).round() as i32;
+        let row = margin + (track.y * self.scale).round() as i32 + 1;
         if row >= ch || track.w <= 0.0 {
             return None;
         }
@@ -1311,8 +1406,13 @@ impl App {
             self.worst_ms
         );
         println!(
-            "[m0] presentation: {} frames repainted the settled card",
-            self.presented
+            "[m0] presentation: {} frames repainted the settled card, avg {:.2}ms each",
+            self.presented,
+            if self.presented > 0 {
+                self.presented_ms_sum / self.presented as f32
+            } else {
+                0.0
+            }
         );
         println!(
             "[m0] compositing: {} frames updated, {} failures (last err {})",
@@ -1483,13 +1583,33 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             let sx = (((lparam as u32) & 0xFFFF) as u16 as i16) as i32;
             let sy = ((((lparam as u32) >> 16) & 0xFFFF) as u16 as i16) as i32;
-            let lx = (sx - (*app).origin.0) as f32 - MARGIN as f32;
-            let ly = (sy - (*app).origin.1) as f32 - MARGIN as f32;
+            let (lx, ly) = (*app).screen_to_shape(sx, sy);
             if layout::hit_local((*app).expand.value, lx, ly) {
                 HTCLIENT as LRESULT
             } else {
                 HTTRANSPARENT as LRESULT
             }
+        }
+        WM_DPICHANGED => {
+            // The window has moved to a display with a different scale, so the
+            // card has to be rebuilt at the new one. Without this the island
+            // keeps the size it was born with, which is the bug that made it
+            // look small on a 150 % laptop.
+            let app = app_ptr(hwnd);
+            if !app.is_null() {
+                let dpi = (wparam & 0xFFFF) as u32;
+                (*app).set_dpi(dpi);
+            }
+            0
+        }
+        WM_DISPLAYCHANGE => {
+            // Resolution or monitor layout changed: the stored origin is stale,
+            // and the island would stay centred on where the screen used to be.
+            let app = app_ptr(hwnd);
+            if !app.is_null() {
+                (*app).recenter();
+            }
+            0
         }
         tray::WM_TRAY => {
             let app = app_ptr(hwnd);
@@ -1522,6 +1642,41 @@ fn arg_value(args: &[String], flag: &str) -> Option<String> {
         .cloned()
 }
 
+/// Milliseconds added to the playback position before it picks a lyric line.
+///
+/// The player reports the position of its decoder, not of the speaker: audio
+/// reaches the ear after the output buffer, and Bluetooth adds 150-300 ms on
+/// top. No source exposes that, so it is a calibration the listener sets once.
+/// Positive means "show the line earlier".
+fn lyric_offset_from_env() -> f64 {
+    std::env::var("ISLAND_LYRIC_OFFSET_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && v.abs() <= 30_000.0)
+        .unwrap_or(0.0)
+}
+
+/// Latin script is the default because the island's own UI is English: the
+/// romanised lyric is the one a reader of an English card can follow. The
+/// preference only breaks ties between comparable candidates — see
+/// `lyrics::score`.
+fn script_from_env() -> lyrics::Script {
+    match std::env::var("ISLAND_LYRIC_SCRIPT") {
+        Ok(v) => lyrics::Script::parse(&v),
+        Err(_) => lyrics::Script::default(),
+    }
+}
+
+/// The window's DPI, as device pixels per logical pixel.
+fn window_scale(hwnd: HWND) -> f32 {
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    if dpi == 0 {
+        1.0
+    } else {
+        (dpi as f32 / 96.0).clamp(0.5, 4.0)
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let selftest = args.iter().any(|a| a == "--selftest");
@@ -1535,6 +1690,13 @@ fn main() {
         .unwrap_or(if selftest { 700 } else { 0 });
     let idle_ms: Option<u32> = arg_value(&args, "--idle").and_then(|v| v.parse().ok());
     let probe_ms: Option<u32> = arg_value(&args, "--probe").and_then(|v| v.parse().ok());
+    let lyric_offset = arg_value(&args, "--lyric-offset")
+        .and_then(|v| v.parse::<f64>().ok())
+        .unwrap_or_else(lyric_offset_from_env);
+    let script = match arg_value(&args, "--lyric-script") {
+        Some(v) => lyrics::Script::parse(&v),
+        None => script_from_env(),
+    };
     let sidecar = arg_value(&args, "--lyrics-file").and_then(|p| {
         let parsed = lyrics::parse_file(std::path::Path::new(&p));
         if parsed.is_none() {
@@ -1628,6 +1790,35 @@ fn main() {
 
     // One-shot diagnostic for the lyrics pipeline: fetch, parse and print the
     // first line without opening a window.
+    //
+    // `--lyrics-for "artist|title|seconds|album"` asks about a track that is not
+    // playing. It exists because the interesting failures here are *matching*
+    // failures — the wrong recording, the right one in the wrong script, or the
+    // right song in the wrong language — and they cannot be reproduced by
+    // waiting for a particular song to come on.
+    if let Some(spec) = arg_value(&args, "--lyrics-for") {
+        let parts: Vec<&str> = spec.split('|').map(str::trim).collect();
+        let query = lyrics::Query {
+            tag: String::new(),
+            artist: parts.first().copied().unwrap_or_default().to_string(),
+            title: parts.get(1).copied().unwrap_or_default().to_string(),
+            album: parts.get(3).copied().unwrap_or_default().to_string(),
+            duration_ms: parts.get(2).and_then(|d| d.parse::<f64>().ok()).unwrap_or(0.0) * 1000.0,
+            script,
+        };
+        match lyrics::probe(&query) {
+            Some(l) => println!(
+                "[lyrics] ok lines={} synced={} first={:?}",
+                l.lines.len(),
+                l.synced,
+                l.lines.first().map(|x| x.text.as_str()).unwrap_or("")
+            ),
+            None => println!("[lyrics] none"),
+        }
+        return;
+    }
+
+    // The same diagnostic against whatever is actually playing.
     if args.iter().any(|a| a == "--lyrics") {
         let mut source = make_source(demo);
         let snap = source.snapshot();
@@ -1641,6 +1832,7 @@ fn main() {
             title: t.title.clone(),
             album: t.album.clone(),
             duration_ms: t.duration_ms,
+            script,
         };
         match lyrics::probe(&query) {
             Some(l) => println!(
@@ -1708,6 +1900,8 @@ fn main() {
                 idle_ms,
                 probe_ms,
                 sidecar,
+                lyric_offset,
+                script,
             },
             t_start,
         )));
@@ -1746,6 +1940,10 @@ fn main() {
         }
         (*app).hwnd_island = hwnd_island;
         (*app).hwnd_sensor = hwnd_sensor;
+        // The DPI is only knowable once there is a window, and the first paint
+        // has to happen at the right scale or the card resizes on its first
+        // frame. `App::new` cannot do this: it runs before `CreateWindowExW`.
+        (*app).scale = window_scale(hwnd_island);
 
         // Sensor: alpha 1/255 — invisible to the eye, still hit-testable, so it
         // generates real mouse events without polling for the cursor.
@@ -1847,6 +2045,28 @@ mod tests {
         )
     }
 
+    /// `compose_frame` at 100 % scale with a one-shot renderer: what these tests
+    /// have always exercised. The app path is the same function with a cached
+    /// renderer and the window's real DPI.
+    fn draw_frame(
+        buf: &mut [u32],
+        w: u32,
+        h: u32,
+        scene: &Scene<'_>,
+        raster: &mut text::TextRaster,
+        cover: Option<&island_core::Artwork>,
+    ) {
+        let mut renderer = render::Renderer::new();
+        compose_frame(
+            buf,
+            render::Surface::new(w, h, MARGIN as f32, 1.0),
+            scene,
+            raster,
+            &mut renderer,
+            cover,
+        );
+    }
+
     /// Pixels dark enough to be text rather than the near-white body.
     fn dark_pixels(buf: &[u32], y0: u32, y1: u32, w: u32) -> usize {
         let mut n = 0;
@@ -1902,9 +2122,9 @@ mod tests {
             lyric: None,
         };
         let mut buf = vec![0u32; (w * h) as usize];
-        compose_frame(&mut buf, w, h, &scene_at(from_ms), &mut raster, None);
+        draw_frame(&mut buf, w, h, &scene_at(from_ms), &mut raster, None);
         let first = bar_fill_width(&buf, w, 1.0);
-        compose_frame(&mut buf, w, h, &scene_at(from_ms + after_ms), &mut raster, None);
+        draw_frame(&mut buf, w, h, &scene_at(from_ms + after_ms), &mut raster, None);
         let second = bar_fill_width(&buf, w, 1.0);
         assert!(first > 0, "the bar must be drawn at {from_ms} ms");
         assert!(
@@ -1945,7 +2165,7 @@ mod tests {
 
         // Then a click at 60 % of the track.
         let target = duration * 0.6;
-        clock.jump(target, t0);
+        clock.jump(target, t0, true);
         snap.position_ms = target;
         let landed = clock.progress(t0, duration);
         assert!(
@@ -1996,7 +2216,7 @@ mod tests {
             playing: false,
             lyric: None,
         };
-        compose_frame(&mut buf, 792, 200, &s, &mut raster, None);
+        draw_frame(&mut buf, 792, 200, &s, &mut raster, None);
         // Top-left is outside the pill: it must be cleared, not left stale.
         assert_eq!(buf[0], 0, "stale pixels must be cleared each frame");
         assert!(buf.iter().all(|p| p >> 24 <= 0xFF));
@@ -2051,7 +2271,7 @@ mod tests {
         let mut raster = text::TextRaster::new();
         let lyric = layout::LyricView { text: "a line of lyric", next: None, fill: 0.3 };
         let mut buf = vec![0u32; (w * h) as usize];
-        compose_frame(&mut buf, w, h, &scene(1.0, Some(lyric)), &mut raster, None);
+        draw_frame(&mut buf, w, h, &scene(1.0, Some(lyric)), &mut raster, None);
 
         let (elapsed, total) = layout::scrub_labels(layout::BAR_W, layout::BAR_H);
         let left = ink_in(&buf, w, elapsed);
@@ -2063,7 +2283,7 @@ mod tests {
         let mut unknown = scene(1.0, Some(lyric));
         unknown.duration_ms = 0.0;
         let mut blank = vec![0u32; (w * h) as usize];
-        compose_frame(&mut blank, w, h, &unknown, &mut raster, None);
+        draw_frame(&mut blank, w, h, &unknown, &mut raster, None);
         assert_eq!(ink_in(&blank, w, elapsed), 0);
         assert_eq!(ink_in(&blank, w, total), 0);
     }
@@ -2120,6 +2340,18 @@ mod tests {
         }
     }
 
+    /// A lyric line changes on a timestamp, so the presentation tick is the
+    /// quantisation error on it. Open, it must be the fast one.
+    #[test]
+    fn the_lyric_band_presents_twice_as_often_as_the_pill() {
+        assert_eq!(present_interval(0.0), PRESENT_MS);
+        assert_eq!(present_interval(1.0), PRESENT_LYRICS_MS);
+        assert!(
+            present_interval(1.0) * 2 <= present_interval(0.0),
+            "the open card must present at least twice as often"
+        );
+    }
+
     #[test]
     fn canvas_matches_the_designed_sizes() {
         // The pill is 200x34 and the bar 760x180, plus the shadow margin.
@@ -2134,7 +2366,7 @@ mod tests {
         let mut raster = text::TextRaster::new();
         let (w, h) = canvas(0.0);
         let mut buf = vec![0u32; (w * h) as usize];
-        compose_frame(&mut buf, w, h, &scene(0.0, None), &mut raster, None);
+        draw_frame(&mut buf, w, h, &scene(0.0, None), &mut raster, None);
 
         let ink = dark_pixels(&buf, 0, h, w);
         assert!(ink > 40, "expected title and artist ink, found {ink} dark pixels");
@@ -2150,7 +2382,7 @@ mod tests {
             next: Some("we let the evening say the rest"),
             fill: 0.5,
         };
-        compose_frame(&mut buf, w, h, &scene(1.0, Some(lyric)), &mut raster, None);
+        draw_frame(&mut buf, w, h, &scene(1.0, Some(lyric)), &mut raster, None);
 
         let ink = dark_pixels(&buf, 0, h, w);
         assert!(ink > 150, "expected title, artist and lyric ink, found {ink}");
@@ -2177,7 +2409,7 @@ mod tests {
             let (w, h) = canvas(expand);
             let lyric = layout::LyricView { text: "a line of lyric", next: None, fill: 0.3 };
             let mut buf = vec![0u32; (w * h) as usize];
-            compose_frame(&mut buf, w, h, &scene(expand, Some(lyric)), &mut raster, None);
+            draw_frame(&mut buf, w, h, &scene(expand, Some(lyric)), &mut raster, None);
 
             let theme = island_core::theme::light();
             let state = layout::State {
@@ -2213,7 +2445,7 @@ mod tests {
         let mut buf = vec![0u32; (w * h) as usize];
         let mut s = scene(0.0, None);
         s.shown = 0.0;
-        compose_frame(&mut buf, w, h, &s, &mut raster, None);
+        draw_frame(&mut buf, w, h, &s, &mut raster, None);
         assert!(buf.iter().all(|p| *p == 0), "a hidden island must be fully transparent");
     }
 }
