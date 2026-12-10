@@ -198,7 +198,9 @@ pub fn json_number_field(json: &str, key: &str) -> Option<f64> {
     let rest = json[at + needle.len()..].trim_start().strip_prefix(':')?;
     let rest = rest.trim_start();
     let end = rest
-        .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == 'e' || c == 'E' || c == '+'))
+        .find(|c: char| {
+            !(c.is_ascii_digit() || c == '.' || c == '-' || c == 'e' || c == 'E' || c == '+')
+        })
         .unwrap_or(rest.len());
     rest[..end].parse().ok()
 }
@@ -213,7 +215,9 @@ pub fn candidates(json: &str) -> Vec<Candidate> {
                 track: json_string_field(obj, "trackName").unwrap_or_default(),
                 artist: json_string_field(obj, "artistName").unwrap_or_default(),
                 album: json_string_field(obj, "albumName").unwrap_or_default(),
-                duration_ms: json_number_field(obj, "duration").map(|s| s * 1000.0).unwrap_or(0.0),
+                duration_ms: json_number_field(obj, "duration")
+                    .map(|s| s * 1000.0)
+                    .unwrap_or(0.0),
                 synced: json_string_field(obj, "syncedLyrics").filter(|s| !s.trim().is_empty()),
                 plain: json_string_field(obj, "plainLyrics").filter(|s| !s.trim().is_empty()),
             };
@@ -499,7 +503,8 @@ pub fn probe(q: &Query) -> Option<Lyrics> {
     let text = choose(&exact, &found, q);
     println!(
         "[lyrics] chosen: {:?}",
-        text.as_deref().map(|t| t.chars().take(48).collect::<String>())
+        text.as_deref()
+            .map(|t| t.chars().take(48).collect::<String>())
     );
     let lyrics = text.as_deref().and_then(parse);
     if lyrics.is_some() {
@@ -523,7 +528,9 @@ fn parse(text: &str) -> Option<Lyrics> {
 /// Kept as the one-record accessor the tests read through.
 #[cfg(test)]
 pub fn text_from_json(json: &str) -> Option<String> {
-    candidates(json).into_iter().find_map(|c| c.text().map(str::to_string))
+    candidates(json)
+        .into_iter()
+        .find_map(|c| c.text().map(str::to_string))
 }
 
 /// First string value for 'key'. Later occurrences are tried too: a search
@@ -677,7 +684,10 @@ mod tests {
     #[test]
     fn json_fields_are_decoded() {
         let body = r#"{"id":1,"trackName":"A \"B\"","syncedLyrics":"[00:01.00]one\n[00:02.00]two","plainLyrics":null}"#;
-        assert_eq!(json_string_field(body, "trackName").as_deref(), Some("A \"B\""));
+        assert_eq!(
+            json_string_field(body, "trackName").as_deref(),
+            Some("A \"B\"")
+        );
         assert_eq!(
             json_string_field(body, "syncedLyrics").as_deref(),
             Some("[00:01.00]one\n[00:02.00]two")
@@ -734,11 +744,17 @@ mod tests {
         let live = cache_path("Sushin Shyam", "Rathinamo", 240_000.0, Script::Latin);
         assert_ne!(a, live, "a different length is a different recording");
         let native = cache_path("Sushin Shyam", "Rathinamo", 189_000.0, Script::Native);
-        assert_ne!(a, native, "a different script is a different answer to fetch");
+        assert_ne!(
+            a, native,
+            "a different script is a different answer to fetch"
+        );
 
         let name = a.file_name().unwrap().to_string_lossy().to_string();
         assert!(name.ends_with(".lrc"));
-        assert!(name.starts_with("sushin-shyam-rathinamo-"), "readable prefix, got {name}");
+        assert!(
+            name.starts_with("sushin-shyam-rathinamo-"),
+            "readable prefix, got {name}"
+        );
         assert!(name.is_ascii(), "cache names stay ASCII: {name}");
     }
 
@@ -808,10 +824,14 @@ mod tests {
     /// the lyrics, so this is not a theoretical parser nicety.
     #[test]
     fn objects_are_split_without_being_confused_by_braces_in_lyrics() {
-        let json = r#"[{"trackName":"A","syncedLyrics":"[00:01.00]a {brace} here"},{"trackName":"B"}]"#;
+        let json =
+            r#"[{"trackName":"A","syncedLyrics":"[00:01.00]a {brace} here"},{"trackName":"B"}]"#;
         let objs = json_objects(json);
         assert_eq!(objs.len(), 2, "got {objs:?}");
-        assert!(objs[0].contains("brace"), "the lyric must stay inside its object");
+        assert!(
+            objs[0].contains("brace"),
+            "the lyric must stay inside its object"
+        );
 
         // A single object (what /api/get answers) parses the same way.
         let one = r#"{"trackName":"A","syncedLyrics":"x"}"#;
@@ -861,12 +881,23 @@ mod tests {
         };
 
         // Only a dub turned up: keep what we already had.
-        let got = choose(std::slice::from_ref(&tamil), std::slice::from_ref(&telugu), &rq).expect("a pick");
-        assert!(got.contains("என்"), "must not trade Tamil for Telugu, got {got:?}");
+        let got = choose(
+            std::slice::from_ref(&tamil),
+            std::slice::from_ref(&telugu),
+            &rq,
+        )
+        .expect("a pick");
+        assert!(
+            got.contains("என்"),
+            "must not trade Tamil for Telugu, got {got:?}"
+        );
 
         // A romanised version is exactly what the preference asked for.
         let got = choose(std::slice::from_ref(&tamil), &[roman], &rq).expect("a pick");
-        assert!(got.contains("En koli"), "expected the romanised version, got {got:?}");
+        assert!(
+            got.contains("En koli"),
+            "expected the romanised version, got {got:?}"
+        );
 
         // With no exact record at all, the search is the only evidence there is.
         let got = choose(&[], &[telugu], &rq).expect("a pick");
@@ -882,7 +913,11 @@ mod tests {
              "syncedLyrics":null,"plainLyrics":null}
         ]"#;
         let c = candidates(json);
-        assert_eq!(c.len(), 1, "a record with no lyrics is a miss, not a candidate");
+        assert_eq!(
+            c.len(),
+            1,
+            "a record with no lyrics is a miss, not a candidate"
+        );
         assert_eq!(c[0].track, "Nee Enna");
         assert_eq!(c[0].duration_ms, 194_000.0);
         assert!(c[0].synced.is_some());
@@ -911,11 +946,17 @@ mod tests {
         };
         // Same evidence, so only the script can separate them.
         let picked = pick(&[tamil.clone(), roman.clone()], &q(Script::Latin)).expect("a pick");
-        assert!(picked.contains("Nee enna"), "expected romanised, got {picked:?}");
+        assert!(
+            picked.contains("Nee enna"),
+            "expected romanised, got {picked:?}"
+        );
 
         // With the preference off, the first candidate stands.
         let native = pick(&[tamil.clone(), roman.clone()], &q(Script::Any)).expect("a pick");
-        assert!(native.contains("நீ"), "native preference must not reorder, got {native:?}");
+        assert!(
+            native.contains("நீ"),
+            "native preference must not reorder, got {native:?}"
+        );
 
         // The preference is a tie-break, not a filter: if only the original
         // script exists, it is still better than no lyrics at all.
@@ -944,7 +985,10 @@ mod tests {
             plain: Some("Nee enna solla".into()),
         };
         let picked = pick(&[timed_native, untimed_latin], &q(Script::Latin)).expect("a pick");
-        assert!(picked.starts_with("[00:12.00]"), "timings must win, got {picked:?}");
+        assert!(
+            picked.starts_with("[00:12.00]"),
+            "timings must win, got {picked:?}"
+        );
     }
 
     /// Duration is the strongest evidence about *which recording* this is: a
@@ -969,7 +1013,10 @@ mod tests {
         };
         // Listed first, so only scoring can reject it.
         let picked = pick(&[live, right], &q(Script::Latin)).expect("a pick");
-        assert!(picked.contains("right"), "the album cut should win, got {picked:?}");
+        assert!(
+            picked.contains("right"),
+            "the album cut should win, got {picked:?}"
+        );
     }
 
     /// The album is what tells a Tamil upload from a Telugu one: same song,
@@ -985,7 +1032,10 @@ mod tests {
             synced: Some(text.to_string()),
             plain: None,
         };
-        let tamil = cand(r#"Rowdy Baby (From "Maari 2 [Tamil]")"#, "[00:33.00]என் கோலி");
+        let tamil = cand(
+            r#"Rowdy Baby (From "Maari 2 [Tamil]")"#,
+            "[00:33.00]என் கோலி",
+        );
         let telugu = cand(r#"Rowdy Baby (From "Maari 2 [Telugu]")"#, "[00:33.00]నా కోలి");
         let q = Query {
             tag: "t".into(),
@@ -997,7 +1047,10 @@ mod tests {
         };
         // The dub is listed first, so only the album can reject it.
         let got = pick(&[telugu, tamil], &q).expect("a pick");
-        assert!(got.contains("என்"), "the album should choose the Tamil upload, got {got:?}");
+        assert!(
+            got.contains("என்"),
+            "the album should choose the Tamil upload, got {got:?}"
+        );
     }
 
     /// A single unrelated record must not be shown just because it exists.
@@ -1011,6 +1064,10 @@ mod tests {
             synced: Some("[00:01.00]nope".into()),
             plain: None,
         };
-        assert_eq!(pick(&[wrong], &q(Script::Latin)), None, "wrong song, wrong length, no title match");
+        assert_eq!(
+            pick(&[wrong], &q(Script::Latin)),
+            None,
+            "wrong song, wrong length, no title match"
+        );
     }
 }

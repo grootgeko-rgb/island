@@ -103,9 +103,18 @@ fn rgb_to_hsl(c: Color) -> (f32, f32, f32) {
 
 fn hsl_to_rgb(h: f32, s: f32, l: f32) -> Color {
     if s <= f32::EPSILON {
-        return Color { r: l, g: l, b: l, a: 1.0 };
+        return Color {
+            r: l,
+            g: l,
+            b: l,
+            a: 1.0,
+        };
     }
-    let q = if l < 0.5 { l * (1.0 + s) } else { l + s - l * s };
+    let q = if l < 0.5 {
+        l * (1.0 + s)
+    } else {
+        l + s - l * s
+    };
     let p = 2.0 * l - q;
     let hue = |mut t: f32| {
         t = t.rem_euclid(1.0);
@@ -170,6 +179,9 @@ mod tests {
             (hi + 0.05) / (lo + 0.05)
         };
         assert!(ratio(theme.text_primary, theme.surface) > 15.0);
-        assert!(ratio(theme.text_secondary, theme.surface) > 4.5, "secondary fails AA");
+        assert!(
+            ratio(theme.text_secondary, theme.surface) > 4.5,
+            "secondary fails AA"
+        );
     }
 }

@@ -37,7 +37,8 @@ fn main() {
     let hash = ico.iter().fold(0xcbf29ce484222325u64, |acc, b| {
         (acc ^ *b as u64).wrapping_mul(0x100000001b3)
     });
-    let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join(format!("island-{hash:016x}.res"));
+    let out =
+        PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join(format!("island-{hash:016x}.res"));
     let result = Command::new(&rc)
         .arg("/nologo")
         .arg("/fo")
@@ -47,7 +48,11 @@ fn main() {
         .status();
     match result {
         Ok(status) if status.success() => println!("cargo:rustc-link-arg={}", out.display()),
-        Ok(status) => println!("cargo:warning=rc.exe failed ({status}); building without a file icon"),
-        Err(err) => println!("cargo:warning=could not run rc.exe ({err}); building without a file icon"),
+        Ok(status) => {
+            println!("cargo:warning=rc.exe failed ({status}); building without a file icon")
+        }
+        Err(err) => {
+            println!("cargo:warning=could not run rc.exe ({err}); building without a file icon")
+        }
     }
 }

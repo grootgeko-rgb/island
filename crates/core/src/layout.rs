@@ -189,14 +189,26 @@ pub fn build(state: &State<'_>, theme: &Theme) -> Vec<Draw> {
         blur: lerp(10.0, 26.0, t),
         color: theme.shadow,
     });
-    out.push(Draw::Body { rect: outer, radii: Radii::all(radius), color: theme.surface });
+    out.push(Draw::Body {
+        rect: outer,
+        radii: Radii::all(radius),
+        color: theme.surface,
+    });
 
     // Artwork: circle → rounded square, on the same curve as the window.
     let art = art_rect(t);
     if state.has_art {
-        out.push(Draw::Art { rect: art, radii: Radii::all(lerp(13.0, 24.0, t)), opacity: 1.0 });
+        out.push(Draw::Art {
+            rect: art,
+            radii: Radii::all(lerp(13.0, 24.0, t)),
+            opacity: 1.0,
+        });
     } else {
-        out.push(Draw::Fill { rect: art, radii: Radii::all(lerp(13.0, 24.0, t)), color: theme.unsung });
+        out.push(Draw::Fill {
+            rect: art,
+            radii: Radii::all(lerp(13.0, 24.0, t)),
+            color: theme.unsung,
+        });
     }
 
     // Text column.
@@ -383,7 +395,11 @@ pub fn scrub_labels(w: f32, h: f32) -> (Rect, Rect) {
 /// Track clock: `m:ss`, or `h:mm:ss` past the hour. Negatives and NaN clamp to
 /// zero rather than printing garbage in a corner of the card.
 pub fn fmt_clock(ms: f64) -> String {
-    let total = if ms.is_finite() { (ms.max(0.0) / 1000.0).round() as u64 } else { 0 };
+    let total = if ms.is_finite() {
+        (ms.max(0.0) / 1000.0).round() as u64
+    } else {
+        0
+    };
     let (h, m, s) = (total / 3600, (total % 3600) / 60, total % 60);
     if h > 0 {
         format!("{h}:{m:02}:{s:02}")
@@ -422,7 +438,10 @@ pub fn transport_buttons(t: f32, playing: bool) -> Vec<Button> {
     let mut x = (text_x + (w - 28.0)) * 0.5 - total * 0.5;
     let mut out = Vec::with_capacity(3);
     for icon in [Icon::Prev, central, Icon::Next] {
-        out.push(Button { icon, rect: Rect::new(x, h - 48.0, BOX, BOX) });
+        out.push(Button {
+            icon,
+            rect: Rect::new(x, h - 48.0, BOX, BOX),
+        });
         x += PITCH;
     }
     out
@@ -451,7 +470,11 @@ mod tests {
             position_ms: 71_000.0,
             duration_ms: 189_000.0,
             meter: [0.4, 0.8, 0.2],
-            lyric: Some(LyricView { text: "the line", next: Some("next line"), fill: 0.5 }),
+            lyric: Some(LyricView {
+                text: "the line",
+                next: Some("next line"),
+                fill: 0.5,
+            }),
         }
     }
 
@@ -481,7 +504,10 @@ mod tests {
             total.x >= track.right(),
             "the total label must start after the bar ends"
         );
-        assert!((total.right() - (BAR_W - 24.0)).abs() < 0.5, "the total sits on the right margin");
+        assert!(
+            (total.right() - (BAR_W - 24.0)).abs() < 0.5,
+            "the total sits on the right margin"
+        );
         // Both labels share the bar's centre line, so the row reads as one line.
         let bar_mid = track.y + track.h * 0.5;
         assert!((elapsed.y + elapsed.h * 0.5 - bar_mid).abs() < 3.0);
@@ -514,7 +540,11 @@ mod tests {
         let mut scrub: Vec<Rect> = Vec::new();
         for d in build(&state, &theme::light()) {
             match d {
-                Draw::Text { rect, align: Align::Center, .. } => text.push(rect),
+                Draw::Text {
+                    rect,
+                    align: Align::Center,
+                    ..
+                } => text.push(rect),
                 Draw::Icon { rect, .. } => icons.push(rect),
                 // The scrub track and its knob are the only short fills.
                 Draw::Fill { rect, .. } if rect.h <= 8.5 => scrub.push(rect),
@@ -529,7 +559,10 @@ mod tests {
         };
         for t in &text {
             for i in &icons {
-                assert!(!overlap(*t, *i), "lyric {t:?} collides with transport {i:?}");
+                assert!(
+                    !overlap(*t, *i),
+                    "lyric {t:?} collides with transport {i:?}"
+                );
             }
             for s in &scrub {
                 assert!(!overlap(*t, *s), "lyric {t:?} collides with scrub {s:?}");
@@ -537,7 +570,10 @@ mod tests {
         }
         for i in &icons {
             for s in &scrub {
-                assert!(!overlap(*i, *s), "transport {i:?} collides with scrub {s:?}");
+                assert!(
+                    !overlap(*i, *s),
+                    "transport {i:?} collides with scrub {s:?}"
+                );
             }
         }
     }
@@ -557,7 +593,9 @@ mod tests {
         let s = state();
         let draws = build(&s, &th);
         assert!(
-            !draws.iter().any(|d| matches!(d, Draw::Text { fill: Some(_), .. })),
+            !draws
+                .iter()
+                .any(|d| matches!(d, Draw::Text { fill: Some(_), .. })),
             "collapsed pill must not render karaoke text"
         );
         assert!(
@@ -584,7 +622,10 @@ mod tests {
             1
         );
         assert_eq!(
-            draws.iter().filter(|d| matches!(d, Draw::Icon { .. })).count(),
+            draws
+                .iter()
+                .filter(|d| matches!(d, Draw::Icon { .. }))
+                .count(),
             3
         );
         assert!(

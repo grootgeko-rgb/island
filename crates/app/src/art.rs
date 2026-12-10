@@ -8,7 +8,9 @@
 
 use island_core::Artwork;
 use windows::core::Interface;
-use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapDecoder, BitmapPixelFormat, SoftwareBitmap};
+use windows::Graphics::Imaging::{
+    BitmapAlphaMode, BitmapDecoder, BitmapPixelFormat, SoftwareBitmap,
+};
 use windows::Media::Control::GlobalSystemMediaTransportControlsSessionMediaProperties;
 use windows::Storage::Streams::Buffer;
 use windows::Win32::System::WinRT::IBufferByteAccess;
@@ -30,7 +32,10 @@ pub fn fetch(props: &GlobalSystemMediaTransportControlsSessionMediaProperties) -
         bitmap = SoftwareBitmap::Convert(&bitmap, BitmapPixelFormat::Bgra8).ok()?;
     }
 
-    let (w, h) = (bitmap.PixelWidth().ok()? as u32, bitmap.PixelHeight().ok()? as u32);
+    let (w, h) = (
+        bitmap.PixelWidth().ok()? as u32,
+        bitmap.PixelHeight().ok()? as u32,
+    );
     if w == 0 || h == 0 {
         return None;
     }
@@ -45,7 +50,11 @@ pub fn fetch(props: &GlobalSystemMediaTransportControlsSessionMediaProperties) -
         // is the difference between a cover and an invisible cover.
         _ => pixels.iter_mut().for_each(|p| *p |= 0xFF00_0000),
     }
-    Some(downscale(Artwork { width: w, height: h, pixels }))
+    Some(downscale(Artwork {
+        width: w,
+        height: h,
+        pixels,
+    }))
 }
 
 /// Copy the bitmap's bytes out through `IBufferByteAccess`.
@@ -121,7 +130,11 @@ fn downscale(src: Artwork) -> Artwork {
             pixels.push(out);
         }
     }
-    Artwork { width: dw, height: dh, pixels }
+    Artwork {
+        width: dw,
+        height: dh,
+        pixels,
+    }
 }
 
 #[cfg(test)]
@@ -129,7 +142,11 @@ mod tests {
     use super::*;
 
     fn solid(w: u32, h: u32, px: u32) -> Artwork {
-        Artwork { width: w, height: h, pixels: vec![px; (w * h) as usize] }
+        Artwork {
+            width: w,
+            height: h,
+            pixels: vec![px; (w * h) as usize],
+        }
     }
 
     #[test]
@@ -158,10 +175,17 @@ mod tests {
             height: 2,
             pixels: vec![0xFF00_0000, 0xFFFF_FFFF, 0xFF00_0000, 0xFFFF_FFFF],
         };
-        assert_eq!(art.sample_bilinear(0.0, 0.5) >> 24, 0xFF, "left stays opaque");
+        assert_eq!(
+            art.sample_bilinear(0.0, 0.5) >> 24,
+            0xFF,
+            "left stays opaque"
+        );
         let mid = art.sample_bilinear(0.5, 0.5);
         let r = (mid >> 16) & 0xFF;
-        assert!((100..=155).contains(&r), "midpoint should be grey-ish, got {r}");
+        assert!(
+            (100..=155).contains(&r),
+            "midpoint should be grey-ish, got {r}"
+        );
         // Out-of-range coordinates clamp instead of wrapping.
         assert_eq!(art.sample_bilinear(-5.0, 9.0) >> 16 & 0xFF, 0x00);
         assert_eq!(art.sample_bilinear(5.0, -9.0) >> 16 & 0xFF, 0xFF);
@@ -169,7 +193,11 @@ mod tests {
 
     #[test]
     fn empty_artwork_samples_transparent() {
-        let empty = Artwork { width: 0, height: 0, pixels: Vec::new() };
+        let empty = Artwork {
+            width: 0,
+            height: 0,
+            pixels: Vec::new(),
+        };
         assert_eq!(empty.sample(0.5, 0.5), 0);
         assert_eq!(empty.sample_bilinear(0.5, 0.5), 0);
     }

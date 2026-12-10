@@ -470,7 +470,11 @@ fn demo_cover() -> Artwork {
             pixels.push(0xFF00_0000 | (r.min(255) << 16) | (g.min(255) << 8) | b.min(255));
         }
     }
-    Artwork { width: N, height: N, pixels }
+    Artwork {
+        width: N,
+        height: N,
+        pixels,
+    }
 }
 
 impl DemoSource {
@@ -684,7 +688,10 @@ mod tests {
 
         let resumed_at = t0 + Duration::from_secs(10);
         clock.anchor(&browser_snap(PlaybackState::Playing, 40_000.0), resumed_at);
-        assert!(clock.is_running(), "a Playing reading must restart the clock");
+        assert!(
+            clock.is_running(),
+            "a Playing reading must restart the clock"
+        );
         assert_eq!(
             clock.position_ms(resumed_at),
             40_000.0,
@@ -791,7 +798,10 @@ mod tests {
         let t0 = Instant::now();
         let mut clock = PositionClock::new(t0);
         clock.anchor(&browser_snap(PlaybackState::Playing, 90_671.0), t0);
-        clock.anchor(&browser_snap(PlaybackState::Paused, 90_671.0), t0 + Duration::from_secs(1));
+        clock.anchor(
+            &browser_snap(PlaybackState::Paused, 90_671.0),
+            t0 + Duration::from_secs(1),
+        );
         assert!(!clock.is_running(), "a paused flag freezes the bar");
 
         // Later the player publishes a newer position, still with the wrong
@@ -800,7 +810,10 @@ mod tests {
         clock.anchor(&browser_snap(PlaybackState::Paused, 98_000.0), t1);
         assert!(clock.is_running(), "a moving position means it is playing");
         let ms = clock.position_ms(t1 + Duration::from_secs(4));
-        assert!((ms - 102_000.0).abs() < 1.0, "the bar must resume, got {ms}");
+        assert!(
+            (ms - 102_000.0).abs() < 1.0,
+            "the bar must resume, got {ms}"
+        );
     }
 
     /// The live bug, as the user lived it: paused at 2:11, the player is told to
@@ -812,12 +825,18 @@ mod tests {
     fn a_paused_bar_follows_the_next_track() {
         let t0 = Instant::now();
         let mut clock = PositionClock::new(t0);
-        clock.anchor(&browser_snap_of("first", 214_000.0, PlaybackState::Paused, 131_000.0), t0);
+        clock.anchor(
+            &browser_snap_of("first", 214_000.0, PlaybackState::Paused, 131_000.0),
+            t0,
+        );
         assert!(!clock.is_running(), "a pause stops the bar where it is");
 
         // Three seconds later the player is on the next track, already at 0:01.
         let t1 = t0 + Duration::from_secs(3);
-        clock.anchor(&browser_snap_of("second", 200_000.0, PlaybackState::Playing, 1_000.0), t1);
+        clock.anchor(
+            &browser_snap_of("second", 200_000.0, PlaybackState::Playing, 1_000.0),
+            t1,
+        );
 
         let p = clock.progress(t1, 200_000.0);
         assert!(
@@ -838,17 +857,26 @@ mod tests {
     fn a_track_change_while_paused_adopts_the_new_track_position() {
         let t0 = Instant::now();
         let mut clock = PositionClock::new(t0);
-        clock.anchor(&browser_snap_of("first", 214_000.0, PlaybackState::Paused, 131_000.0), t0);
+        clock.anchor(
+            &browser_snap_of("first", 214_000.0, PlaybackState::Paused, 131_000.0),
+            t0,
+        );
 
         let t1 = t0 + Duration::from_secs(3);
-        clock.anchor(&browser_snap_of("second", 200_000.0, PlaybackState::Paused, 4_000.0), t1);
+        clock.anchor(
+            &browser_snap_of("second", 200_000.0, PlaybackState::Paused, 4_000.0),
+            t1,
+        );
 
         assert_eq!(
             clock.position_ms(t1),
             4_000.0,
             "the new track's own position must be adopted, not the old 2:11"
         );
-        assert!(!clock.is_running(), "a paused reading leaves the bar stopped");
+        assert!(
+            !clock.is_running(),
+            "a paused reading leaves the bar stopped"
+        );
         assert_eq!(clock.position_ms(t1 + Duration::from_secs(10)), 4_000.0);
     }
 
@@ -892,11 +920,17 @@ mod tests {
         clock.jump(74_000.0, seek_at, true);
         assert_eq!(clock.position_ms(seek_at), 74_000.0);
         let t1 = seek_at + Duration::from_secs(2);
-        assert!((clock.position_ms(t1) - 76_000.0).abs() < 1.0, "seeking resumes playback");
+        assert!(
+            (clock.position_ms(t1) - 76_000.0).abs() < 1.0,
+            "seeking resumes playback"
+        );
 
         // The stale answer arrives.
         clock.anchor(&browser_snap(PlaybackState::Playing, 0.0), t0);
-        assert!((clock.position_ms(t1) - 76_000.0).abs() < 1.0, "the seek must survive it");
+        assert!(
+            (clock.position_ms(t1) - 76_000.0).abs() < 1.0,
+            "the seek must survive it"
+        );
 
         // A reading at least as far along as we are finally agrees with us.
         clock.anchor(&browser_snap(PlaybackState::Playing, 80_000.0), t1);
@@ -915,7 +949,10 @@ mod tests {
 
         let seek_at = t0 + Duration::from_secs(1);
         clock.jump(120_000.0, seek_at, false);
-        assert!(!clock.is_running(), "a paused seek must not start the clock");
+        assert!(
+            !clock.is_running(),
+            "a paused seek must not start the clock"
+        );
         assert_eq!(
             clock.position_ms(seek_at + Duration::from_secs(5)),
             120_000.0,
@@ -932,7 +969,11 @@ mod tests {
         // A 176 s track played from 150 s is over, not 210 s long.
         assert!((clock.clamped_position_ms(t1, 176_000.0) - 176_000.0).abs() < 1.0);
         assert_eq!(clock.progress(t1, 176_000.0), 1.0);
-        assert_eq!(clock.progress(t0, 0.0), 0.0, "unknown length has no progress");
+        assert_eq!(
+            clock.progress(t0, 0.0),
+            0.0,
+            "unknown length has no progress"
+        );
         assert!((clock.progress(t0, 300_000.0) - 0.5).abs() < 1e-4);
     }
 

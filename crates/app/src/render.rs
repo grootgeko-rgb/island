@@ -70,7 +70,12 @@ impl Premul {
 
     fn from_bgra(v: u32) -> Self {
         let q = |shift: u32| ((v >> shift) & 0xFF) as f32 / 255.0;
-        Self { a: q(24), r: q(16), g: q(8), b: q(0) }
+        Self {
+            a: q(24),
+            r: q(16),
+            g: q(8),
+            b: q(0),
+        }
     }
 
     fn into_bgra(self) -> u32 {
@@ -138,7 +143,10 @@ impl Reveal {
     /// Fully revealed: no lift, full opacity. The only state in which the chrome
     /// cache can be used, and the state every rendering test wants.
     #[cfg(test)]
-    pub const SHOWN: Reveal = Reveal { lift: 0.0, alpha: 1.0 };
+    pub const SHOWN: Reveal = Reveal {
+        lift: 0.0,
+        alpha: 1.0,
+    };
 }
 
 /// The surface being painted: device-pixel size, the transparent gutter
@@ -159,7 +167,12 @@ pub struct Surface {
 
 impl Surface {
     pub fn new(w: u32, h: u32, margin: f32, scale: f32) -> Self {
-        Self { w, h, margin, scale: if scale > 0.0 { scale } else { 1.0 } }
+        Self {
+            w,
+            h,
+            margin,
+            scale: if scale > 0.0 { scale } else { 1.0 },
+        }
     }
 }
 
@@ -249,20 +262,41 @@ fn draw_cover(
     let (off_x, off_y) = ((used_w - rect.w) * 0.5, (used_h - rect.h) * 0.5);
 
     spans(rect, 0.5, w, h, |x, y, sx, sy| {
-        let sd = sd_round_box(sx - cx, sy - cy, hw, hh, radii.tl.min(radii.tr).min(radii.bl).min(radii.br));
+        let sd = sd_round_box(
+            sx - cx,
+            sy - cy,
+            hw,
+            hh,
+            radii.tl.min(radii.tr).min(radii.bl).min(radii.br),
+        );
         let cov = coverage(sd) * master;
         if cov <= 0.0 {
             return;
         }
         let u = ((sx - rect.x + off_x) / used_w).clamp(0.0, 1.0);
         let v = ((sy - rect.y + off_y) / used_h).clamp(0.0, 1.0);
-        plot_premul(buf, w, x, y, cov, Premul::from_bgra(cover.sample_bilinear(u, v)));
+        plot_premul(
+            buf,
+            w,
+            x,
+            y,
+            cov,
+            Premul::from_bgra(cover.sample_bilinear(u, v)),
+        );
     });
 }
 
 /// Transport glyphs, drawn as signed-distance shapes so they stay crisp at any
 /// size. All are built inside `rect`, centred.
-fn draw_icon(buf: &mut [u32], w: u32, h: u32, rect: Rect, icon: layout::Icon, color: Color, master: f32) {
+fn draw_icon(
+    buf: &mut [u32],
+    w: u32,
+    h: u32,
+    rect: Rect,
+    icon: layout::Icon,
+    color: Color,
+    master: f32,
+) {
     use layout::Icon;
     let (cx, cy) = (rect.mid_x(), rect.mid_y());
     let s = rect.w.min(rect.h) * 0.5;
@@ -278,7 +312,11 @@ fn draw_icon(buf: &mut [u32], w: u32, h: u32, rect: Rect, icon: layout::Icon, co
     match icon {
         Icon::Play => {
             // Nudged right: a triangle looks left-shifted when geometrically centred.
-            let pts = [(cx - s * 0.54, cy - hh), (cx - s * 0.54, cy + hh), (cx + s * 0.70, cy)];
+            let pts = [
+                (cx - s * 0.54, cy - hh),
+                (cx - s * 0.54, cy + hh),
+                (cx + s * 0.70, cy),
+            ];
             spans(rect, 1.0, w, h, |x, y, sx, sy| {
                 let d = sd_triangle(sx, sy, &pts);
                 plot(buf, w, x, y, coverage(d) * master, color);
@@ -353,7 +391,12 @@ impl<'a> Painter<'a> {
 
     fn scaled(&self, radii: Radii) -> Radii {
         let s = self.surface.scale;
-        Radii { tl: radii.tl * s, tr: radii.tr * s, br: radii.br * s, bl: radii.bl * s }
+        Radii {
+            tl: radii.tl * s,
+            tr: radii.tr * s,
+            br: radii.br * s,
+            bl: radii.bl * s,
+        }
     }
 
     /// Paint one draw. Text is not handled here: it needs its own GDI pass.
@@ -361,7 +404,12 @@ impl<'a> Painter<'a> {
         let (w, h) = (self.surface.w, self.surface.h);
         let master = self.master;
         match draw {
-            Draw::Shadow { rect, radii, blur, color } => {
+            Draw::Shadow {
+                rect,
+                radii,
+                blur,
+                color,
+            } => {
                 let rect = self.map(*rect);
                 let (cx, cy) = (rect.mid_x(), rect.mid_y());
                 let (hw, hh) = (rect.w * 0.5, rect.h * 0.5);
@@ -388,7 +436,12 @@ impl<'a> Painter<'a> {
                 let radii = self.scaled(*radii);
                 fill_round(&mut *self.px, w, h, r, radii, *color, master);
             }
-            Draw::Ring { rect, radii, width, color } => {
+            Draw::Ring {
+                rect,
+                radii,
+                width,
+                color,
+            } => {
                 let rect = self.map(*rect);
                 let (cx, cy) = (rect.mid_x(), rect.mid_y());
                 let (hw, hh) = (rect.w * 0.5, rect.h * 0.5);
@@ -408,7 +461,11 @@ impl<'a> Painter<'a> {
                     plot(px, w, x, y, coverage(d) * master, *color);
                 });
             }
-            Draw::Art { rect, radii, opacity } => {
+            Draw::Art {
+                rect,
+                radii,
+                opacity,
+            } => {
                 let r = self.map(*rect);
                 let radii = self.scaled(*radii);
                 match art {
@@ -428,7 +485,11 @@ impl<'a> Painter<'a> {
                     ),
                 }
             }
-            Draw::Meter { rect, levels, color } => {
+            Draw::Meter {
+                rect,
+                levels,
+                color,
+            } => {
                 let rect = self.map(*rect);
                 let bar_w = 4.0 * self.surface.scale;
                 let gap = 3.0 * self.surface.scale;
@@ -441,7 +502,15 @@ impl<'a> Painter<'a> {
                         bar_w,
                         bh,
                     );
-                    fill_round(&mut *self.px, w, h, bar, Radii::all(bar_w * 0.5), *color, master);
+                    fill_round(
+                        &mut *self.px,
+                        w,
+                        h,
+                        bar,
+                        Radii::all(bar_w * 0.5),
+                        *color,
+                        master,
+                    );
                 }
             }
             Draw::Icon { rect, icon, color } => {
@@ -459,7 +528,10 @@ impl<'a> Painter<'a> {
 /// Which draws are part of the static chrome: identical every frame until the
 /// canvas size or the corner radius changes.
 fn is_chrome(d: &Draw) -> bool {
-    matches!(d, Draw::Shadow { .. } | Draw::Body { .. } | Draw::Ring { .. })
+    matches!(
+        d,
+        Draw::Shadow { .. } | Draw::Body { .. } | Draw::Ring { .. }
+    )
 }
 
 struct Chrome {
@@ -487,12 +559,18 @@ pub struct Renderer {
 
 impl Renderer {
     pub fn new() -> Self {
-        Self { chrome: None, cache: false }
+        Self {
+            chrome: None,
+            cache: false,
+        }
     }
 
     /// A renderer that keeps its chrome between frames. Used by the app.
     pub fn cached() -> Self {
-        Self { chrome: None, cache: true }
+        Self {
+            chrome: None,
+            cache: true,
+        }
     }
 
     pub fn draw(
@@ -651,7 +729,11 @@ mod tests {
                 pixels.push(if x < w / 2 { 0xFFFF_0000 } else { 0xFF00_00FF });
             }
         }
-        island_core::Artwork { width: w, height: h, pixels }
+        island_core::Artwork {
+            width: w,
+            height: h,
+            pixels,
+        }
     }
 
     #[test]
@@ -669,8 +751,16 @@ mod tests {
         // and it is centre-cropped rather than letterboxed.
         let left = at(art_rect.x + art_rect.w * 0.25, art_rect.mid_y());
         let right = at(art_rect.x + art_rect.w * 0.75, art_rect.mid_y());
-        assert_eq!(left & 0x00FF_FFFF, 0x00FF_0000, "left of the slot should be the cover's red");
-        assert_eq!(right & 0x00FF_FFFF, 0x0000_00FF, "right should be the cover's blue");
+        assert_eq!(
+            left & 0x00FF_FFFF,
+            0x00FF_0000,
+            "left of the slot should be the cover's red"
+        );
+        assert_eq!(
+            right & 0x00FF_FFFF,
+            0x0000_00FF,
+            "right should be the cover's blue"
+        );
         assert_eq!(left >> 24, 0xFF, "the cover should be opaque");
     }
 
@@ -688,14 +778,21 @@ mod tests {
         // a missing cover reads as a blank white hole.
         assert!(px_value >> 24 > 0, "the slot must not be fully transparent");
         let ink = (px_value >> 16) & 0xFF;
-        assert!(ink < 0xFA, "placeholder should be tinted, not white: {ink:#x}");
+        assert!(
+            ink < 0xFA,
+            "placeholder should be tinted, not white: {ink:#x}"
+        );
     }
 
     /// Count pixels close to `c` — used to prove a particular layer was drawn.
     fn count_near(buf: &[u32], c: (u8, u8, u8), tol: u8) -> usize {
         buf.iter()
             .filter(|p| {
-                let (r, g, b) = (((**p >> 16) & 0xFF) as u8, ((**p >> 8) & 0xFF) as u8, (**p & 0xFF) as u8);
+                let (r, g, b) = (
+                    ((**p >> 16) & 0xFF) as u8,
+                    ((**p >> 8) & 0xFF) as u8,
+                    (**p & 0xFF) as u8,
+                );
                 (r as i16 - c.0 as i16).abs() <= tol as i16
                     && (g as i16 - c.1 as i16).abs() <= tol as i16
                     && (b as i16 - c.2 as i16).abs() <= tol as i16
@@ -720,7 +817,10 @@ mod tests {
     #[test]
     fn triangle_distance_is_negative_inside_only() {
         let pts = [(0.0, -10.0), (0.0, 10.0), (16.0, 0.0)];
-        assert!(sd_triangle(4.0, 0.0, &pts) < 0.0, "centroid should be inside");
+        assert!(
+            sd_triangle(4.0, 0.0, &pts) < 0.0,
+            "centroid should be inside"
+        );
         assert!(sd_triangle(-4.0, 0.0, &pts) > 0.0, "left of the base");
         assert!(sd_triangle(20.0, 0.0, &pts) > 0.0, "right of the apex");
 
@@ -730,16 +830,33 @@ mod tests {
         // mirrored winding, the distance goes positive inside, and the glyph
         // covers nothing at all.
         let mirrored = [(16.0, -10.0), (16.0, 10.0), (0.0, 0.0)];
-        assert!(sd_triangle(12.0, 0.0, &mirrored) < 0.0, "mirrored centroid should be inside");
-        assert!(sd_triangle(20.0, 0.0, &mirrored) > 0.0, "right of the mirrored base");
-        assert!(sd_triangle(-4.0, 0.0, &mirrored) > 0.0, "left of the mirrored apex");
+        assert!(
+            sd_triangle(12.0, 0.0, &mirrored) < 0.0,
+            "mirrored centroid should be inside"
+        );
+        assert!(
+            sd_triangle(20.0, 0.0, &mirrored) > 0.0,
+            "right of the mirrored base"
+        );
+        assert!(
+            sd_triangle(-4.0, 0.0, &mirrored) > 0.0,
+            "left of the mirrored apex"
+        );
     }
 
     /// Rasterise one transport glyph into a 40x40 buffer, box at (8,8)-(32,32).
     fn icon_ink(icon: layout::Icon) -> Vec<u32> {
         let (w, h) = (40u32, 40u32);
         let mut buf = vec![0u32; (w * h) as usize];
-        draw_icon(&mut buf, w, h, Rect::new(8.0, 8.0, 24.0, 24.0), icon, Color::rgb8(0, 0, 0), 1.0);
+        draw_icon(
+            &mut buf,
+            w,
+            h,
+            Rect::new(8.0, 8.0, 24.0, 24.0),
+            icon,
+            Color::rgb8(0, 0, 0),
+            1.0,
+        );
         buf
     }
 
@@ -769,15 +886,29 @@ mod tests {
         };
         for (name, b) in [("next", &next), ("prev", &prev)] {
             let (l, r) = (half(b, false), half(b, true));
-            assert!(l > 20 && r > 20, "{name} should ink both sides, got {l} left / {r} right");
+            assert!(
+                l > 20 && r > 20,
+                "{name} should ink both sides, got {l} left / {r} right"
+            );
         }
-        assert!(half(&next, true) < half(&next, false), "next's bar is the thin side");
-        assert!(half(&prev, false) < half(&prev, true), "prev's bar is the thin side");
+        assert!(
+            half(&next, true) < half(&next, false),
+            "next's bar is the thin side"
+        );
+        assert!(
+            half(&prev, false) < half(&prev, true),
+            "prev's bar is the thin side"
+        );
     }
 
     #[test]
     fn premultiplied_output_never_exceeds_alpha() {
-        let mut c = Premul { a: 0.0, r: 0.0, g: 0.0, b: 0.0 };
+        let mut c = Premul {
+            a: 0.0,
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+        };
         c.over(0.5, Color::WHITE);
         assert!(c.r <= c.a + 1e-6 && c.a <= 0.5 + 1e-6);
     }
@@ -793,26 +924,48 @@ mod tests {
 
         let centre = buf[(33 * 232 + 116) as usize];
         let a = (centre >> 24) & 0xFF;
-        assert!((246..=255).contains(&a), "centre should be ~97% opaque, got {a}");
+        assert!(
+            (246..=255).contains(&a),
+            "centre should be ~97% opaque, got {a}"
+        );
         assert!((centre >> 16) & 0xFF > 200, "centre should read near-white");
     }
 
     #[test]
     fn hidden_island_is_fully_transparent() {
         let draws = scene(0.0, 0.0, true);
-        let buf = render(232, 66, &draws, Reveal { lift: 7.0, alpha: 0.0 });
-        assert!(buf.iter().all(|p| p >> 24 == 0), "a hidden island must composite to nothing");
+        let buf = render(
+            232,
+            66,
+            &draws,
+            Reveal {
+                lift: 7.0,
+                alpha: 0.0,
+            },
+        );
+        assert!(
+            buf.iter().all(|p| p >> 24 == 0),
+            "a hidden island must composite to nothing"
+        );
     }
 
     #[test]
     fn reveal_progress_scales_opacity_monotonically() {
         let draws = scene(0.0, 0.0, true);
         let peak = |shown: f32| {
-            render(232, 66, &draws, Reveal { lift: (1.0 - shown) * 7.0, alpha: shown })
-                .iter()
-                .map(|p| p >> 24)
-                .max()
-                .unwrap_or(0)
+            render(
+                232,
+                66,
+                &draws,
+                Reveal {
+                    lift: (1.0 - shown) * 7.0,
+                    alpha: shown,
+                },
+            )
+            .iter()
+            .map(|p| p >> 24)
+            .max()
+            .unwrap_or(0)
         };
         let (a25, a50, a100) = (peak(0.25), peak(0.5), peak(1.0));
         assert!(a25 < a50 && a50 < a100, "{a25} {a50} {a100}");
@@ -851,7 +1004,10 @@ mod tests {
             (th.accent.b * 255.0) as u8,
         );
         let accent_px = count_near(&buf, accent, 40);
-        assert!(accent_px > 200, "expected scrub fill and its knob, found {accent_px}");
+        assert!(
+            accent_px > 200,
+            "expected scrub fill and its knob, found {accent_px}"
+        );
 
         // Transport glyphs are near-black ink; count dark pixels in the icon row.
         let icon_y = layout::transport_buttons(1.0, true)[0].rect.y + 16.0;
@@ -864,7 +1020,10 @@ mod tests {
                 }
             }
         }
-        assert!(dark > 60, "expected transport glyphs, found {dark} dark pixels");
+        assert!(
+            dark > 60,
+            "expected transport glyphs, found {dark} dark pixels"
+        );
     }
 
     /// Drawing must stay proportionally cheap: the whole point of per-draw
@@ -887,7 +1046,15 @@ mod tests {
         let surface = Surface::new(792, 200, 16.0, 1.0);
 
         let mut fresh = vec![0u32; 792 * 200];
-        draw_shapes(&mut fresh, 792, 200, &draws, 16.0, Reveal::SHOWN, Some(&art));
+        draw_shapes(
+            &mut fresh,
+            792,
+            200,
+            &draws,
+            16.0,
+            Reveal::SHOWN,
+            Some(&art),
+        );
 
         let mut r = Renderer::cached();
         let mut buf = vec![0u32; 792 * 200];
@@ -899,9 +1066,20 @@ mod tests {
         // A hit must still take new dynamic content on top of the same chrome.
         let moved = scene(1.0, 0.9, true);
         let mut fresh2 = vec![0u32; 792 * 200];
-        draw_shapes(&mut fresh2, 792, 200, &moved, 16.0, Reveal::SHOWN, Some(&art));
+        draw_shapes(
+            &mut fresh2,
+            792,
+            200,
+            &moved,
+            16.0,
+            Reveal::SHOWN,
+            Some(&art),
+        );
         r.draw(&mut buf, surface, &moved, Reveal::SHOWN, Some(&art));
-        assert_eq!(buf, fresh2, "cached chrome must still take new dynamic content");
+        assert_eq!(
+            buf, fresh2,
+            "cached chrome must still take new dynamic content"
+        );
     }
 
     /// A different canvas size or corner radius must miss the cache, or a morph
@@ -913,15 +1091,38 @@ mod tests {
         let mut buf = vec![0u32; 792 * 200];
 
         let open = scene(1.0, 0.5, true);
-        r.draw(&mut buf, Surface::new(792, 200, 16.0, 1.0), &open, Reveal::SHOWN, Some(&art));
-        assert!(r.chrome.is_some(), "a settled frame should populate the cache");
+        r.draw(
+            &mut buf,
+            Surface::new(792, 200, 16.0, 1.0),
+            &open,
+            Reveal::SHOWN,
+            Some(&art),
+        );
+        assert!(
+            r.chrome.is_some(),
+            "a settled frame should populate the cache"
+        );
 
         // Same radius, different canvas: must not reuse the 792-wide chrome.
         let closed = scene(0.0, 0.0, true);
         let mut fresh = vec![0u32; 232 * 66];
-        draw_shapes(&mut fresh, 232, 66, &closed, 16.0, Reveal::SHOWN, Some(&art));
+        draw_shapes(
+            &mut fresh,
+            232,
+            66,
+            &closed,
+            16.0,
+            Reveal::SHOWN,
+            Some(&art),
+        );
         let mut small = vec![0u32; 232 * 66];
-        r.draw(&mut small, Surface::new(232, 66, 16.0, 1.0), &closed, Reveal::SHOWN, Some(&art));
+        r.draw(
+            &mut small,
+            Surface::new(232, 66, 16.0, 1.0),
+            &closed,
+            Reveal::SHOWN,
+            Some(&art),
+        );
         assert_eq!(small, fresh, "a smaller canvas must be drawn, not copied");
 
         // Mid-morph is not settled: the cache must not be used or written.
@@ -930,10 +1131,16 @@ mod tests {
             &mut mid,
             Surface::new(792, 200, 16.0, 1.0),
             &scene(0.55, 0.5, true),
-            Reveal { lift: 3.0, alpha: 0.6 },
+            Reveal {
+                lift: 3.0,
+                alpha: 0.6,
+            },
             Some(&art),
         );
-        assert!(mid.iter().any(|p| *p != 0), "a mid-reveal frame must still draw");
+        assert!(
+            mid.iter().any(|p| *p != 0),
+            "a mid-reveal frame must still draw"
+        );
     }
 
     /// The scale is the DPI story: a 2x surface must put the same logical
@@ -948,7 +1155,13 @@ mod tests {
 
         let (w2, h2) = (792 * 2, 200 * 2);
         let mut two = vec![0u32; (w2 * h2) as usize];
-        Renderer::new().draw(&mut two, Surface::new(w2, h2, 32.0, 2.0), &draws, Reveal::SHOWN, Some(&art));
+        Renderer::new().draw(
+            &mut two,
+            Surface::new(w2, h2, 32.0, 2.0),
+            &draws,
+            Reveal::SHOWN,
+            Some(&art),
+        );
 
         // Sample a quarter across the slot, which is solidly inside the cover's
         // red half. The centre sits exactly on the red/blue seam, where a pixel
@@ -961,8 +1174,16 @@ mod tests {
         let c2 = two[((ly * 2.0) as u32 * w2 + (lx * 2.0) as u32) as usize];
         assert_eq!(c1 >> 24, 0xFF, "1x slot should be opaque");
         assert_eq!(c2 >> 24, 0xFF, "2x slot should be opaque");
-        assert_eq!(c1 & 0x00FF_FFFF, 0x00FF_0000, "1x should show the cover's red");
-        assert_eq!(c2 & 0x00FF_FFFF, 0x00FF_0000, "2x should show the cover's red");
+        assert_eq!(
+            c1 & 0x00FF_FFFF,
+            0x00FF_0000,
+            "1x should show the cover's red"
+        );
+        assert_eq!(
+            c2 & 0x00FF_FFFF,
+            0x00FF_0000,
+            "2x should show the cover's red"
+        );
 
         // Body white well inside the card, at the same logical point.
         let b1 = one[(30 * 792 + 740) as usize];

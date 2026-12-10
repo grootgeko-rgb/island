@@ -10,7 +10,12 @@ pub struct Rect {
 }
 
 impl Rect {
-    pub const ZERO: Rect = Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 };
+    pub const ZERO: Rect = Rect {
+        x: 0.0,
+        y: 0.0,
+        w: 0.0,
+        h: 0.0,
+    };
 
     pub fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
         Self { x, y, w, h }
@@ -70,10 +75,20 @@ pub struct Radii {
 }
 
 impl Radii {
-    pub const ZERO: Radii = Radii { tl: 0.0, tr: 0.0, br: 0.0, bl: 0.0 };
+    pub const ZERO: Radii = Radii {
+        tl: 0.0,
+        tr: 0.0,
+        br: 0.0,
+        bl: 0.0,
+    };
 
     pub fn all(r: f32) -> Self {
-        Self { tl: r, tr: r, br: r, bl: r }
+        Self {
+            tl: r,
+            tr: r,
+            br: r,
+            bl: r,
+        }
     }
 
     pub fn lerp(self, to: Radii, t: f32) -> Self {
@@ -97,9 +112,24 @@ pub struct Color {
 }
 
 impl Color {
-    pub const TRANSPARENT: Color = Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 };
-    pub const BLACK: Color = Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 };
-    pub const WHITE: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
+    pub const TRANSPARENT: Color = Color {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: 0.0,
+    };
+    pub const BLACK: Color = Color {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: 1.0,
+    };
+    pub const WHITE: Color = Color {
+        r: 1.0,
+        g: 1.0,
+        b: 1.0,
+        a: 1.0,
+    };
 
     pub fn rgb8(r: u8, g: u8, b: u8) -> Self {
         Self::rgba8(r, g, b, 255)
@@ -115,7 +145,10 @@ impl Color {
     }
 
     pub fn with_alpha(self, a: f32) -> Self {
-        Self { a: a.clamp(0.0, 1.0), ..self }
+        Self {
+            a: a.clamp(0.0, 1.0),
+            ..self
+        }
     }
 
     pub fn scale_alpha(self, k: f32) -> Self {
@@ -182,10 +215,7 @@ pub fn hit_rounded(rect: Rect, radius: f32, px: f32, py: f32) -> bool {
     if !rect.contains(px, py) {
         return false;
     }
-    let r = radius
-        .max(0.0)
-        .min(rect.w * 0.5)
-        .min(rect.h * 0.5);
+    let r = radius.max(0.0).min(rect.w * 0.5).min(rect.h * 0.5);
     if r <= 0.0 {
         return true;
     }

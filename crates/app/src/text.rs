@@ -22,8 +22,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, GetStockObject,
     GetTextExtentPoint32W, SelectObject, SetBkMode, SetTextColor, TextOutW, ANTIALIASED_QUALITY,
     BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_GUI_FONT,
-    DEFAULT_PITCH, DIB_RGB_COLORS, HBITMAP, HDC, HFONT, OUT_TT_PRECIS, RGBQUAD,
-    TRANSPARENT,
+    DEFAULT_PITCH, DIB_RGB_COLORS, HBITMAP, HDC, HFONT, OUT_TT_PRECIS, RGBQUAD, TRANSPARENT,
 };
 
 /// Largest text block we can rasterise in one go. The expanded bar's widest
@@ -194,22 +193,45 @@ fn make_font(px: i32, weight: i32) -> HFONT {
     let fallback: Vec<u16> = "Segoe UI\0".encode_utf16().collect();
     unsafe {
         let font = CreateFontW(
-            -px, 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET as u32, OUT_TT_PRECIS as u32,
-            CLIP_DEFAULT_PRECIS as u32, ANTIALIASED_QUALITY as u32, DEFAULT_PITCH as u32,
+            -px,
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as u32,
+            OUT_TT_PRECIS as u32,
+            CLIP_DEFAULT_PRECIS as u32,
+            ANTIALIASED_QUALITY as u32,
+            DEFAULT_PITCH as u32,
             face.as_ptr(),
         );
         if !font.is_null() {
             return font;
         }
         CreateFontW(
-            -px, 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET as u32, OUT_TT_PRECIS as u32,
-            CLIP_DEFAULT_PRECIS as u32, ANTIALIASED_QUALITY as u32, DEFAULT_PITCH as u32,
+            -px,
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as u32,
+            OUT_TT_PRECIS as u32,
+            CLIP_DEFAULT_PRECIS as u32,
+            ANTIALIASED_QUALITY as u32,
+            DEFAULT_PITCH as u32,
             fallback.as_ptr(),
         )
     }
 }
 
-unsafe fn make_dib(dc: HDC, w: i32, h: i32) -> (HBITMAP, *mut u32) {    let bi = BITMAPINFO {
+unsafe fn make_dib(dc: HDC, w: i32, h: i32) -> (HBITMAP, *mut u32) {
+    let bi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
             biWidth: w,
@@ -223,7 +245,12 @@ unsafe fn make_dib(dc: HDC, w: i32, h: i32) -> (HBITMAP, *mut u32) {    let bi =
             biClrUsed: 0,
             biClrImportant: 0,
         },
-        bmiColors: [RGBQUAD { rgbBlue: 0, rgbGreen: 0, rgbRed: 0, rgbReserved: 0 }],
+        bmiColors: [RGBQUAD {
+            rgbBlue: 0,
+            rgbGreen: 0,
+            rgbRed: 0,
+            rgbReserved: 0,
+        }],
     };
     let mut bits: *mut c_void = ptr::null_mut();
     let bitmap = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
@@ -266,7 +293,11 @@ pub fn draw_items(
         } else if !item.center && width as f32 > limit {
             owned = ellipsise(raster, item.text, requested, item.weight, limit);
         }
-        let text = if owned.is_empty() { item.text } else { owned.as_str() };
+        let text = if owned.is_empty() {
+            item.text
+        } else {
+            owned.as_str()
+        };
 
         let (tw, th) = raster.rasterise(text, px as f32, item.weight);
         if tw <= 0 || th <= 0 {
@@ -282,9 +313,7 @@ pub fn draw_items(
         };
         // Hard clip is still the final backstop, against the *column* width.
         let max_x = item.x + item.w;
-        let fill_x = item
-            .fill
-            .map(|f| origin_x + tw as f32 * f.clamp(0.0, 1.0));
+        let fill_x = item.fill.map(|f| origin_x + tw as f32 * f.clamp(0.0, 1.0));
 
         for ty in 0..th {
             let dy = item.y.round() as i32 + ty;
@@ -471,12 +500,18 @@ mod tests {
         };
         let buf = run(&mut r, &item, 400, 48);
         let (min_x, max_x) = ink_bounds(&r, &buf, 400, 48).expect("lyric should have ink");
-        assert!(min_x >= 0 && max_x <= 300, "lyric escaped its column: {min_x}..{max_x}");
+        assert!(
+            min_x >= 0 && max_x <= 300,
+            "lyric escaped its column: {min_x}..{max_x}"
+        );
 
         // The whole line is present, not a prefix: no ellipsis was inserted.
         assert_eq!(item.text, "and the needle drops on a quiet room");
         let fitted = r.measure(item.text, 22.0, 600);
-        assert!(fitted > 300, "test needs a line that actually overflows, got {fitted}");
+        assert!(
+            fitted > 300,
+            "test needs a line that actually overflows, got {fitted}"
+        );
     }
 
     /// Shrinking has a floor, so a pathological line stays legible rather than
@@ -502,7 +537,10 @@ mod tests {
         let buf = run(&mut r, &item, 200, 48);
         // Floor is 0.62 * 22 ~= 14 px, so glyphs are still tall enough to have ink.
         let (_, max_x) = ink_bounds(&r, &buf, 200, 48).expect("floored text should still draw");
-        assert!(max_x <= 120, "floored text must stay in the column, got {max_x}");
+        assert!(
+            max_x <= 120,
+            "floored text must stay in the column, got {max_x}"
+        );
     }
 
     #[test]

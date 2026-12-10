@@ -21,10 +21,10 @@ mod art;
 mod autostart;
 mod lyrics;
 mod net;
-mod tray;
 mod render;
 mod smtc;
 mod text;
+mod tray;
 
 use island_core::anim::{Animated, Spring};
 use island_core::layout;
@@ -41,14 +41,13 @@ use windows_sys::Win32::Foundation::{
     LRESULT, POINT, SIZE, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteObject, GetDC, ReleaseDC, SelectObject, AC_SRC_ALPHA,
-    AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC,
-    HGDIOBJ, RGBQUAD,
+    CreateCompatibleDC, CreateDIBSection, DeleteObject, GetDC, ReleaseDC, SelectObject,
+    AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS,
+    HBITMAP, HDC, HGDIOBJ, RGBQUAD,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
 use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
-use windows_sys::Win32::System::Threading::{
-    CreateMutexW,GetCurrentProcess, GetProcessTimes};
+use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, GetProcessTimes};
 use windows_sys::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
@@ -58,10 +57,10 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, KillTimer, LoadCursorW,
-    PostQuitMessage, RegisterClassW, SetLayeredWindowAttributes, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow,
-    CREATESTRUCTW, GWLP_USERDATA, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, MSG,
-    SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_DESTROY, WM_DISPLAYCHANGE,
+    PostQuitMessage, RegisterClassW, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow, CREATESTRUCTW, GWLP_USERDATA,
+    HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, MSG, SWP_NOACTIVATE,
+    SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_DESTROY, WM_DISPLAYCHANGE,
     WM_DPICHANGED, WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE,
     WM_NCHITTEST, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP,
@@ -316,13 +315,27 @@ fn compose_frame(
     let lift = (1.0 - show) * 7.0;
     // `renderer.draw` clears the surface itself. It used to be cleared here as
     // well, which meant a 792 x 200 memset twice per frame for no reason.
-    renderer.draw(buf, surface, &draws, render::Reveal { lift, alpha: show }, cover);
+    renderer.draw(
+        buf,
+        surface,
+        &draws,
+        render::Reveal { lift, alpha: show },
+        cover,
+    );
 
     let (m, s) = (surface.margin, surface.scale);
     let items: Vec<text::Item<'_>> = draws
         .iter()
         .filter_map(|d| match d {
-            layout::Draw::Text { rect, px, weight, color, align, text, fill } => Some(text::Item {
+            layout::Draw::Text {
+                rect,
+                px,
+                weight,
+                color,
+                align,
+                text,
+                fill,
+            } => Some(text::Item {
                 text: text.as_str(),
                 x: rect.x * s + m,
                 y: rect.y * s + m - lift * s,
@@ -620,7 +633,11 @@ impl App {
             lyric_next = Some(demo.next.clone());
             lyric_fill = demo.fill;
         } else {
-            match self.lyrics.as_ref().and_then(|l| lyric_at(l, at_ms).map(|v| (l, v))) {
+            match self
+                .lyrics
+                .as_ref()
+                .and_then(|l| lyric_at(l, at_ms).map(|v| (l, v)))
+            {
                 Some((l, view)) => {
                     lyric_text = Some(l.lines[view.index].text.clone());
                     lyric_next = view.next.map(|j| l.lines[j].text.clone());
@@ -745,7 +762,10 @@ impl App {
 
         self.on_settled();
         if self.presenting() {
-            trace(&format!("repaint at {} ms", self.t_start.elapsed().as_millis()));
+            trace(&format!(
+                "repaint at {} ms",
+                self.t_start.elapsed().as_millis()
+            ));
             let ms = present_interval(self.expand.value);
             unsafe { SetTimer(self.hwnd_island, TIMER_ANIM, ms, None) };
         }
@@ -832,7 +852,10 @@ impl App {
         // drawing, and while paused nothing moves at all.
         let before = (
             self.snap.state,
-            self.snap.track.as_ref().map(|t| (t.title.clone(), t.artist.clone())),
+            self.snap
+                .track
+                .as_ref()
+                .map(|t| (t.title.clone(), t.artist.clone())),
             self.snap.position_ms,
             self.clock.is_running(),
         );
@@ -869,7 +892,12 @@ impl App {
             self.frames
         ));
         let changed = before.0 != self.snap.state
-            || before.1 != self.snap.track.as_ref().map(|t| (t.title.clone(), t.artist.clone()))
+            || before.1
+                != self
+                    .snap
+                    .track
+                    .as_ref()
+                    .map(|t| (t.title.clone(), t.artist.clone()))
             || before.3 != self.clock.is_running()
             || (before.2 - self.snap.position_ms).abs() >= 1.0;
         self.dirty |= changed;
@@ -952,7 +980,10 @@ impl App {
     // --- reveal / hide ----------------------------------------------------
 
     fn reveal(&mut self) {
-        trace(&format!("reveal want={} shown={:.2}", self.want_visible, self.shown.value));
+        trace(&format!(
+            "reveal want={} shown={:.2}",
+            self.want_visible, self.shown.value
+        ));
         if self.want_visible {
             return;
         }
@@ -977,7 +1008,10 @@ impl App {
     }
 
     fn hide(&mut self) {
-        trace(&format!("hide want={} open={}", self.want_visible, self.open));
+        trace(&format!(
+            "hide want={} open={}",
+            self.want_visible, self.open
+        ));
         if !self.want_visible {
             return;
         }
@@ -1147,7 +1181,10 @@ impl App {
                 let want = !self.autostart;
                 if autostart::set(&exe_path(), want) {
                     self.autostart = want;
-                    println!("[m0] start with Windows: {}", if want { "on" } else { "off" });
+                    println!(
+                        "[m0] start with Windows: {}",
+                        if want { "on" } else { "off" }
+                    );
                 } else {
                     eprintln!("[m0] warn: could not update the login entry");
                 }
@@ -1247,7 +1284,10 @@ impl App {
     /// Expand or collapse, independent of how the gesture arrived.
     fn toggle_expand(&mut self) {
         self.open = !self.open;
-        trace(&format!("toggle open={} expand={:.2}", self.open, self.expand.value));
+        trace(&format!(
+            "toggle open={} expand={:.2}",
+            self.open, self.expand.value
+        ));
         self.last_tick = Instant::now();
         self.arm_anim();
     }
@@ -1255,7 +1295,11 @@ impl App {
     /// The window's DPI changed — it moved to a display with a different scale,
     /// or the user changed it. Rebuild the canvas at the new size.
     fn set_dpi(&mut self, dpi: u32) {
-        let scale = if dpi == 0 { 1.0 } else { (dpi as f32 / 96.0).clamp(0.5, 4.0) };
+        let scale = if dpi == 0 {
+            1.0
+        } else {
+            (dpi as f32 / 96.0).clamp(0.5, 4.0)
+        };
         if (scale - self.scale).abs() < 0.01 {
             return;
         }
@@ -1290,7 +1334,6 @@ impl App {
         }
     }
 
-
     // --- probe ------------------------------------------------------------
 
     /// Where the scrub fill visibly ends, in canvas pixels: the design row for
@@ -1323,7 +1366,8 @@ impl App {
             "[probe] {tag} pos={:.0}ms running={} progress={:.4} fill_x={:?}",
             self.position_ms(now),
             self.clock.is_running(),
-            self.clock.progress(now, self.snap.track.as_ref().map_or(0.0, |t| t.duration_ms)),
+            self.clock
+                .progress(now, self.snap.track.as_ref().map_or(0.0, |t| t.duration_ms)),
             self.measured_fill_x(),
         )
     }
@@ -1338,7 +1382,7 @@ impl App {
         let mut next_report = Duration::ZERO;
         self.open = true;
         self.last_tick = start;
-        
+
         loop {
             let elapsed = start.elapsed();
             if elapsed >= Duration::from_millis(ms as u64) {
@@ -1358,7 +1402,10 @@ impl App {
             self.frame();
             if elapsed >= next_report {
                 next_report = elapsed + Duration::from_millis(1_000);
-                println!("{}", self.probe_line(&format!("t={}ms", elapsed.as_millis())));
+                println!(
+                    "{}",
+                    self.probe_line(&format!("t={}ms", elapsed.as_millis()))
+                );
             }
             std::thread::sleep(Duration::from_millis(16));
         }
@@ -1452,7 +1499,12 @@ unsafe fn create_dib(dc: HDC, w: i32, h: i32) -> (HBITMAP, *mut u32) {
             biClrUsed: 0,
             biClrImportant: 0,
         },
-        bmiColors: [RGBQUAD { rgbBlue: 0, rgbGreen: 0, rgbRed: 0, rgbReserved: 0 }],
+        bmiColors: [RGBQUAD {
+            rgbBlue: 0,
+            rgbGreen: 0,
+            rgbRed: 0,
+            rgbReserved: 0,
+        }],
     };
     let mut bits: *mut c_void = ptr::null_mut();
     let bitmap = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
@@ -1480,7 +1532,8 @@ fn process_memory() -> (usize, usize) {
 /// Windows will launch, so it is read from the process, not guessed.
 fn exe_path() -> String {
     let mut buf = [0u16; 1024];
-    let n = unsafe { GetModuleFileNameW(ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    let n =
+        unsafe { GetModuleFileNameW(ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
     String::from_utf16_lossy(&buf[..n.min(buf.len())])
 }
 
@@ -1490,7 +1543,14 @@ fn process_cpu_100ns() -> u64 {
         let mut exit = FILETIME::default();
         let mut kernel = FILETIME::default();
         let mut user = FILETIME::default();
-        if GetProcessTimes(GetCurrentProcess(), &mut create, &mut exit, &mut kernel, &mut user) == 0 {
+        if GetProcessTimes(
+            GetCurrentProcess(),
+            &mut create,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        ) == 0
+        {
             return 0;
         }
         let k = ((kernel.dwHighDateTime as u64) << 32) | kernel.dwLowDateTime as u64;
@@ -1747,7 +1807,12 @@ fn main() {
             return;
         }
         let snap = source.snapshot();
-        println!("[track] source={} state={:?} pos={:.0}ms", source.name(), snap.state, snap.position_ms);
+        println!(
+            "[track] source={} state={:?} pos={:.0}ms",
+            source.name(),
+            snap.state,
+            snap.position_ms
+        );
         match snap.track.as_ref() {
             Some(t) => println!(
                 "[track] title={:?} artist={:?} album={:?} dur={:.0}ms origin={:?}",
@@ -1803,7 +1868,11 @@ fn main() {
             artist: parts.first().copied().unwrap_or_default().to_string(),
             title: parts.get(1).copied().unwrap_or_default().to_string(),
             album: parts.get(3).copied().unwrap_or_default().to_string(),
-            duration_ms: parts.get(2).and_then(|d| d.parse::<f64>().ok()).unwrap_or(0.0) * 1000.0,
+            duration_ms: parts
+                .get(2)
+                .and_then(|d| d.parse::<f64>().ok())
+                .unwrap_or(0.0)
+                * 1000.0,
             script,
         };
         match lyrics::probe(&query) {
@@ -1959,7 +2028,8 @@ fn main() {
         );
 
         // Island starts revealed so the app is discoverable, then fades away.
-        ShowWindow(hwnd_island, SW_SHOWNOACTIVATE);        SetWindowPos(
+        ShowWindow(hwnd_island, SW_SHOWNOACTIVATE);
+        SetWindowPos(
             hwnd_island,
             HWND_TOPMOST,
             (sw - win_w) / 2,
@@ -1986,7 +2056,9 @@ fn main() {
             VK_SPACE as u32,
         );
         if hotkey_ok == 0 {
-            eprintln!("[m0] warn: Ctrl+Alt+Space is already registered by another app; use the sensor");
+            eprintln!(
+                "[m0] warn: Ctrl+Alt+Space is already registered by another app; use the sensor"
+            );
         } else {
             println!("[m0] hotkey Ctrl+Alt+Space registered");
         }
@@ -2083,7 +2155,6 @@ mod tests {
         n
     }
 
-
     /// Width of the painted scrub fill, measured on the composed frame.
     fn bar_fill_width(buf: &[u32], w: u32, expand: f32) -> u32 {
         let (sw, sh) = layout::window_size(expand);
@@ -2124,7 +2195,14 @@ mod tests {
         let mut buf = vec![0u32; (w * h) as usize];
         draw_frame(&mut buf, w, h, &scene_at(from_ms), &mut raster, None);
         let first = bar_fill_width(&buf, w, 1.0);
-        draw_frame(&mut buf, w, h, &scene_at(from_ms + after_ms), &mut raster, None);
+        draw_frame(
+            &mut buf,
+            w,
+            h,
+            &scene_at(from_ms + after_ms),
+            &mut raster,
+            None,
+        );
         let second = bar_fill_width(&buf, w, 1.0);
         assert!(first > 0, "the bar must be drawn at {from_ms} ms");
         assert!(
@@ -2133,7 +2211,6 @@ mod tests {
             from_ms + after_ms
         );
     }
-
 
     /// The bar must be painted further along as playback continues. It was
     /// frozen in both directions before: the clock trusted a timeline a browser
@@ -2226,11 +2303,15 @@ mod tests {
     /// through the current line playback is.
     #[test]
     fn the_card_picks_the_line_being_sung() {
-        let lyrics = island_core::lrc::Lyrics::parse_lrc("[00:01.00]one\n[00:10.00]two\n[00:20.00]three")
-            .expect("timed lyrics");
+        let lyrics =
+            island_core::lrc::Lyrics::parse_lrc("[00:01.00]one\n[00:10.00]two\n[00:20.00]three")
+                .expect("timed lyrics");
         let at = lyric_at(&lyrics, 11_500).expect("a line is playing");
         assert_eq!(lyrics.lines[at.index].text, "two");
-        assert_eq!(at.next.map(|i| lyrics.lines[i].text.as_str()), Some("three"));
+        assert_eq!(
+            at.next.map(|i| lyrics.lines[i].text.as_str()),
+            Some("three")
+        );
         assert!(
             (at.fill - 0.15).abs() < 0.02,
             "1.5 s into a 10 s line should be 15 %, got {}",
@@ -2240,7 +2321,10 @@ mod tests {
         // Before the first timestamp, and for untimed lyrics, nothing shows.
         assert!(lyric_at(&lyrics, 0).is_none());
         let plain = island_core::lrc::Lyrics::plain("a\nb");
-        assert!(lyric_at(&plain, 5_000).is_none(), "untimed lyrics have no position");
+        assert!(
+            lyric_at(&plain, 5_000).is_none(),
+            "untimed lyrics have no position"
+        );
     }
 
     /// Ink inside a card-local rect, in buffer coordinates.
@@ -2269,7 +2353,11 @@ mod tests {
     fn the_open_card_shows_the_track_clock() {
         let (w, h) = canvas(1.0);
         let mut raster = text::TextRaster::new();
-        let lyric = layout::LyricView { text: "a line of lyric", next: None, fill: 0.3 };
+        let lyric = layout::LyricView {
+            text: "a line of lyric",
+            next: None,
+            fill: 0.3,
+        };
         let mut buf = vec![0u32; (w * h) as usize];
         draw_frame(&mut buf, w, h, &scene(1.0, Some(lyric)), &mut raster, None);
 
@@ -2298,14 +2386,23 @@ mod tests {
         assert_eq!(scrub_target_ms(track, track.x, dur), Some(0.0));
         assert_eq!(scrub_target_ms(track, track.right(), dur), Some(dur));
         let mid = scrub_target_ms(track, track.mid_x(), dur).unwrap();
-        assert!((mid - dur / 2.0).abs() < 1.0, "midpoint should be half, got {mid}");
+        assert!(
+            (mid - dur / 2.0).abs() < 1.0,
+            "midpoint should be half, got {mid}"
+        );
 
         // Dragging past either end clamps rather than seeking out of range.
         assert_eq!(scrub_target_ms(track, track.x - 500.0, dur), Some(0.0));
-        assert_eq!(scrub_target_ms(track, track.right() + 500.0, dur), Some(dur));
+        assert_eq!(
+            scrub_target_ms(track, track.right() + 500.0, dur),
+            Some(dur)
+        );
         // A track of unknown length cannot be seeked, and neither can a void.
         assert_eq!(scrub_target_ms(track, track.mid_x(), 0.0), None);
-        assert_eq!(scrub_target_ms(island_core::Rect::default(), 10.0, dur), None);
+        assert_eq!(
+            scrub_target_ms(island_core::Rect::default(), 10.0, dur),
+            None
+        );
     }
 
     /// The click map must agree with the drawn buttons, and must not react at
@@ -2321,12 +2418,26 @@ mod tests {
             assert_eq!(hit, Some(b.icon), "centre of {:?} should hit it", b.icon);
         }
         // The central glyph reflects playback state.
-        assert_eq!(transport_hit(1.0, true, buttons[1].rect.mid_x(), buttons[1].rect.mid_y()), Some(layout::Icon::Pause));
-        assert_eq!(transport_hit(1.0, false, buttons[1].rect.mid_x(), buttons[1].rect.mid_y()), Some(layout::Icon::Play));
+        assert_eq!(
+            transport_hit(1.0, true, buttons[1].rect.mid_x(), buttons[1].rect.mid_y()),
+            Some(layout::Icon::Pause)
+        );
+        assert_eq!(
+            transport_hit(1.0, false, buttons[1].rect.mid_x(), buttons[1].rect.mid_y()),
+            Some(layout::Icon::Play)
+        );
 
         // Well away from the row, and in the collapsed pill, nothing is hit.
         assert_eq!(transport_hit(1.0, playing, 5.0, 5.0), None);
-        assert_eq!(transport_hit(0.0, playing, buttons[0].rect.mid_x(), buttons[0].rect.mid_y()), None);
+        assert_eq!(
+            transport_hit(
+                0.0,
+                playing,
+                buttons[0].rect.mid_x(),
+                buttons[0].rect.mid_y()
+            ),
+            None
+        );
     }
 
     #[test]
@@ -2369,7 +2480,10 @@ mod tests {
         draw_frame(&mut buf, w, h, &scene(0.0, None), &mut raster, None);
 
         let ink = dark_pixels(&buf, 0, h, w);
-        assert!(ink > 40, "expected title and artist ink, found {ink} dark pixels");
+        assert!(
+            ink > 40,
+            "expected title and artist ink, found {ink} dark pixels"
+        );
     }
 
     #[test]
@@ -2385,7 +2499,10 @@ mod tests {
         draw_frame(&mut buf, w, h, &scene(1.0, Some(lyric)), &mut raster, None);
 
         let ink = dark_pixels(&buf, 0, h, w);
-        assert!(ink > 150, "expected title, artist and lyric ink, found {ink}");
+        assert!(
+            ink > 150,
+            "expected title, artist and lyric ink, found {ink}"
+        );
 
         // The karaoke fill must actually recolour part of the line blue.
         let blue = buf
@@ -2397,7 +2514,10 @@ mod tests {
                 a == 255 && b > 140 && r < 120
             })
             .count();
-        assert!(blue > 30, "karaoke fill should tint the sung half, found {blue}");
+        assert!(
+            blue > 30,
+            "karaoke fill should tint the sung half, found {blue}"
+        );
     }
 
     /// Text has to stay inside the surface. A rect outside the canvas used to
@@ -2407,9 +2527,20 @@ mod tests {
         let mut raster = text::TextRaster::new();
         for expand in [0.0, 0.25, 0.5, 0.75, 1.0] {
             let (w, h) = canvas(expand);
-            let lyric = layout::LyricView { text: "a line of lyric", next: None, fill: 0.3 };
+            let lyric = layout::LyricView {
+                text: "a line of lyric",
+                next: None,
+                fill: 0.3,
+            };
             let mut buf = vec![0u32; (w * h) as usize];
-            draw_frame(&mut buf, w, h, &scene(expand, Some(lyric)), &mut raster, None);
+            draw_frame(
+                &mut buf,
+                w,
+                h,
+                &scene(expand, Some(lyric)),
+                &mut raster,
+                None,
+            );
 
             let theme = island_core::theme::light();
             let state = layout::State {
@@ -2446,6 +2577,9 @@ mod tests {
         let mut s = scene(0.0, None);
         s.shown = 0.0;
         draw_frame(&mut buf, w, h, &s, &mut raster, None);
-        assert!(buf.iter().all(|p| *p == 0), "a hidden island must be fully transparent");
+        assert!(
+            buf.iter().all(|p| *p == 0),
+            "a hidden island must be fully transparent"
+        );
     }
 }

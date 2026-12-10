@@ -2,8 +2,8 @@
 //! design, so the tray is the one place that is always reachable: show it,
 //! pause it, make it start with Windows, or quit it.
 
-use std::ptr;
 use island_core::geometry::{Color, Radii, Rect};
+use std::ptr;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT};
 use windows_sys::Win32::Graphics::Gdi::{
     CreateBitmap, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, BITMAPINFO,
@@ -14,9 +14,9 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos,
-    GetSystemMetrics, LoadIconW, MF_CHECKED, MF_SEPARATOR, MF_STRING, PostMessageW,
-    SetForegroundWindow, TrackPopupMenu, HICON, ICONINFO, IDI_APPLICATION, SM_CXSMICON,
-    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
+    GetSystemMetrics, LoadIconW, PostMessageW, SetForegroundWindow, TrackPopupMenu, HICON,
+    ICONINFO, IDI_APPLICATION, MF_CHECKED, MF_SEPARATOR, MF_STRING, SM_CXSMICON, TPM_NONOTIFY,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
 };
 
 /// The message the tray sends back to the island window.
@@ -258,7 +258,11 @@ mod tests {
         assert_eq!(px.len(), (n * n) as usize);
         // Corners are outside the rounded square.
         assert_eq!(px[0] >> 24, 0, "top-left corner must be transparent");
-        assert_eq!(px[(n * n - 1) as usize] >> 24, 0, "bottom-right must be transparent");
+        assert_eq!(
+            px[(n * n - 1) as usize] >> 24,
+            0,
+            "bottom-right must be transparent"
+        );
         // The mid row crosses all three bars, with gaps between them.
         let y = n / 2;
         let mut runs = 0;

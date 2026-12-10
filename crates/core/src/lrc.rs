@@ -71,7 +71,10 @@ impl Lyrics {
             }
             for ms in stamps {
                 let adjusted = (ms as i64 + offset_ms).max(0) as u64;
-                entries.push(Line { at_ms: adjusted, text: text.clone() });
+                entries.push(Line {
+                    at_ms: adjusted,
+                    text: text.clone(),
+                });
             }
         }
 
@@ -96,7 +99,11 @@ impl Lyrics {
             }
         }
 
-        Some(Lyrics { lines: merged, synced: true, duration_ms: None })
+        Some(Lyrics {
+            lines: merged,
+            synced: true,
+            duration_ms: None,
+        })
     }
 
     /// Plain, untimed lyrics. The view slow-scrolls these instead of
@@ -106,9 +113,16 @@ impl Lyrics {
             .lines()
             .map(|l| l.trim())
             .filter(|l| !l.is_empty())
-            .map(|l| Line { at_ms: 0, text: l.to_string() })
+            .map(|l| Line {
+                at_ms: 0,
+                text: l.to_string(),
+            })
             .collect();
-        Lyrics { lines, synced: false, duration_ms: None }
+        Lyrics {
+            lines,
+            synced: false,
+            duration_ms: None,
+        }
     }
 
     /// Last line whose timestamp has passed. `None` before the first line.
@@ -134,7 +148,9 @@ impl Lyrics {
 
     /// Fraction of the line that should be karaoke-filled, `0.0..=1.0`.
     pub fn progress(&self, idx: usize, pos_ms: u64) -> f32 {
-        let Some(line) = self.lines.get(idx) else { return 0.0 };
+        let Some(line) = self.lines.get(idx) else {
+            return 0.0;
+        };
         if !self.synced {
             return 0.0;
         }

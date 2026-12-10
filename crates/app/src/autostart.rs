@@ -37,7 +37,14 @@ pub fn enabled(exe: &str) -> bool {
     let mut size = (buf.len() * 2) as u32;
     let mut kind = 0u32;
     let rc = unsafe {
-        RegQueryValueExW(key, name.as_ptr(), std::ptr::null(), &mut kind, buf.as_mut_ptr() as *mut u8, &mut size)
+        RegQueryValueExW(
+            key,
+            name.as_ptr(),
+            std::ptr::null(),
+            &mut kind,
+            buf.as_mut_ptr() as *mut u8,
+            &mut size,
+        )
     };
     unsafe { RegCloseKey(key) };
     if rc != ERROR_SUCCESS || kind != REG_SZ {
@@ -79,6 +86,9 @@ mod tests {
     #[test]
     fn the_login_entry_quotes_the_path() {
         assert_eq!(run_value(r"C:\Apps\island.exe"), "\"C:\\Apps\\island.exe\"");
-        assert_eq!(run_value(r"C:\Program Files\island.exe"), "\"C:\\Program Files\\island.exe\"",);
+        assert_eq!(
+            run_value(r"C:\Program Files\island.exe"),
+            "\"C:\\Program Files\\island.exe\"",
+        );
     }
 }

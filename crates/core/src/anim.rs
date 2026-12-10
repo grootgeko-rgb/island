@@ -45,7 +45,10 @@ pub struct Animated {
 
 impl Animated {
     pub fn new(value: f32) -> Self {
-        Self { value, velocity: 0.0 }
+        Self {
+            value,
+            velocity: 0.0,
+        }
     }
 
     /// Advance toward `target` by `dt` seconds. Returns `true` while still
@@ -58,8 +61,7 @@ impl Animated {
         let mut remaining = dt.min(MAX_DT);
         while remaining > 0.0 {
             let h = remaining.min(MAX_STEP);
-            let accel =
-                -spring.stiffness * (self.value - target) - spring.damping * self.velocity;
+            let accel = -spring.stiffness * (self.value - target) - spring.damping * self.velocity;
             self.velocity += accel * h;
             self.value += self.velocity * h;
             remaining -= h;

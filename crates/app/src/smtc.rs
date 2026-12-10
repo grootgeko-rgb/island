@@ -12,8 +12,8 @@
 //! polls is interpolated by `Snapshot::progress_after`, so the scrubber still
 //! moves smoothly at 60 fps while only asking Windows twice a second.
 
-use island_core::playback::{Artwork, PlaybackSource, PlaybackState, Snapshot, Track};
 use crate::art;
+use island_core::playback::{Artwork, PlaybackSource, PlaybackState, Snapshot, Track};
 use std::ptr;
 
 use windows::Media::Control::{
@@ -100,7 +100,9 @@ impl SmtcSource {
             let mut playing = Vec::with_capacity(count as usize);
             let mut handles = Vec::with_capacity(count as usize);
             for i in 0..count {
-                let Ok(session) = sessions.GetAt(i) else { continue };
+                let Ok(session) = sessions.GetAt(i) else {
+                    continue;
+                };
                 let is_playing = session
                     .GetPlaybackInfo()
                     .and_then(|info| info.PlaybackStatus())
@@ -137,7 +139,9 @@ impl SmtcSource {
         };
         let count = sessions.Size().unwrap_or(0);
         for i in 0..count {
-            let Ok(session) = sessions.GetAt(i) else { continue };
+            let Ok(session) = sessions.GetAt(i) else {
+                continue;
+            };
             let app = hstring_to_string(session.SourceAppUserModelId());
             let status = session
                 .GetPlaybackInfo()
@@ -146,8 +150,12 @@ impl SmtcSource {
                 .unwrap_or_else(|e| format!("err({e})"));
             let (pos, end) = match session.GetTimelineProperties() {
                 Ok(t) => (
-                    t.Position().map(|d| d.Duration as f64 / 10_000.0).unwrap_or(0.0),
-                    t.EndTime().map(|d| d.Duration as f64 / 10_000.0).unwrap_or(0.0),
+                    t.Position()
+                        .map(|d| d.Duration as f64 / 10_000.0)
+                        .unwrap_or(0.0),
+                    t.EndTime()
+                        .map(|d| d.Duration as f64 / 10_000.0)
+                        .unwrap_or(0.0),
                 ),
                 Err(_) => (0.0, 0.0),
             };
@@ -187,9 +195,7 @@ fn hstring_to_string(value: windows::core::Result<windows::core::HSTRING>) -> St
     value.map(|h| h.to_string()).unwrap_or_default()
 }
 
-fn state_of(
-    status: GlobalSystemMediaTransportControlsSessionPlaybackStatus,
-) -> PlaybackState {
+fn state_of(status: GlobalSystemMediaTransportControlsSessionPlaybackStatus) -> PlaybackState {
     use GlobalSystemMediaTransportControlsSessionPlaybackStatus as S;
     match status {
         S::Playing => PlaybackState::Playing,
@@ -220,14 +226,22 @@ impl PlaybackSource for SmtcSource {
         let timeline = session.GetTimelineProperties().ok();
         let (position_ms, end_ms) = match timeline.as_ref() {
             Some(t) => (
-                t.Position().map(|d| d.Duration as f64 / 10_000.0).unwrap_or(0.0).max(0.0),
-                t.EndTime().map(|d| d.Duration as f64 / 10_000.0).unwrap_or(0.0).max(0.0),
+                t.Position()
+                    .map(|d| d.Duration as f64 / 10_000.0)
+                    .unwrap_or(0.0)
+                    .max(0.0),
+                t.EndTime()
+                    .map(|d| d.Duration as f64 / 10_000.0)
+                    .unwrap_or(0.0)
+                    .max(0.0),
             ),
             None => (0.0, 0.0),
         };
 
         let mut fetched = None;
-        let (title, artist, album) = match session.TryGetMediaPropertiesAsync().and_then(|op| op.join())
+        let (title, artist, album) = match session
+            .TryGetMediaPropertiesAsync()
+            .and_then(|op| op.join())
         {
             Ok(props) => {
                 let triple = (
@@ -365,7 +379,13 @@ mod tests {
         let track: Option<Track> = if title.is_empty() && artist.is_empty() {
             None
         } else {
-            Some(Track { title, artist, album: String::new(), duration_ms: 0.0, has_art: false })
+            Some(Track {
+                title,
+                artist,
+                album: String::new(),
+                duration_ms: 0.0,
+                has_art: false,
+            })
         };
         assert!(track.is_none());
     }
