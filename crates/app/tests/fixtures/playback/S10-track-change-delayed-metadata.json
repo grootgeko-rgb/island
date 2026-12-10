@@ -1,0 +1,110 @@
+{
+  "name": "Track change with delayed metadata",
+  "note": "A player starts a new recording of the same reported duration while its old metadata lingers for two polls. The clock wrongly keeps the old position until the title changes, then reanchors.",
+  "steps": [
+    {
+      "at_ms": 0,
+      "kind": "obs",
+      "source": "Chrome",
+      "session_id": "Chrome|Night Drive|Paper Satellites",
+      "status": "Playing",
+      "position_ms": 93500,
+      "start_time_ms": 0,
+      "end_time_ms": 180000,
+      "last_updated_ms": null,
+      "playback_rate": 1.0,
+      "title": "Night Drive",
+      "artist": "Paper Satellites",
+      "album": "City Lights"
+    },
+    {
+      "at_ms": 500,
+      "kind": "obs",
+      "source": "Chrome",
+      "session_id": "Chrome|Night Drive|Paper Satellites",
+      "status": "Playing",
+      "position_ms": 94000,
+      "start_time_ms": 0,
+      "end_time_ms": 180000,
+      "last_updated_ms": null,
+      "playback_rate": 1.0,
+      "title": "Night Drive",
+      "artist": "Paper Satellites",
+      "album": "City Lights"
+    },
+    {
+      "at_ms": 1000,
+      "kind": "obs",
+      "source": "Chrome",
+      "session_id": "Chrome|Night Drive|Paper Satellites",
+      "status": "Playing",
+      "position_ms": 200,
+      "start_time_ms": 0,
+      "end_time_ms": 180000,
+      "last_updated_ms": null,
+      "playback_rate": 1.0,
+      "title": "Night Drive",
+      "artist": "Paper Satellites",
+      "album": "City Lights"
+    },
+    {
+      "at_ms": 1500,
+      "kind": "obs",
+      "source": "Chrome",
+      "session_id": "Chrome|Night Drive|Paper Satellites",
+      "status": "Playing",
+      "position_ms": 700,
+      "start_time_ms": 0,
+      "end_time_ms": 180000,
+      "last_updated_ms": null,
+      "playback_rate": 1.0,
+      "title": "Night Drive",
+      "artist": "Paper Satellites",
+      "album": "City Lights"
+    },
+    {
+      "at_ms": 2000,
+      "kind": "obs",
+      "source": "Chrome",
+      "session_id": "Chrome|First Light|Paper Satellites",
+      "status": "Playing",
+      "position_ms": 1200,
+      "start_time_ms": 0,
+      "end_time_ms": 180000,
+      "last_updated_ms": null,
+      "playback_rate": 1.0,
+      "title": "First Light",
+      "artist": "Paper Satellites",
+      "album": "City Lights"
+    },
+    {
+      "at_ms": 2500,
+      "kind": "obs",
+      "source": "Chrome",
+      "session_id": "Chrome|First Light|Paper Satellites",
+      "status": "Playing",
+      "position_ms": 1700,
+      "start_time_ms": 0,
+      "end_time_ms": 180000,
+      "last_updated_ms": null,
+      "playback_rate": 1.0,
+      "title": "First Light",
+      "artist": "Paper Satellites",
+      "album": "City Lights"
+    }
+  ],
+  "expect": {
+    "decisions": [
+      "First",
+      "Adopted",
+      "BehindIgnored",
+      "BehindIgnored",
+      "TrackChanged",
+      "Adopted"
+    ],
+    "final": {
+      "running": true,
+      "position_ms": 1700
+    }
+  }
+}

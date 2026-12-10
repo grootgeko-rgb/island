@@ -1,0 +1,110 @@
+{
+  "name": "Repeat one",
+  "note": "Spotify loops the same recording without pausing or changing its metadata. The clock wrongly ignores the wrap to zero and its raw estimate continues past the track duration.",
+  "steps": [
+    {
+      "at_ms": 0,
+      "kind": "obs",
+      "source": "Spotify.exe",
+      "session_id": "Spotify.exe|Night Drive|Paper Satellites",
+      "status": "Playing",
+      "position_ms": 178500,
+      "start_time_ms": 0,
+      "end_time_ms": 180000,
+      "last_updated_ms": null,
+      "playback_rate": 1.0,
+      "title": "Night Drive",
+      "artist": "Paper Satellites",
+      "album": "City Lights"
+    },
+    {
+      "at_ms": 500,
+      "kind": "obs",
+      "source": "Spotify.exe",
+      "session_id": "Spotify.exe|Night Drive|Paper Satellites",
+      "status": "Playing",
+      "position_ms": 179000,
+      "start_time_ms": 0,
+      "end_time_ms": 180000,
+      "last_updated_ms": null,
+      "playback_rate": 1.0,
+      "title": "Night Drive",
+      "artist": "Paper Satellites",
+      "album": "City Lights"
+    },
+    {
+      "at_ms": 1000,
+      "kind": "obs",
+      "source": "Spotify.exe",
+      "session_id": "Spotify.exe|Night Drive|Paper Satellites",
+      "status": "Playing",
+      "position_ms": 179500,
+      "start_time_ms": 0,
+      "end_time_ms": 180000,
+      "last_updated_ms": null,
+      "playback_rate": 1.0,
+      "title": "Night Drive",
+      "artist": "Paper Satellites",
+      "album": "City Lights"
+    },
+    {
+      "at_ms": 1500,
+      "kind": "obs",
+      "source": "Spotify.exe",
+      "session_id": "Spotify.exe|Night Drive|Paper Satellites",
+      "status": "Playing",
+      "position_ms": 0,
+      "start_time_ms": 0,
+      "end_time_ms": 180000,
+      "last_updated_ms": null,
+      "playback_rate": 1.0,
+      "title": "Night Drive",
+      "artist": "Paper Satellites",
+      "album": "City Lights"
+    },
+    {
+      "at_ms": 2000,
+      "kind": "obs",
+      "source": "Spotify.exe",
+      "session_id": "Spotify.exe|Night Drive|Paper Satellites",
+      "status": "Playing",
+      "position_ms": 500,
+      "start_time_ms": 0,
+      "end_time_ms": 180000,
+      "last_updated_ms": null,
+      "playback_rate": 1.0,
+      "title": "Night Drive",
+      "artist": "Paper Satellites",
+      "album": "City Lights"
+    },
+    {
+      "at_ms": 2500,
+      "kind": "obs",
+      "source": "Spotify.exe",
+      "session_id": "Spotify.exe|Night Drive|Paper Satellites",
+      "status": "Playing",
+      "position_ms": 1000,
+      "start_time_ms": 0,
+      "end_time_ms": 180000,
+      "last_updated_ms": null,
+      "playback_rate": 1.0,
+      "title": "Night Drive",
+      "artist": "Paper Satellites",
+      "album": "City Lights"
+    }
+  ],
+  "expect": {
+    "decisions": [
+      "First",
+      "Adopted",
+      "Adopted",
+      "BehindIgnored",
+      "BehindIgnored",
+      "BehindIgnored"
+    ],
+    "final": {
+      "running": true,
+      "position_ms": 181000
+    }
+  }
+}

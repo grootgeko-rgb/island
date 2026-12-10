@@ -1,0 +1,146 @@
+{
+  "name": "Rapid transport",
+  "note": "The listener presses Next six times in 1.6 seconds, with two rejected requests and several completed track changes between polls. The clock follows the tracks that the observations confirm.",
+  "steps": [
+    {
+      "at_ms": 0,
+      "kind": "obs",
+      "source": "Spotify.exe",
+      "session_id": "Spotify.exe|Night Drive|Paper Satellites",
+      "status": "Playing",
+      "position_ms": 44000,
+      "start_time_ms": 0,
+      "end_time_ms": 180000,
+      "last_updated_ms": null,
+      "playback_rate": 1.0,
+      "title": "Night Drive",
+      "artist": "Paper Satellites",
+      "album": "City Lights"
+    },
+    {
+      "at_ms": 100,
+      "kind": "cmd",
+      "command": "next",
+      "result": "ok"
+    },
+    {
+      "at_ms": 280,
+      "kind": "cmd",
+      "command": "next",
+      "result": "ok"
+    },
+    {
+      "at_ms": 500,
+      "kind": "obs",
+      "source": "Spotify.exe",
+      "session_id": "Spotify.exe|Crosswind|Paper Satellites",
+      "status": "Playing",
+      "position_ms": 220,
+      "start_time_ms": 0,
+      "end_time_ms": 195000,
+      "last_updated_ms": null,
+      "playback_rate": 1.0,
+      "title": "Crosswind",
+      "artist": "Paper Satellites",
+      "album": "City Lights"
+    },
+    {
+      "at_ms": 650,
+      "kind": "cmd",
+      "command": "next",
+      "result": "err"
+    },
+    {
+      "at_ms": 910,
+      "kind": "cmd",
+      "command": "next",
+      "result": "ok"
+    },
+    {
+      "at_ms": 1000,
+      "kind": "obs",
+      "source": "Spotify.exe",
+      "session_id": "Spotify.exe|Signal Fire|Paper Satellites",
+      "status": "Playing",
+      "position_ms": 90,
+      "start_time_ms": 0,
+      "end_time_ms": 201000,
+      "last_updated_ms": null,
+      "playback_rate": 1.0,
+      "title": "Signal Fire",
+      "artist": "Paper Satellites",
+      "album": "City Lights"
+    },
+    {
+      "at_ms": 1200,
+      "kind": "cmd",
+      "command": "next",
+      "result": "ok"
+    },
+    {
+      "at_ms": 1500,
+      "kind": "obs",
+      "source": "Spotify.exe",
+      "session_id": "Spotify.exe|Open Water|Paper Satellites",
+      "status": "Playing",
+      "position_ms": 300,
+      "start_time_ms": 0,
+      "end_time_ms": 173000,
+      "last_updated_ms": null,
+      "playback_rate": 1.0,
+      "title": "Open Water",
+      "artist": "Paper Satellites",
+      "album": "City Lights"
+    },
+    {
+      "at_ms": 1700,
+      "kind": "cmd",
+      "command": "next",
+      "result": "err"
+    },
+    {
+      "at_ms": 2000,
+      "kind": "obs",
+      "source": "Spotify.exe",
+      "session_id": "Spotify.exe|Open Water|Paper Satellites",
+      "status": "Playing",
+      "position_ms": 800,
+      "start_time_ms": 0,
+      "end_time_ms": 173000,
+      "last_updated_ms": null,
+      "playback_rate": 1.0,
+      "title": "Open Water",
+      "artist": "Paper Satellites",
+      "album": "City Lights"
+    },
+    {
+      "at_ms": 2500,
+      "kind": "obs",
+      "source": "Spotify.exe",
+      "session_id": "Spotify.exe|Open Water|Paper Satellites",
+      "status": "Playing",
+      "position_ms": 1300,
+      "start_time_ms": 0,
+      "end_time_ms": 173000,
+      "last_updated_ms": null,
+      "playback_rate": 1.0,
+      "title": "Open Water",
+      "artist": "Paper Satellites",
+      "album": "City Lights"
+    }
+  ],
+  "expect": {
+    "decisions": [
+      "First",
+      "TrackChanged",
+      "TrackChanged",
+      "TrackChanged",
+      "Adopted",
+      "Adopted"
+    ],
+    "final": {
+      "running": true,
+      "position_ms": 1300
+    }
+  }
+}

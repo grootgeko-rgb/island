@@ -1,0 +1,116 @@
+{
+  "name": "Same-track restart after an island pause",
+  "note": "The listener pauses Spotify in the island between polls and presses Previous in Spotify just after the first Paused report, restarting the identical recording. The clock sees movement in that report, keeps running, and wrongly ignores the restart near zero.",
+  "steps": [
+    {
+      "at_ms": 0,
+      "kind": "obs",
+      "source": "Spotify.exe",
+      "session_id": "Spotify.exe|Night Drive|Paper Satellites",
+      "status": "Playing",
+      "position_ms": 84000,
+      "start_time_ms": 0,
+      "end_time_ms": 180000,
+      "last_updated_ms": null,
+      "playback_rate": 1.0,
+      "title": "Night Drive",
+      "artist": "Paper Satellites",
+      "album": "City Lights"
+    },
+    {
+      "at_ms": 500,
+      "kind": "obs",
+      "source": "Spotify.exe",
+      "session_id": "Spotify.exe|Night Drive|Paper Satellites",
+      "status": "Playing",
+      "position_ms": 84500,
+      "start_time_ms": 0,
+      "end_time_ms": 180000,
+      "last_updated_ms": null,
+      "playback_rate": 1.0,
+      "title": "Night Drive",
+      "artist": "Paper Satellites",
+      "album": "City Lights"
+    },
+    {
+      "at_ms": 750,
+      "kind": "cmd",
+      "command": "toggle",
+      "result": "ok"
+    },
+    {
+      "at_ms": 1000,
+      "kind": "obs",
+      "source": "Spotify.exe",
+      "session_id": "Spotify.exe|Night Drive|Paper Satellites",
+      "status": "Paused",
+      "position_ms": 84750,
+      "start_time_ms": 0,
+      "end_time_ms": 180000,
+      "last_updated_ms": null,
+      "playback_rate": 1.0,
+      "title": "Night Drive",
+      "artist": "Paper Satellites",
+      "album": "City Lights"
+    },
+    {
+      "at_ms": 1500,
+      "kind": "obs",
+      "source": "Spotify.exe",
+      "session_id": "Spotify.exe|Night Drive|Paper Satellites",
+      "status": "Playing",
+      "position_ms": 100,
+      "start_time_ms": 0,
+      "end_time_ms": 180000,
+      "last_updated_ms": null,
+      "playback_rate": 1.0,
+      "title": "Night Drive",
+      "artist": "Paper Satellites",
+      "album": "City Lights"
+    },
+    {
+      "at_ms": 2000,
+      "kind": "obs",
+      "source": "Spotify.exe",
+      "session_id": "Spotify.exe|Night Drive|Paper Satellites",
+      "status": "Playing",
+      "position_ms": 600,
+      "start_time_ms": 0,
+      "end_time_ms": 180000,
+      "last_updated_ms": null,
+      "playback_rate": 1.0,
+      "title": "Night Drive",
+      "artist": "Paper Satellites",
+      "album": "City Lights"
+    },
+    {
+      "at_ms": 2500,
+      "kind": "obs",
+      "source": "Spotify.exe",
+      "session_id": "Spotify.exe|Night Drive|Paper Satellites",
+      "status": "Playing",
+      "position_ms": 1100,
+      "start_time_ms": 0,
+      "end_time_ms": 180000,
+      "last_updated_ms": null,
+      "playback_rate": 1.0,
+      "title": "Night Drive",
+      "artist": "Paper Satellites",
+      "album": "City Lights"
+    }
+  ],
+  "expect": {
+    "decisions": [
+      "First",
+      "Adopted",
+      "Held",
+      "BehindIgnored",
+      "BehindIgnored",
+      "BehindIgnored"
+    ],
+    "final": {
+      "running": true,
+      "position_ms": 86500
+    }
+  }
+}

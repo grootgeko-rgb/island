@@ -503,6 +503,27 @@ pub fn replay(input: &str) -> Result<Replay, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    fn fixture_dir() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/playback")
+    }
+
+    fn fixture_paths() -> Vec<PathBuf> {
+        let mut paths: Vec<_> = fs::read_dir(fixture_dir())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.is_file() && path.extension().is_some_and(|ext| ext == "json"))
+            .collect();
+        paths.sort();
+        assert!(!paths.is_empty(), "no playback fixtures found");
+        paths
+    }
+
+    fn read_fixture(path: &Path) -> String {
+        fs::read_to_string(path).unwrap_or_else(|err| panic!("{}: {err}", path.display()))
+    }
 
     #[test]
     fn synthetic_fixture_matches_and_replays_identically() {
@@ -510,5 +531,78 @@ mod tests {
         let first = replay(input).unwrap();
         assert_eq!(first.output.lines().count(), 4);
         assert_eq!(first.output, replay(input).unwrap().output);
+    }
+
+    #[test]
+    fn every_fixture_matches_its_expected_decisions_and_final_state() {
+        for path in fixture_paths() {
+            replay(&read_fixture(&path)).unwrap_or_else(|err| panic!("{}: {err}", path.display()));
+        }
+    }
+
+    #[test]
+    fn every_fixture_is_named_with_a_scenario_id() {
+        for path in fixture_paths() {
+            let filename = path.file_stem().unwrap().to_str().unwrap();
+            let (id, scenario) = filename
+                .split_once('-')
+                .unwrap_or_else(|| panic!("missing scenario ID in {filename}"));
+            assert!(
+                matches!(id.as_bytes(), [b'S', b'0'..=b'9', b'0'..=b'9']) && !scenario.is_empty(),
+                "invalid scenario filename {filename}"
+            );
+        }
+    }
+
+    #[test]
+    fn replaying_a_fixture_twice_is_byte_identical() {
+        for path in fixture_paths() {
+            let input = read_fixture(&path);
+            let run = || replay(&input).unwrap_or_else(|err| panic!("{}: {err}", path.display()));
+            assert_eq!(
+                run().output.as_bytes(),
+                run().output.as_bytes(),
+                "{}",
+                path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn s05_same_track_restart_is_not_recovered() {
+        let input = read_fixture(&fixture_dir().join("S05-same-track-restart.json"));
+        let replayed = replay(&input).unwrap();
+        let readings: Vec<_> = replayed
+            .output
+            .lines()
+            .map(|line| json::parse(line).unwrap())
+            .collect();
+        let paused = &readings[2];
+        assert_eq!(string(paused, "decision").unwrap(), "Held");
+        assert_eq!(paused.get("running"), Some(&Value::Bool(true)));
+        let restart = &readings[3];
+        assert_eq!(string(restart, "decision").unwrap(), "BehindIgnored");
+        assert_eq!(restart.get("est_ms"), Some(&Value::Num(85_500.0)));
+        let final_reading = readings.last().unwrap();
+        assert_eq!(string(final_reading, "decision").unwrap(), "BehindIgnored");
+        assert_eq!(final_reading.get("running"), Some(&Value::Bool(true)));
+        assert_eq!(final_reading.get("est_ms"), Some(&Value::Num(86_500.0)));
+    }
+
+    #[test]
+    fn malformed_fixture_returns_a_readable_error() {
+        let missing_expect = r#"{"name":"Missing expect","note":"","steps":[]}"#;
+        let unknown_kind = r#"{
+            "name":"Unknown kind","note":"","steps":[{"at_ms":0,"kind":"bogus"}],
+            "expect":{"decisions":[],"final":{"running":false,"position_ms":0}}
+        }"#;
+        assert_eq!(
+            replay(missing_expect).err().as_deref(),
+            Some("missing fixture expectations")
+        );
+        assert_eq!(
+            replay(unknown_kind).err().as_deref(),
+            Some("unknown step kind bogus")
+        );
     }
 }

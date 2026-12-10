@@ -1,0 +1,110 @@
+{
+  "name": "Missing playback rate",
+  "note": "A browser publishes moving timeline positions while omitting playback rate on every poll. The clock tracks the observations at the same pace.",
+  "steps": [
+    {
+      "at_ms": 0,
+      "kind": "obs",
+      "source": "Chrome",
+      "session_id": "Chrome|Night Drive|Paper Satellites",
+      "status": "Playing",
+      "position_ms": 67200,
+      "start_time_ms": 0,
+      "end_time_ms": 180000,
+      "last_updated_ms": null,
+      "playback_rate": null,
+      "title": "Night Drive",
+      "artist": "Paper Satellites",
+      "album": "City Lights"
+    },
+    {
+      "at_ms": 500,
+      "kind": "obs",
+      "source": "Chrome",
+      "session_id": "Chrome|Night Drive|Paper Satellites",
+      "status": "Playing",
+      "position_ms": 67700,
+      "start_time_ms": 0,
+      "end_time_ms": 180000,
+      "last_updated_ms": null,
+      "playback_rate": null,
+      "title": "Night Drive",
+      "artist": "Paper Satellites",
+      "album": "City Lights"
+    },
+    {
+      "at_ms": 1000,
+      "kind": "obs",
+      "source": "Chrome",
+      "session_id": "Chrome|Night Drive|Paper Satellites",
+      "status": "Playing",
+      "position_ms": 68200,
+      "start_time_ms": 0,
+      "end_time_ms": 180000,
+      "last_updated_ms": null,
+      "playback_rate": null,
+      "title": "Night Drive",
+      "artist": "Paper Satellites",
+      "album": "City Lights"
+    },
+    {
+      "at_ms": 1500,
+      "kind": "obs",
+      "source": "Chrome",
+      "session_id": "Chrome|Night Drive|Paper Satellites",
+      "status": "Playing",
+      "position_ms": 68700,
+      "start_time_ms": 0,
+      "end_time_ms": 180000,
+      "last_updated_ms": null,
+      "playback_rate": null,
+      "title": "Night Drive",
+      "artist": "Paper Satellites",
+      "album": "City Lights"
+    },
+    {
+      "at_ms": 2010,
+      "kind": "obs",
+      "source": "Chrome",
+      "session_id": "Chrome|Night Drive|Paper Satellites",
+      "status": "Playing",
+      "position_ms": 69210,
+      "start_time_ms": 0,
+      "end_time_ms": 180000,
+      "last_updated_ms": null,
+      "playback_rate": null,
+      "title": "Night Drive",
+      "artist": "Paper Satellites",
+      "album": "City Lights"
+    },
+    {
+      "at_ms": 2510,
+      "kind": "obs",
+      "source": "Chrome",
+      "session_id": "Chrome|Night Drive|Paper Satellites",
+      "status": "Playing",
+      "position_ms": 69710,
+      "start_time_ms": 0,
+      "end_time_ms": 180000,
+      "last_updated_ms": null,
+      "playback_rate": null,
+      "title": "Night Drive",
+      "artist": "Paper Satellites",
+      "album": "City Lights"
+    }
+  ],
+  "expect": {
+    "decisions": [
+      "First",
+      "Adopted",
+      "Adopted",
+      "Adopted",
+      "Adopted",
+      "Adopted"
+    ],
+    "final": {
+      "running": true,
+      "position_ms": 69710
+    }
+  }
+}
