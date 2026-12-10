@@ -9,6 +9,9 @@
 //!   island.exe --print-track            what Windows says is playing, then exit
 //!   island.exe --print-track --follow 10   sample it for ten seconds
 //!   island.exe --sessions               every media session Windows knows about
+//!   island.exe --version                which commit this executable was built from
+//!   island.exe --build-id               the same identifier as one bare token
+//!   island.exe --diagnostics            build identity + environment + sessions
 //!
 //! Why two windows: the island must be *hidden* by default but must still know
 //! when the pointer approaches, and a hidden window receives no mouse input.
@@ -19,6 +22,7 @@
 
 mod art;
 mod autostart;
+mod build_info;
 mod lyrics;
 mod net;
 mod render;
@@ -1443,6 +1447,7 @@ impl App {
         };
         let (w, h) = layout::window_size(1.0);
         let elapsed_s = self.t_start.elapsed().as_secs_f64().max(0.001);
+        println!("[m0] build {}", build_info::BUILD_ID);
         println!("[m0] ---- results ----");
         println!(
             "[m0] frames={} ({:.1} fps over {:.1} s) avg_paint={:.2}ms worst_paint={:.2}ms",
@@ -1764,6 +1769,14 @@ fn main() {
         }
         parsed
     });
+
+    // Answers and exits for --version, --build-id and --diagnostics: no window,
+    // no mutex, nothing to clean up.
+    if build_info::cli(&args) {
+        return;
+    }
+
+    trace(&format!("build {} in {}", build_info::BUILD_ID, build_info::PROFILE));
 
     let t_start = Instant::now();
     unsafe {
