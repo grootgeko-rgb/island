@@ -1,0 +1,84 @@
+{
+  "name": "Resume from a frozen estimate",
+  "note": "A browser keeps reporting the pre-pause timeline during pause and resume.",
+  "steps": [
+    {
+      "at_ms": 0,
+      "kind": "obs",
+      "source": "Chrome",
+      "session_id": "Chrome|Example|Artist",
+      "status": "Playing",
+      "position_ms": 40000,
+      "start_time_ms": 0,
+      "end_time_ms": 180000,
+      "last_updated_ms": null,
+      "playback_rate": null,
+      "title": "Example",
+      "artist": "Artist",
+      "album": ""
+    },
+    {
+      "at_ms": 2000,
+      "kind": "obs",
+      "source": "Chrome",
+      "session_id": "Chrome|Example|Artist",
+      "status": "Paused",
+      "position_ms": 40000,
+      "start_time_ms": 0,
+      "end_time_ms": 180000,
+      "last_updated_ms": null,
+      "playback_rate": null,
+      "title": "Example",
+      "artist": "Artist",
+      "album": ""
+    },
+    {
+      "at_ms": 2500,
+      "kind": "obs",
+      "source": "Chrome",
+      "session_id": "Chrome|Example|Artist",
+      "status": "Paused",
+      "position_ms": 40000,
+      "start_time_ms": 0,
+      "end_time_ms": 180000,
+      "last_updated_ms": null,
+      "playback_rate": null,
+      "title": "Example",
+      "artist": "Artist",
+      "album": ""
+    },
+    {
+      "at_ms": 3000,
+      "kind": "cmd",
+      "command": "toggle",
+      "result": "ok"
+    },
+    {
+      "at_ms": 3500,
+      "kind": "obs",
+      "source": "Chrome",
+      "session_id": "Chrome|Example|Artist",
+      "status": "Playing",
+      "position_ms": 40000,
+      "start_time_ms": 0,
+      "end_time_ms": 180000,
+      "last_updated_ms": null,
+      "playback_rate": null,
+      "title": "Example",
+      "artist": "Artist",
+      "album": ""
+    }
+  ],
+  "expect": {
+    "decisions": [
+      "First",
+      "Paused",
+      "Held",
+      "BehindAdopted"
+    ],
+    "final": {
+      "running": true,
+      "position_ms": 40000
+    }
+  }
+}

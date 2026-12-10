@@ -79,7 +79,10 @@ fn emit_build_identity() {
 
     println!("cargo:rustc-env=ISLAND_BUILD_ID={id}");
     println!("cargo:rustc-env=ISLAND_COMMIT={commit}");
-    println!("cargo:rustc-env=ISLAND_DIRTY={}", if dirty { "dirty" } else { "clean" });
+    println!(
+        "cargo:rustc-env=ISLAND_DIRTY={}",
+        if dirty { "dirty" } else { "clean" }
+    );
     println!("cargo:rustc-env=ISLAND_TARGET={target}");
     println!("cargo:rustc-env=ISLAND_PROFILE={profile}");
 }

@@ -13,6 +13,7 @@
 //! moves smoothly at 60 fps while only asking Windows twice a second.
 
 use crate::art;
+use crate::record::{self, Command, Observation};
 use island_core::playback::{Artwork, PlaybackSource, PlaybackState, Snapshot, Track};
 use std::ptr;
 
@@ -205,38 +206,55 @@ fn state_of(status: GlobalSystemMediaTransportControlsSessionPlaybackStatus) -> 
     }
 }
 
-impl PlaybackSource for SmtcSource {
-    fn snapshot(&mut self) -> Snapshot {
+impl SmtcSource {
+    pub fn observe(&mut self) -> (Snapshot, Observation) {
+        let (snapshot, observation) = self.read(true);
+        (snapshot, observation.expect("capture requested"))
+    }
+
+    fn read(&mut self, capture: bool) -> (Snapshot, Option<Observation>) {
         let Some(session) = self.session() else {
             self.last = Snapshot::default();
-            return self.last.clone();
+            return (
+                self.last.clone(),
+                capture.then(|| Observation {
+                    seq: 0,
+                    t_mono_ms: 0.0,
+                    source: String::new(),
+                    session_id: String::new(),
+                    status: "Idle".into(),
+                    position_ms: f64::NAN,
+                    start_time_ms: f64::NAN,
+                    end_time_ms: f64::NAN,
+                    last_updated_ms: None,
+                    playback_rate: None,
+                    title: String::new(),
+                    artist: String::new(),
+                    album: String::new(),
+                }),
+            );
         };
 
         // State before timeline, so the two describe the same moment: the other
         // order can pair a fresh position with a state that predates it.
-        let state = session
-            .GetPlaybackInfo()
-            .and_then(|i| i.PlaybackStatus())
-            .map(state_of)
-            .unwrap_or(PlaybackState::Idle);
+        let info = session.GetPlaybackInfo().ok();
+        let status = info.as_ref().and_then(|info| info.PlaybackStatus().ok());
+        let state = status.map_or(PlaybackState::Idle, state_of);
 
         // A live stream has no end, and its timeline can even report the end
         // before the start, which makes the span negative. Downstream reads a
         // zero duration as "unknown", so never hand it a negative one.
         let timeline = session.GetTimelineProperties().ok();
-        let (position_ms, end_ms) = match timeline.as_ref() {
-            Some(t) => (
-                t.Position()
-                    .map(|d| d.Duration as f64 / 10_000.0)
-                    .unwrap_or(0.0)
-                    .max(0.0),
-                t.EndTime()
-                    .map(|d| d.Duration as f64 / 10_000.0)
-                    .unwrap_or(0.0)
-                    .max(0.0),
-            ),
-            None => (0.0, 0.0),
-        };
+        let position = timeline
+            .as_ref()
+            .and_then(|t| t.Position().ok())
+            .map(|d| d.Duration as f64 / 10_000.0);
+        let end = timeline
+            .as_ref()
+            .and_then(|t| t.EndTime().ok())
+            .map(|d| d.Duration as f64 / 10_000.0);
+        let position_ms = position.unwrap_or(0.0).max(0.0);
+        let end_ms = end.unwrap_or(0.0).max(0.0);
 
         let mut fetched = None;
         let (title, artist, album) = match session
@@ -260,6 +278,11 @@ impl PlaybackSource for SmtcSource {
             }
         };
 
+        let album_without_track = if capture && title.is_empty() && artist.is_empty() {
+            album.clone()
+        } else {
+            String::new()
+        };
         let track = if title.is_empty() && artist.is_empty() {
             None
         } else {
@@ -283,6 +306,56 @@ impl PlaybackSource for SmtcSource {
             track.has_art = self.art.is_some();
         }
 
+        let source = hstring_to_string(session.SourceAppUserModelId());
+        let observation = capture.then(|| {
+            use GlobalSystemMediaTransportControlsSessionPlaybackStatus as S;
+            let status = match status {
+                Some(S::Playing) => "Playing",
+                Some(S::Paused) => "Paused",
+                Some(S::Stopped) => "Stopped",
+                Some(S::Closed) => "Closed",
+                Some(S::Changing) => "Changing",
+                Some(_) => "Idle",
+                None => "",
+            };
+            let (title, artist, album) = match (fetched.is_some(), &track) {
+                (true, Some(track)) => (
+                    track.title.clone(),
+                    track.artist.clone(),
+                    track.album.clone(),
+                ),
+                (true, None) => (String::new(), String::new(), album_without_track),
+                (false, _) => (String::new(), String::new(), String::new()),
+            };
+            Observation {
+                seq: 0,
+                t_mono_ms: 0.0,
+                source: source.clone(),
+                session_id: record::session_id(&source, track.as_ref()),
+                status: status.into(),
+                position_ms: position.unwrap_or(f64::NAN),
+                start_time_ms: timeline
+                    .as_ref()
+                    .and_then(|t| t.StartTime().ok())
+                    .map_or(f64::NAN, |d| d.Duration as f64 / 10_000.0),
+                end_time_ms: end.unwrap_or(f64::NAN),
+                last_updated_ms: timeline
+                    .as_ref()
+                    .and_then(|t| t.LastUpdatedTime().ok())
+                    .filter(|t| t.UniversalTime != 0)
+                    .map(|t| {
+                        (i128::from(t.UniversalTime) - 116_444_736_000_000_000) as f64 / 10_000.0
+                    }),
+                playback_rate: info
+                    .as_ref()
+                    .and_then(|i| i.PlaybackRate().ok())
+                    .and_then(|rate| rate.Value().ok())
+                    .filter(|rate| rate.is_finite()),
+                title,
+                artist,
+                album,
+            }
+        });
         self.last = Snapshot {
             track,
             state,
@@ -292,37 +365,47 @@ impl PlaybackSource for SmtcSource {
             // exactly the bug that froze the bar, so the island keeps its own
             // clock and corrects it from each reading (see PositionClock).
             position_streams: false,
-            source: hstring_to_string(session.SourceAppUserModelId()),
+            source,
         };
-        self.last.clone()
+        (self.last.clone(), observation)
+    }
+
+    pub fn command(&mut self, command: Command) -> bool {
+        let Some(session) = self.session() else {
+            return false;
+        };
+        match command {
+            Command::Toggle => session.TryTogglePlayPauseAsync(),
+            Command::Next => session.TrySkipNextAsync(),
+            Command::Prev => session.TrySkipPreviousAsync(),
+            Command::Seek(ms) => {
+                session.TryChangePlaybackPositionAsync((ms.max(0.0) * 10_000.0) as i64)
+            }
+        }
+        .and_then(|op| op.join())
+        .unwrap_or(false)
+    }
+}
+
+impl PlaybackSource for SmtcSource {
+    fn snapshot(&mut self) -> Snapshot {
+        self.read(false).0
     }
 
     fn toggle_play_pause(&mut self) {
-        if let Some(session) = self.session() {
-            let _ = session.TryTogglePlayPauseAsync().and_then(|op| op.join());
-        }
+        self.command(Command::Toggle);
     }
 
     fn next(&mut self) {
-        if let Some(session) = self.session() {
-            let _ = session.TrySkipNextAsync().and_then(|op| op.join());
-        }
+        self.command(Command::Next);
     }
 
     fn previous(&mut self) {
-        if let Some(session) = self.session() {
-            let _ = session.TrySkipPreviousAsync().and_then(|op| op.join());
-        }
+        self.command(Command::Prev);
     }
 
     fn seek(&mut self, ms: f64) {
-        let Some(session) = self.session() else {
-            return;
-        };
-        let ticks = (ms.max(0.0) * 10_000.0) as i64;
-        let _ = session
-            .TryChangePlaybackPositionAsync(ticks)
-            .and_then(|op| op.join());
+        self.command(Command::Seek(ms));
     }
 
     fn artwork(&mut self) -> Option<&Artwork> {

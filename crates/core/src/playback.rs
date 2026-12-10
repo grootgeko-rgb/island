@@ -229,6 +229,25 @@ impl TrackSignature {
     }
 }
 
+/// Why the clock handled a reading the way it did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decision {
+    /// Adopted the first reading.
+    First,
+    /// Restarted on a different track.
+    TrackChanged,
+    /// Froze the estimate in place.
+    Paused,
+    /// Rejected a behind reading while the source claimed to be stopped.
+    Held,
+    /// Rejected a behind reading while already running.
+    BehindIgnored,
+    /// Restarted a frozen clock from a behind reading.
+    BehindAdopted,
+    /// Adopted a reading that caught up to the estimate.
+    Adopted,
+}
+
 impl PositionClock {
     pub fn new(at: Instant) -> Self {
         Self {
@@ -245,6 +264,11 @@ impl PositionClock {
     /// Take a fresh reading. `read_at` is when the snapshot was taken, which is
     /// normally a moment before this call, not now.
     pub fn anchor(&mut self, snap: &Snapshot, read_at: Instant) {
+        self.anchor_explained(snap, read_at);
+    }
+
+    /// Take a reading and report the decision made by the clock.
+    pub fn anchor_explained(&mut self, snap: &Snapshot, read_at: Instant) -> Decision {
         let claims_stopped = matches!(snap.state, PlaybackState::Paused | PlaybackState::Stopped);
         // A reading that names a track other than the one the anchor belongs to
         // is a different timeline, so its position cannot be compared with ours.
@@ -260,7 +284,7 @@ impl PositionClock {
         // already paused at launch look like it was running.
         if !self.anchored {
             self.restart(snap, read_at, claims_stopped, other_track);
-            return;
+            return Decision::First;
         }
 
         // A track change is the same situation, and must be handled before the
@@ -272,7 +296,7 @@ impl PositionClock {
         // with the old anchor: adopt the reading whole.
         if other_track.is_some() {
             self.restart(snap, read_at, claims_stopped, other_track);
-            return;
+            return Decision::TrackChanged;
         }
 
         // Two readings with the same position are a pause. While we are frozen
@@ -304,6 +328,7 @@ impl PositionClock {
             self.anchor_ms = self.position_ms(read_at);
             self.anchor_at = read_at;
             self.running = false;
+            Decision::Paused
         } else if snap.position_ms + 1.0 < self.position_ms(read_at) {
             // The player is now looking further back than we are. While the
             // clock is advancing, that is not evidence about anything: it is
@@ -327,12 +352,18 @@ impl PositionClock {
                 self.anchor_at = read_at;
                 self.running = true;
                 self.since_freeze = 0;
+                Decision::BehindAdopted
+            } else if claims_stopped {
+                Decision::Held
+            } else {
+                Decision::BehindIgnored
             }
         } else {
             self.anchor_ms = snap.position_ms;
             self.anchor_at = read_at;
             self.running = true;
             self.since_freeze = 0;
+            Decision::Adopted
         }
     }
 
@@ -635,6 +666,48 @@ mod tests {
         track.title = title.to_string();
         track.duration_ms = duration_ms;
         s
+    }
+
+    #[test]
+    fn explained_clock_reports_first_reading_and_track_change() {
+        let at = Instant::now();
+        let mut clock = PositionClock::new(at);
+        assert_eq!(
+            clock.anchor_explained(&browser_snap(PlaybackState::Playing, 5_000.0), at),
+            Decision::First
+        );
+        assert_eq!(
+            clock.anchor_explained(
+                &browser_snap_of("next", 200_000.0, PlaybackState::Playing, 0.0),
+                at + Duration::from_secs(1),
+            ),
+            Decision::TrackChanged
+        );
+    }
+
+    #[test]
+    fn explained_clock_distinguishes_holding_and_resuming() {
+        let start = Instant::now();
+        let mut clock = PositionClock::new(start);
+        let playing = browser_snap(PlaybackState::Playing, 40_000.0);
+        let paused = browser_snap(PlaybackState::Paused, 40_000.0);
+        clock.anchor(&playing, start);
+        assert_eq!(
+            clock.anchor_explained(&playing, start + Duration::from_secs(1)),
+            Decision::BehindIgnored
+        );
+        assert_eq!(
+            clock.anchor_explained(&paused, start + Duration::from_secs(2)),
+            Decision::Paused
+        );
+        assert_eq!(
+            clock.anchor_explained(&paused, start + Duration::from_secs(3)),
+            Decision::Held
+        );
+        assert_eq!(
+            clock.anchor_explained(&playing, start + Duration::from_secs(4)),
+            Decision::BehindAdopted
+        );
     }
 
     /// The bug this clock exists for: a timeline that never moves on its own

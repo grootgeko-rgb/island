@@ -23,12 +23,16 @@
 mod art;
 mod autostart;
 mod build_info;
+mod json;
 mod lyrics;
 mod net;
+mod record;
 mod render;
 mod smtc;
 mod text;
 mod tray;
+
+use record::{Command, MonoClock, Observation, Reading, RealClock, Recorder};
 
 use island_core::anim::{Animated, Spring};
 use island_core::layout;
@@ -388,7 +392,8 @@ struct App {
 
     /// Where playback facts come from: SMTC by default, a fixed demo for
     /// `--selftest` so measurements do not depend on Spotify being open.
-    source: Box<dyn PlaybackSource>,
+    source: AppSource,
+    playback_log: PlaybackLog,
     snap: Snapshot,
     /// Where in the track we are, advanced on the wall clock between readings.
     /// The snapshot alone cannot answer this: a browser publishes its timeline
@@ -477,17 +482,19 @@ impl App {
         sensor_rect: (i32, i32, i32, i32),
         opts: Options,
         t_start: Instant,
+        recorder: Option<Recorder>,
     ) -> Self {
         unsafe {
             let mem_dc = CreateCompatibleDC(ptr::null_mut());
             let (bitmap, bits) = create_dib(mem_dc, 8, 8);
             let prev_obj = SelectObject(mem_dc, bitmap);
-            let mut source = make_source(opts.demo);
+            let mut source = AppSource::new(opts.demo);
+            let mut playback_log = PlaybackLog::new(t_start, recorder);
             // Take one reading up front so the first painted frame has real data
             // instead of flashing the empty state.
-            let snap = source.snapshot();
+            let (snap, observation) = source.read(playback_log.enabled());
             let mut clock = PositionClock::new(t_start);
-            clock.anchor(&snap, t_start);
+            playback_log.poll(observation, &mut clock, &snap, t_start, true);
             let (lyrics_tx, lyrics_rx) = lyrics::spawn();
             Self {
                 mem_dc,
@@ -503,6 +510,7 @@ impl App {
                 shown: Animated::new(0.0),
                 open: opts.selftest,
                 source,
+                playback_log,
                 snap,
                 clock,
                 autostart: autostart::enabled(&exe_path()),
@@ -870,13 +878,13 @@ impl App {
         // clock permanently that much behind the audio, which is exactly how a
         // lyric line ends up a little late.
         let read_at = Instant::now();
-        self.snap = self.source.snapshot();
+        let (snap, observation) = self.source.read(self.playback_log.enabled());
+        self.snap = snap;
         // A reading with no track says nothing about playback: there is no
         // session to describe, so it must not freeze the clock the way a real
         // pause would.
-        if self.snap.track.is_some() {
-            self.clock.anchor(&self.snap, read_at);
-        }
+        self.playback_log
+            .poll(observation, &mut self.clock, &self.snap, read_at, false);
         // Decoding a cover costs a round trip, so take the new one only when the
         // track actually changed.
         let key = self.track_key();
@@ -1124,11 +1132,12 @@ impl App {
         let (sx, sy) = self.shape_point(cx, cy);
 
         if let Some(icon) = transport_hit(self.expand.value, self.snap.is_playing(), sx, sy) {
-            match icon {
-                layout::Icon::Play | layout::Icon::Pause => self.source.toggle_play_pause(),
-                layout::Icon::Next => self.source.next(),
-                layout::Icon::Prev => self.source.previous(),
-            }
+            let command = match icon {
+                layout::Icon::Play | layout::Icon::Pause => Command::Toggle,
+                layout::Icon::Next => Command::Next,
+                layout::Icon::Prev => Command::Prev,
+            };
+            self.playback_log.transport(&mut self.source, command);
             self.after_transport();
             return;
         }
@@ -1178,7 +1187,8 @@ impl App {
                 self.toggle_expand();
             }
             tray::CMD_PLAY => {
-                self.source.toggle_play_pause();
+                self.playback_log
+                    .transport(&mut self.source, Command::Toggle);
                 self.after_transport();
             }
             tray::CMD_AUTOSTART => {
@@ -1270,13 +1280,15 @@ impl App {
         };
 
         self.last_seek = Instant::now();
-        self.source.seek(ms);
+        let completed_at = self
+            .playback_log
+            .transport(&mut self.source, Command::Seek(ms));
         // Move the knob at once: seeking is how a player starts playing, and the
         // lyric line must land on the new position without waiting a poll. The
         // clock keeps whatever running state it had — a seek on a paused player
         // must not start the bar drifting away from the point that was clicked.
         let running = self.clock.is_running();
-        self.clock.jump(ms, Instant::now(), running);
+        self.clock.jump(ms, completed_at, running);
         self.snap.position_ms = ms;
         // Painting follows the springs. Nothing is moving when the card is open
         // and settled, so a seek has to arm the frame loop itself or the bar
@@ -1742,8 +1754,240 @@ fn window_scale(hwnd: HWND) -> f32 {
     }
 }
 
+enum AppSource {
+    Live(smtc::SmtcSource),
+    Demo(DemoSource),
+}
+
+impl AppSource {
+    fn new(demo: bool) -> Self {
+        if demo {
+            Self::Demo(DemoSource::new())
+        } else {
+            Self::Live(smtc::SmtcSource::new())
+        }
+    }
+
+    fn read(&mut self, capture: bool) -> (Snapshot, Option<Observation>) {
+        match self {
+            Self::Live(source) if capture => {
+                let (snapshot, observation) = source.observe();
+                (snapshot, Some(observation))
+            }
+            Self::Live(source) => (source.snapshot(), None),
+            Self::Demo(source) => {
+                let snapshot = source.snapshot();
+                let observation = capture.then(|| Observation::from_snapshot(&snapshot));
+                (snapshot, observation)
+            }
+        }
+    }
+
+    fn artwork(&mut self) -> Option<&island_core::playback::Artwork> {
+        match self {
+            Self::Live(source) => source.artwork(),
+            Self::Demo(source) => source.artwork(),
+        }
+    }
+
+    fn command(&mut self, command: Command) -> bool {
+        match self {
+            Self::Live(source) => source.command(command),
+            Self::Demo(source) => {
+                match command {
+                    Command::Toggle => source.toggle_play_pause(),
+                    Command::Next => source.next(),
+                    Command::Prev => source.previous(),
+                    Command::Seek(ms) => source.seek(ms),
+                }
+                true
+            }
+        }
+    }
+}
+
+struct PlaybackLog {
+    clock: RealClock,
+    recorder: Option<Recorder>,
+    tracing: bool,
+    seq: u32,
+}
+
+impl PlaybackLog {
+    fn new(base: Instant, recorder: Option<Recorder>) -> Self {
+        Self {
+            clock: RealClock::new(base),
+            recorder,
+            tracing: std::env::var_os("ISLAND_TRACE").is_some(),
+            seq: 0,
+        }
+    }
+
+    fn enabled(&self) -> bool {
+        self.tracing || self.recorder.is_some()
+    }
+
+    fn poll(
+        &mut self,
+        observation: Option<Observation>,
+        clock: &mut PositionClock,
+        snap: &Snapshot,
+        at: Instant,
+        initial: bool,
+    ) {
+        let Some(mut obs) = observation else {
+            if initial || snap.has_track() {
+                clock.anchor(snap, at);
+            }
+            return;
+        };
+        self.seq += 1;
+        obs.seq = self.seq;
+        obs.t_mono_ms = self.clock.at_ms(at);
+        let reading = Reading::take(clock, snap, self.clock.base(), at, initial);
+        if self.tracing {
+            trace_observation(&obs, reading);
+        }
+        if let Some(recorder) = &mut self.recorder {
+            if let Err(err) = recorder.poll(&obs, reading) {
+                eprintln!("[playback] recording failed: {err}");
+                self.recorder = None;
+            }
+        }
+    }
+
+    fn transport(&mut self, source: &mut AppSource, command: Command) -> Instant {
+        let start = Instant::now();
+        let ok = source.command(command);
+        let completed = Instant::now();
+        let elapsed_ms = completed.duration_since(start).as_secs_f64() * 1000.0;
+        if self.tracing {
+            let result = if ok { "ok" } else { "err" };
+            trace(&format!(
+                "transport command={} result={result} elapsed_ms={elapsed_ms:.3}",
+                command.name()
+            ));
+        }
+        if let Some(recorder) = &mut self.recorder {
+            self.seq += 1;
+            let t_ms = self.clock.at_ms(completed);
+            if let Err(err) = recorder.command(self.seq, t_ms, command, ok, elapsed_ms) {
+                eprintln!("[playback] recording failed: {err}");
+                self.recorder = None;
+            }
+        }
+        completed
+    }
+}
+
+fn trace_observation(obs: &Observation, reading: Reading) {
+    trace(&format!(
+        "observation source={:?} session_id={:?} status={:?} position_ms={:?} last_updated_ms={:?} playback_rate={:?} t_mono_ms={:.3} anchor_ms={:.3} est_ms={:.3} running={} decision={}",
+        obs.source, obs.session_id, obs.status,
+        obs.position_ms.is_finite().then_some(obs.position_ms),
+        obs.last_updated_ms, obs.playback_rate, obs.t_mono_ms, reading.anchor_ms,
+        reading.est_ms, reading.running, reading.name().as_deref().unwrap_or("absent")
+    ));
+}
+
+enum PlaybackCli {
+    Gui(Option<String>),
+    Done,
+}
+
+fn playback_cli(args: &[String]) -> Result<PlaybackCli, String> {
+    let replay = args.iter().any(|arg| arg == "--replay-playback");
+    let record = args.iter().any(|arg| arg == "--record-playback");
+    if replay && record {
+        return Err("choose one playback mode".into());
+    }
+    let value = |flag: &str| {
+        arg_value(args, flag)
+            .filter(|value| !value.starts_with("--"))
+            .ok_or_else(|| format!("missing value for {flag}"))
+    };
+    if replay {
+        use std::io::Write;
+        let input =
+            std::fs::read_to_string(value("--replay-playback")?).map_err(|err| err.to_string())?;
+        let first = record::replay(&input)?;
+        let second = record::replay(&input)?;
+        if first.output != second.output {
+            return Err("DIVERGENT: repeat replay produced different bytes".into());
+        }
+        if args.iter().any(|arg| arg == "--out") {
+            std::fs::write(value("--out")?, &first.output).map_err(|err| err.to_string())?;
+        } else {
+            std::io::stdout()
+                .lock()
+                .write_all(first.output.as_bytes())
+                .map_err(|err| err.to_string())?;
+        }
+        match first.comparison {
+            Some(Ok(())) => eprintln!("MATCH"),
+            Some(Err(seq)) => return Err(format!("DIVERGED at seq {seq}")),
+            None => {}
+        }
+        Ok(PlaybackCli::Done)
+    } else if record {
+        let path = value("--record-playback")?;
+        if !args.iter().any(|arg| arg == "--duration") {
+            return Ok(PlaybackCli::Gui(Some(path)));
+        }
+        let secs = value("--duration")?
+            .parse::<f64>()
+            .map_err(|_| "invalid --duration")?;
+        let duration = Duration::try_from_secs_f64(secs).map_err(|_| "invalid --duration")?;
+        record_headless(&path, duration)?;
+        Ok(PlaybackCli::Done)
+    } else {
+        Ok(PlaybackCli::Gui(None))
+    }
+}
+
+fn open_recorder(path: &str) -> Result<Recorder, String> {
+    Recorder::open(path, build_info::BUILD_ID, POLL_MS).map_err(|err| format!("{path}: {err}"))
+}
+
+fn record_headless(path: &str, duration: Duration) -> Result<(), String> {
+    let mut recorder = open_recorder(path)?;
+    let mut source = smtc::SmtcSource::new();
+    let start = Instant::now();
+    let clock = RealClock::new(start);
+    let mut position_clock = PositionClock::new(start);
+    let tracing = std::env::var_os("ISLAND_TRACE").is_some();
+    let period = Duration::from_millis(POLL_MS.into());
+    let mut seq = 0;
+    let mut next = Duration::ZERO;
+    while clock.now_ms() < duration.as_secs_f64() * 1000.0 {
+        let at = Instant::now();
+        let (snap, mut obs) = source.observe();
+        seq += 1;
+        obs.seq = seq;
+        obs.t_mono_ms = clock.at_ms(at);
+        let reading = Reading::take(&mut position_clock, &snap, clock.base(), at, seq == 1);
+        if tracing {
+            trace_observation(&obs, reading);
+        }
+        recorder
+            .poll(&obs, reading)
+            .map_err(|err| format!("{path}: {err}"))?;
+        next = (next + period).max(start.elapsed());
+        std::thread::sleep(next.min(duration).saturating_sub(start.elapsed()));
+    }
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let record_path = match playback_cli(&args) {
+        Ok(PlaybackCli::Gui(path)) => path,
+        Ok(PlaybackCli::Done) => return,
+        Err(err) => {
+            eprintln!("[playback] {err}");
+            std::process::exit(1);
+        }
+    };
     let selftest = args.iter().any(|a| a == "--selftest");
     // Selftest uses the fixed source so measurements are reproducible, unless
     // --live asks for the real player: same phases, real data, which is the only
@@ -1776,7 +2020,11 @@ fn main() {
         return;
     }
 
-    trace(&format!("build {} in {}", build_info::BUILD_ID, build_info::PROFILE));
+    trace(&format!(
+        "build {} in {}",
+        build_info::BUILD_ID,
+        build_info::PROFILE
+    ));
 
     let t_start = Instant::now();
     unsafe {
@@ -1971,6 +2219,12 @@ fn main() {
 
         // Both windows get the same App pointer during creation; the island is
         // patched into the struct once its HWND exists.
+        let recorder = record_path.map(|path| {
+            open_recorder(&path).unwrap_or_else(|err| {
+                eprintln!("[playback] {err}");
+                std::process::exit(1);
+            })
+        });
         let app = Box::into_raw(Box::new(App::new(
             ptr::null_mut(),
             ptr::null_mut(),
@@ -1986,6 +2240,7 @@ fn main() {
                 script,
             },
             t_start,
+            recorder,
         )));
 
         let hwnd_sensor = CreateWindowExW(
