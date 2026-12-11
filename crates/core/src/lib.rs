@@ -10,9 +10,11 @@ pub mod anim;
 pub mod geometry;
 pub mod layout;
 pub mod lrc;
+pub mod lyricsfile;
 pub mod playback;
 pub mod theme;
 
 pub use geometry::{lerp, smoothstep, Color, Radii, Rect};
+pub use lyricsfile::LyricsFile;
 pub use playback::Artwork;
 pub use theme::Theme;

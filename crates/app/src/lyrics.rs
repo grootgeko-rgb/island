@@ -7,10 +7,11 @@
 //! which line is current.
 
 use crate::net;
-use island_core::lrc::Lyrics;
+use island_core::lrc::{Lyrics, TimingQuality};
+use island_core::lyricsfile;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 
 /// Which script the listener wants to read.
@@ -52,7 +53,9 @@ impl Script {
 }
 
 /// What to look up. 'tag' comes back verbatim so the UI thread can drop a
-/// result that arrived after the track changed.
+/// result that arrived after the track changed; `generation` does the same for
+/// two requests of the *same* track (a refresh) so an older reply cannot
+/// replace a newer one.
 #[derive(Clone, Debug)]
 pub struct Query {
     pub tag: String,
@@ -61,17 +64,51 @@ pub struct Query {
     pub album: String,
     pub duration_ms: f64,
     pub script: Script,
+    /// Bypass the disk cache. User corrections are still honoured: they are a
+    /// deliberate answer, not a cache entry.
+    pub refresh: bool,
+    pub generation: u64,
+}
+
+/// What a lookup concluded. Only `Found` may be cached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Found,
+    /// The provider answered and has nothing for this track.
+    Unavailable,
+    /// The provider could not be asked, or failed. Nothing may be concluded
+    /// about the track, and nothing may be cached.
+    Failed,
+}
+
+impl Outcome {
+    /// Only a real answer with lyrics may be written to disk. In particular a
+    /// timeout must never be remembered as "this song has none".
+    pub fn cacheable(self) -> bool {
+        self == Outcome::Found
+    }
 }
 
 pub struct Fetched {
     pub tag: String,
+    pub generation: u64,
     pub lyrics: Option<Lyrics>,
+    pub outcome: Outcome,
+}
+
+/// May this reply be shown? It must belong to the track that is still current
+/// *and* to the newest request made for it. Without the generation check a slow
+/// refresh of track A could land after a fast one and replace newer lyrics.
+pub fn is_current(fetched: &Fetched, pending_tag: &str, generation: u64) -> bool {
+    fetched.tag == pending_tag && fetched.generation == generation
 }
 
 /// One record from LRCLIB, with enough context to judge whether it is the
 /// recording the user is actually hearing.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Candidate {
+    /// LRCLIB record id, for diagnostics and for picking one record by hand.
+    pub id: Option<u64>,
     pub track: String,
     pub artist: String,
     pub album: String,
@@ -79,6 +116,11 @@ pub struct Candidate {
     pub duration_ms: f64,
     pub synced: Option<String>,
     pub plain: Option<String>,
+    /// The provider's word-timing document, when it has one.
+    pub lyricsfile: Option<String>,
+    /// The provider's own claim about word timing. The document decides: a
+    /// `true` here with no usable words is still line-level.
+    pub has_word_sync: bool,
 }
 
 impl Candidate {
@@ -89,6 +131,12 @@ impl Candidate {
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .or_else(|| self.plain.as_deref().filter(|s| !s.trim().is_empty()))
+    }
+
+    /// Genuine word timing: the document must actually parse into words.
+    pub fn word_lines(&self) -> Option<lyricsfile::LyricsFile> {
+        let file = lyricsfile::parse_lyricsfile(self.lyricsfile.as_deref()?)?;
+        file.has_words().then_some(file)
     }
 }
 
@@ -205,6 +253,21 @@ pub fn json_number_field(json: &str, key: &str) -> Option<f64> {
     rest[..end].parse().ok()
 }
 
+/// First boolean value for 'key'.
+pub fn json_bool_field(json: &str, key: &str) -> Option<bool> {
+    let needle = format!("\"{key}\"");
+    let at = json.find(&needle)?;
+    let rest = json[at + needle.len()..].trim_start().strip_prefix(':')?;
+    let rest = rest.trim_start();
+    if rest.starts_with("true") {
+        Some(true)
+    } else if rest.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 /// Parse a response into candidates, dropping records that carry no lyrics at
 /// all — an instrumental is not a match to be scored, it is a miss.
 pub fn candidates(json: &str) -> Vec<Candidate> {
@@ -212,6 +275,7 @@ pub fn candidates(json: &str) -> Vec<Candidate> {
         .into_iter()
         .filter_map(|obj| {
             let c = Candidate {
+                id: json_number_field(obj, "id").map(|n| n.max(0.0) as u64),
                 track: json_string_field(obj, "trackName").unwrap_or_default(),
                 artist: json_string_field(obj, "artistName").unwrap_or_default(),
                 album: json_string_field(obj, "albumName").unwrap_or_default(),
@@ -220,6 +284,8 @@ pub fn candidates(json: &str) -> Vec<Candidate> {
                     .unwrap_or(0.0),
                 synced: json_string_field(obj, "syncedLyrics").filter(|s| !s.trim().is_empty()),
                 plain: json_string_field(obj, "plainLyrics").filter(|s| !s.trim().is_empty()),
+                lyricsfile: json_string_field(obj, "lyricsfile").filter(|s| !s.trim().is_empty()),
+                has_word_sync: json_bool_field(obj, "hasWordSync").unwrap_or(false),
             };
             (c.synced.is_some() || c.plain.is_some()).then_some(c)
         })
@@ -233,6 +299,75 @@ pub fn candidates(json: &str) -> Vec<Candidate> {
 /// preference can be applied only when there is an identity to prefer *within*.
 /// Without that, a script bonus was enough to smuggle in a record that matched
 /// on nothing else.
+/// Markers of a *different recording* of the same song. They matter because a
+/// 193 s radio edit and a 220 s album cut share a title, an artist and often an
+/// album; their lyric timings do not.
+const VARIANT_TAGS: [&str; 13] = [
+    "live",
+    "cover",
+    "remix",
+    "acoustic",
+    "instrumental",
+    "karaoke",
+    "demo",
+    "sped up",
+    "nightcore",
+    "8d audio",
+    "tribute",
+    "orchestral",
+    "reverb",
+];
+
+/// The bracketed and dashed tails of a title: `(Cover)`, `[Live]`, `- Remix`.
+fn title_segments(title: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0u32;
+    for ch in title.chars() {
+        match ch {
+            '(' | '[' => {
+                depth += 1;
+                cur.clear();
+            }
+            ')' | ']' => {
+                if depth > 0 {
+                    out.push(cur.clone());
+                    cur.clear();
+                    depth -= 1;
+                }
+            }
+            _ if depth > 0 => cur.push(ch),
+            _ => {}
+        }
+    }
+    if let Some((_, suffix)) = title.rsplit_once(" - ") {
+        out.push(suffix.to_string());
+    }
+    out
+}
+
+fn variants(title: &str) -> Vec<&'static str> {
+    let segments: Vec<String> = title_segments(title)
+        .iter()
+        .map(|s| s.to_lowercase())
+        .collect();
+    VARIANT_TAGS
+        .iter()
+        .copied()
+        .filter(|tag| segments.iter().any(|s| s.contains(tag)))
+        .collect()
+}
+
+/// Can this record possibly be the recording that is playing? A known length
+/// more than 15 s away is a different cut, and showing its lyrics is worse than
+/// showing none: every line would be early or late by a growing amount.
+fn recording_compatible(c: &Candidate, q: &Query) -> bool {
+    if q.duration_ms <= 0.0 || c.duration_ms <= 0.0 {
+        return true;
+    }
+    (c.duration_ms - q.duration_ms).abs() <= 15_000.0
+}
+
 fn score(c: &Candidate, q: &Query) -> f32 {
     let mut identity = 0.0;
 
@@ -241,22 +376,18 @@ fn score(c: &Candidate, q: &Query) -> f32 {
     if q.duration_ms > 0.0 && c.duration_ms > 0.0 {
         let d = (c.duration_ms - q.duration_ms).abs() / 1000.0;
         identity += if d <= 2.0 {
-            6.0
+            8.0
         } else if d <= 5.0 {
-            4.0
+            5.0
         } else if d <= 10.0 {
             2.0
         } else {
-            0.0
+            -6.0
         };
-        // Thirty seconds out is not the same recording, whatever it is called.
-        if d > 30.0 {
-            identity -= 14.0;
-        }
     }
 
     let (qt, qa) = (norm(&q.title), norm(&q.artist));
-    let (ct, ca) = (norm(&c.track), norm(&c.artist));
+    let (ct, ca) = (norm(&c.track), norm(&artist_core(&c.artist)));
     if !qt.is_empty() && !ct.is_empty() {
         identity += if ct == qt {
             5.0
@@ -269,8 +400,10 @@ fn score(c: &Candidate, q: &Query) -> f32 {
     if !qa.is_empty() && !ca.is_empty() {
         identity += if ca == qa {
             4.0
+        } else if ca.starts_with(&qa) || qa.starts_with(&ca) {
+            3.0
         } else if ca.contains(&qa) || qa.contains(&ca) {
-            2.0
+            1.5
         } else {
             0.0
         };
@@ -290,9 +423,31 @@ fn score(c: &Candidate, q: &Query) -> f32 {
         };
     }
 
+    // A cover, live take or sped-up edit is a different recording even when
+    // every text field matches. The title is where those words live.
+    let qv = variants(&q.title);
+    let cv = variants(&c.track);
+    for tag in &cv {
+        if !qv.contains(tag) {
+            identity -= 6.0;
+        }
+    }
+    for tag in &qv {
+        if cv.contains(tag) {
+            identity += 2.0;
+        } else {
+            identity -= 2.0;
+        }
+    }
+
     let mut s = identity;
     if c.synced.is_some() {
         s += SCORE_SYNCED;
+    }
+    if c.word_lines().is_some() {
+        // Genuine word timing is a real improvement over a line-level file,
+        // but only a tie-breaker: it cannot outvote a wrong recording.
+        s += 1.0;
     }
     if q.script != Script::Any && identity > 0.0 {
         if let Some(t) = c.text() {
@@ -311,6 +466,17 @@ fn score(c: &Candidate, q: &Query) -> f32 {
     s
 }
 
+/// The artist without provider decoration ("• 20M plays", "feat. …").
+fn artist_core(artist: &str) -> String {
+    let mut s = artist.split('•').next().unwrap_or(artist);
+    for marker in [" feat. ", " feat ", " featuring ", " ft. "] {
+        if let Some((head, _)) = s.split_once(marker) {
+            s = head;
+        }
+    }
+    s.trim().to_string()
+}
+
 /// Does this text satisfy the listener's script preference? Used to decide
 /// whether a search result is allowed to *replace* a known-good record.
 fn acceptable(text: &str, script: Script) -> bool {
@@ -321,20 +487,28 @@ fn acceptable(text: &str, script: Script) -> bool {
     }
 }
 
-/// The best candidate's lyrics, or nothing.
+/// The best candidate, or nothing.
 ///
 /// Ties keep the earlier candidate on purpose: the exact endpoint is queried
 /// first, so when a search result merely matches it the exact one wins.
-pub fn pick(cands: &[Candidate], q: &Query) -> Option<String> {
+///
+/// A record whose known length is far from the track's is not a candidate at
+/// all. LRCLIB is full of the same song at every length (a 25 s record carrying
+/// three minutes of lyrics), and no text score can separate those: the length
+/// is the only field that can.
+pub fn pick<'a>(cands: &'a [Candidate], q: &Query) -> Option<&'a Candidate> {
     let mut best: Option<(f32, &Candidate)> = None;
-    for c in cands.iter().filter(|c| c.text().is_some()) {
+    for c in cands
+        .iter()
+        .filter(|c| c.text().is_some() && recording_compatible(c, q))
+    {
         let s = score(c, q);
         if best.is_none_or(|(bs, _)| s > bs) {
             best = Some((s, c));
         }
     }
     let (s, c) = best?;
-    (s >= MIN_SCORE).then(|| c.text().unwrap_or_default().to_string())
+    (s >= MIN_SCORE).then_some(c)
 }
 
 /// Start the worker. Requests queue on a channel; a failed spawn simply leaves
@@ -346,8 +520,14 @@ pub fn spawn() -> (Sender<Query>, Receiver<Fetched>) {
         .name("lyrics".into())
         .spawn(move || {
             for q in req_rx {
-                let lyrics = lookup(&q);
-                if res_tx.send(Fetched { tag: q.tag, lyrics }).is_err() {
+                let result = lookup(&q);
+                let fetched = Fetched {
+                    tag: q.tag,
+                    generation: q.generation,
+                    lyrics: result.lyrics,
+                    outcome: result.outcome,
+                };
+                if res_tx.send(fetched).is_err() {
                     break;
                 }
             }
@@ -355,48 +535,93 @@ pub fn spawn() -> (Sender<Query>, Receiver<Fetched>) {
     (req_tx, res_rx)
 }
 
-/// Cache first, network second. A cache file only exists once a lookup
-/// succeeded, so a hit is authoritative and a miss costs one request.
-fn lookup(q: &Query) -> Option<Lyrics> {
-    load_or_fetch(
-        cache_path(&q.artist, &q.title, q.duration_ms, q.script),
-        || fetch(q),
-    )
+/// What one lookup produced.
+struct Lookup {
+    lyrics: Option<Lyrics>,
+    outcome: Outcome,
 }
 
-/// The cache half of a lookup, with the fetch passed in so it can be tested
-/// without a network or an environment variable.
-fn load_or_fetch(path: PathBuf, fetch: impl FnOnce() -> Option<String>) -> Option<Lyrics> {
-    if let Ok(text) = std::fs::read_to_string(&path) {
-        if let Some(lyrics) = parse(&text) {
-            return Some(lyrics);
+/// User corrections first, then the versioned cache, then the network.
+///
+/// A cache file only exists once a lookup succeeded, so a hit is authoritative
+/// and a miss costs one request. Corrections are checked first and are never
+/// versioned away: they are the user's answer, not a cache entry.
+fn lookup(q: &Query) -> Lookup {
+    if let Some(lyrics) = read_user(q) {
+        return Lookup {
+            lyrics: Some(lyrics),
+            outcome: Outcome::Found,
+        };
+    }
+    let path = cache_path(&q.artist, &q.title, q.duration_ms, q.script);
+    if !q.refresh {
+        if let Some(lyrics) = read_cache(&path) {
+            return Lookup {
+                lyrics: Some(lyrics),
+                outcome: Outcome::Found,
+            };
         }
     }
-    let text = fetch()?;
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
+    let fetched = fetch(q);
+    if fetched.outcome.cacheable() {
+        if let Some(selection) = fetched.selection.as_ref().filter(|s| s.cacheable()) {
+            write_cache(&path, selection);
+        }
     }
-    let _ = std::fs::write(&path, text.as_bytes());
-    parse(&text)
+    let lyrics = fetched.selection.as_ref().and_then(|s| {
+        let mut lyrics = parse_payload(s.format, &s.text)?;
+        // The stored quality is the authority: a word-timed document from a
+        // different-duration recording is still only estimated for this one.
+        lyrics.timing = s.quality;
+        Some(lyrics)
+    });
+    Lookup {
+        lyrics,
+        outcome: fetched.outcome,
+    }
 }
 
 /// Read and parse a lyric document from disk, the one route both the cache and
-/// the `--lyrics-file` sidecar take.
+/// the `--lyrics-file` sidecar take. Accepts LRC, plain text and a lyricsfile.
 pub fn parse_file(path: &std::path::Path) -> Option<Lyrics> {
     let text = std::fs::read_to_string(path).ok()?;
-    parse(&text)
+    parse_any(&text)
 }
 
-/// The exact endpoint knows about duration and album, so it either hits the
-/// right recording or nothing.
+/// The exact endpoint knows about duration and album, so it usually hits the
+/// right recording.
+///
+/// Duration is in **seconds**, as the API documents and validates (1..=3600).
+/// It used to be sent in milliseconds, which LRCLIB rejects as a validation
+/// error, so every exact lookup failed before it began.
 fn exact_url(q: &Query) -> String {
-    let duration = q.duration_ms.max(0.0).round() as i64;
-    format!(
-        "https://lrclib.net/api/get?artist_name={}&track_name={}&album_name={}&duration={duration}",
+    let mut url = format!(
+        "https://lrclib.net/api/get?artist_name={}&track_name={}",
         enc(&q.artist),
-        enc(&q.title),
-        enc(&q.album)
-    )
+        enc(&q.title)
+    );
+    // Both are optional in the API. Sending an empty album or a zero duration
+    // turns a question into a validation error.
+    if !q.album.trim().is_empty() {
+        url.push_str(&format!("&album_name={}", enc(&q.album)));
+    }
+    if q.duration_ms > 0.0 {
+        url.push_str(&format!("&duration={}", seconds(q.duration_ms)));
+    }
+    url
+}
+
+/// Milliseconds as the seconds string LRCLIB expects, with millisecond
+/// precision and no trailing zeros: 221000 → "221", 220007 → "220.007".
+fn seconds(ms: f64) -> String {
+    let mut s = format!("{:.3}", ms.max(0.0) / 1000.0);
+    while s.ends_with('0') {
+        s.pop();
+    }
+    if s.ends_with('.') {
+        s.pop();
+    }
+    s
 }
 
 fn search_url(q: &Query) -> String {
@@ -406,122 +631,408 @@ fn search_url(q: &Query) -> String {
     )
 }
 
+/// The lyric payload chosen for a record, in the form it is cached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PayloadFormat {
+    /// LRCLIB's YAML word-timing document.
+    LyricsFile,
+    /// Standard LRC from `syncedLyrics`.
+    Synced,
+    /// `plainLyrics`: no positions at all.
+    Plain,
+}
+
+impl PayloadFormat {
+    fn key(self) -> &'static str {
+        match self {
+            PayloadFormat::LyricsFile => "lyricsfile",
+            PayloadFormat::Synced => "synced",
+            PayloadFormat::Plain => "plain",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "lyricsfile" => Some(PayloadFormat::LyricsFile),
+            "synced" => Some(PayloadFormat::Synced),
+            "plain" => Some(PayloadFormat::Plain),
+            _ => None,
+        }
+    }
+}
+
+/// One record's lyrics, ready to cache.
+#[derive(Clone, Debug)]
+struct Selection {
+    format: PayloadFormat,
+    text: String,
+    quality: TimingQuality,
+    record_id: Option<u64>,
+    record_duration_ms: f64,
+}
+
+impl Selection {
+    /// Plain lyrics can never be shown in the lyric band (no positions), so
+    /// they are not cached: doing so would lock the track out of a timed record
+    /// that may be uploaded later. Nothing about a plain document is worth
+    /// remembering across runs.
+    fn cacheable(&self) -> bool {
+        self.format != PayloadFormat::Plain
+    }
+}
+
+/// The result of asking the network.
+struct Fetch {
+    selection: Option<Selection>,
+    outcome: Outcome,
+}
+
 /// Exact lookup first, then a search whose results are scored.
 ///
 /// The exact endpoint is keyed by artist, title, album *and* length, so a hit
-/// there is the right recording and no search can improve on it — unless the
-/// record is written in a script the listener does not read, which is the only
-/// reason to spend a second request.
+/// there is usually the right recording. It is not always: LRCLIB accepts a
+/// couple of seconds of slack and has been seen returning a 194 s record for a
+/// 196 s query while the 196 s record exists. So the exact hit is only trusted
+/// when it is also a close fit; otherwise the search is asked as well.
 ///
-/// That second request is filtered hard: it may only *replace* a known-good
-/// record with a romanised one. A free-text search for an Indian film song
-/// returns the same song in every language it was dubbed into, so accepting any
-/// higher-scoring result there would trade Tamil lyrics for Telugu ones — worse
-/// than doing nothing.
-fn fetch(q: &Query) -> Option<String> {
-    let exact = net::get(&exact_url(q), 4000)
-        .map(|body| candidates(&body))
-        .unwrap_or_default();
-    // Cheap path: the exact record answers the question on its own, so the
-    // search is never requested.
-    if let Some(text) = pick(&exact, q) {
-        if acceptable(&text, q.script) {
-            return Some(text);
-        }
-    }
-    choose(&exact, &search(q), q)
+/// The search is filtered hard: it may only *replace* a known-good record with
+/// one that both satisfies the listener's script preference and scores better.
+/// A free-text search for an Indian film song returns the same song in every
+/// language it was dubbed into, so accepting any higher-scoring result there
+/// would trade Tamil lyrics for Telugu ones - worse than doing nothing.
+fn fetch(q: &Query) -> Fetch {
+    fetch_with(q, &mut |_| {})
 }
 
-/// The decision, separated from the requests that feed it, so the diagnostic can
-/// narrate the same logic the app uses instead of a near-copy of it.
-fn choose(exact: &[Candidate], found: &[Candidate], q: &Query) -> Option<String> {
-    let exact_text = pick(exact, q);
-    match exact_text {
-        Some(text) if acceptable(&text, q.script) => Some(text),
-        Some(text) => {
-            // Keep the known-good record unless the search turns up one that
-            // satisfies the preference. Anything else is a different language's
-            // version of the same song.
-            let usable: Vec<Candidate> = found
-                .iter()
-                .filter(|c| c.text().is_some_and(|t| acceptable(t, q.script)))
-                .cloned()
-                .collect();
-            pick(&usable, q).or(Some(text))
-        }
-        None => pick(found, q),
-    }
-}
-
-fn search(q: &Query) -> Vec<Candidate> {
-    net::get(&search_url(q), 4000)
-        .map(|body| candidates(&body))
-        .unwrap_or_default()
-}
-
-/// Diagnostic entry point for `--lyrics`: one lookup, narrating each step so a
-/// network failure is visible instead of looking like "this song has none", and
-/// showing which candidate won and in what script.
-pub fn probe(q: &Query) -> Option<Lyrics> {
-    let path = cache_path(&q.artist, &q.title, q.duration_ms, q.script);
-    println!("[lyrics] cache {}", path.display());
-    if let Ok(text) = std::fs::read_to_string(&path) {
-        println!("[lyrics] cache hit ({} bytes)", text.len());
-        return parse(&text);
-    }
-
-    let exact = net::get(&exact_url(q), 4000)
-        .map(|body| candidates(&body))
-        .unwrap_or_default();
-    println!("[lyrics] exact: {} candidate(s)", exact.len());
+fn fetch_with(q: &Query, trace: &mut dyn FnMut(&str)) -> Fetch {
+    let exact_response = net::get(&exact_url(q), 4000);
+    trace(&format!(
+        "exact {} {}",
+        exact_url(q),
+        exact_response.label()
+    ));
+    let exact = candidates_of(&exact_response);
+    trace(&format!("exact: {} candidate(s)", exact.len()));
     for c in &exact {
-        println!(
-            "[lyrics]   {:?} — {:?} {:.0}s latin={:.2} synced={} score={:.1}",
-            c.track,
-            c.artist,
-            c.duration_ms / 1000.0,
-            latin_ratio(c.text().unwrap_or("")),
-            c.synced.is_some(),
-            score(c, q)
-        );
+        trace(&describe(c, q));
     }
 
-    let found = search(q);
-    println!("[lyrics] search: {} candidate(s)", found.len());
-    for c in &found {
-        println!(
-            "[lyrics]   {:?} — {:?} {:.0}s latin={:.2} synced={} score={:.1}",
-            c.track,
-            c.artist,
-            c.duration_ms / 1000.0,
-            latin_ratio(c.text().unwrap_or("")),
-            c.synced.is_some(),
-            score(c, q)
-        );
-    }
-
-    let text = choose(&exact, &found, q);
-    println!(
-        "[lyrics] chosen: {:?}",
-        text.as_deref()
-            .map(|t| t.chars().take(48).collect::<String>())
-    );
-    let lyrics = text.as_deref().and_then(parse);
-    if lyrics.is_some() {
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
+    let exact_pick = pick(&exact, q);
+    if let Some(c) = exact_pick {
+        let close = q.duration_ms <= 0.0
+            || c.duration_ms <= 0.0
+            || (c.duration_ms - q.duration_ms).abs() <= 2_000.0;
+        if close && acceptable(c.text().unwrap_or(""), q.script) {
+            return Fetch {
+                selection: select(c, q),
+                outcome: Outcome::Found,
+            };
         }
-        let _ = std::fs::write(&path, text.as_deref().unwrap_or(""));
     }
-    lyrics
+
+    let search_response = net::get(&search_url(q), 4000);
+    trace(&format!(
+        "search {} {}",
+        search_url(q),
+        search_response.label()
+    ));
+    let found = candidates_of(&search_response);
+    trace(&format!("search: {} candidate(s)", found.len()));
+    for c in &found {
+        trace(&describe(c, q));
+    }
+
+    conclude(&exact_response, &search_response, q)
 }
 
-fn parse(text: &str) -> Option<Lyrics> {
+fn candidates_of(response: &net::Response) -> Vec<Candidate> {
+    response.body().map(candidates).unwrap_or_default()
+}
+
+/// Did the provider process the question? A 404 is an answer ("no such
+/// record"); a timeout, 429 or 5xx is not.
+fn answered(response: &net::Response) -> bool {
+    matches!(response, net::Response::Ok(_) | net::Response::Error(404))
+}
+
+/// The final classification, pure so it can be tested without a network.
+///
+/// This is the rule that keeps a bad minute from becoming a bad memory: only a
+/// provider answer with no match is `Unavailable`; anything that failed on the
+/// way is `Failed`, which is never cached.
+fn conclude(exact_response: &net::Response, search_response: &net::Response, q: &Query) -> Fetch {
+    let exact = candidates_of(exact_response);
+    let found = candidates_of(search_response);
+    match choose(&exact, &found, q) {
+        Some(c) => Fetch {
+            selection: select(&c, q),
+            outcome: Outcome::Found,
+        },
+        None if !answered(exact_response) || !answered(search_response) => Fetch {
+            selection: None,
+            outcome: Outcome::Failed,
+        },
+        None => Fetch {
+            selection: None,
+            outcome: Outcome::Unavailable,
+        },
+    }
+}
+
+/// The decision, separated from the requests that feed it, so the diagnostic
+/// can narrate the same logic the app uses instead of a near-copy of it.
+fn choose(exact: &[Candidate], found: &[Candidate], q: &Query) -> Option<Candidate> {
+    let exact_pick = pick(exact, q);
+    let found_pick = pick(found, q);
+    match (exact_pick, found_pick) {
+        (Some(e), Some(f)) => {
+            // The search may only replace the exact record when it satisfies
+            // the listener's script preference and scores better. The exact
+            // endpoint is keyed by album and length but tolerates ~2 s and has
+            // returned a 194 s record for a 196 s query, so it is not gospel.
+            let replace = acceptable(f.text().unwrap_or(""), q.script) && score(f, q) > score(e, q);
+            Some(if replace { f.clone() } else { e.clone() })
+        }
+        (Some(e), None) => Some(e.clone()),
+        (None, Some(f)) => Some(f.clone()),
+        (None, None) => None,
+    }
+}
+
+/// What the record's timings are worth for this track.
+///
+/// The provider's `hasWordSync` claim is not trusted: only a lyricsfile that
+/// parses into per-word entries counts as word timing. A record whose length
+/// disagrees with the track may still be the same song, but its timings do not
+/// belong to this recording, so they are labelled estimated.
+fn quality_for(c: &Candidate, q: &Query) -> TimingQuality {
+    let close = q.duration_ms <= 0.0
+        || c.duration_ms <= 0.0
+        || (c.duration_ms - q.duration_ms).abs() <= 5_000.0;
+    if c.word_lines().is_some() {
+        if close {
+            TimingQuality::WordSync
+        } else {
+            TimingQuality::Estimated
+        }
+    } else if c.synced.is_some() {
+        if close {
+            TimingQuality::LineSync
+        } else {
+            TimingQuality::Estimated
+        }
+    } else {
+        TimingQuality::Plain
+    }
+}
+
+fn select(c: &Candidate, q: &Query) -> Option<Selection> {
+    let quality = quality_for(c, q);
+    let (format, text) =
+        if let Some(raw) = c.lyricsfile.as_deref().filter(|_| c.word_lines().is_some()) {
+            (PayloadFormat::LyricsFile, raw.to_string())
+        } else if let Some(synced) = c.synced.as_deref() {
+            (PayloadFormat::Synced, synced.to_string())
+        } else {
+            (PayloadFormat::Plain, c.plain.clone()?)
+        };
+    Some(Selection {
+        format,
+        text,
+        quality,
+        record_id: c.id,
+        record_duration_ms: c.duration_ms,
+    })
+}
+
+/// The first line of every cache file. Files without it are legacy entries:
+/// kept on disk, but not trusted, because they may hold a wrong record or a
+/// plain document that can never be shown.
+const CACHE_VERSION: &str = "# island lyrics cache v2";
+
+fn encode_cache(sel: &Selection) -> String {
+    format!(
+        "{CACHE_VERSION}\n# format: {}\n# quality: {}\n# record: id={} duration_ms={:.0}\n{}",
+        sel.format.key(),
+        sel.quality.label(),
+        sel.record_id.map(|id| id.to_string()).unwrap_or_default(),
+        sel.record_duration_ms,
+        sel.text
+    )
+}
+
+/// The body and labels of a versioned cache file. `None` for a legacy or
+/// unreadable document; the file is left where it is.
+fn decode_cache(raw: &str) -> Option<(PayloadFormat, TimingQuality, &str)> {
+    let mut format = None;
+    let mut quality = None;
+    let mut offset = 0usize;
+    let mut versioned = false;
+    for line in raw.split_inclusive('\n') {
+        let text = line.trim_end_matches(['\r', '\n']);
+        if !versioned {
+            if text.trim() != CACHE_VERSION {
+                return None;
+            }
+            versioned = true;
+        } else if let Some(value) = text.strip_prefix("# format: ") {
+            format = PayloadFormat::parse(value.trim());
+        } else if let Some(value) = text.strip_prefix("# quality: ") {
+            quality = TimingQuality::parse(value.trim());
+        } else if text.starts_with("# record: ") {
+            // Informational only; the record id is for humans reading the file.
+        } else {
+            // Anything else - including a lyric line that happens to start
+            // with '#' - is the body.
+            break;
+        }
+        offset += line.len();
+    }
+    Some((format?, quality?, &raw[offset..]))
+}
+
+fn read_cache(path: &Path) -> Option<Lyrics> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let (format, quality, body) = decode_cache(&raw)?;
+    // A plain document is a dead end in the band; treat it as a miss so a
+    // timed record can be picked up later.
+    if format == PayloadFormat::Plain {
+        return None;
+    }
+    let mut lyrics = parse_payload(format, body)?;
+    lyrics.timing = quality;
+    Some(lyrics)
+}
+
+fn write_cache(path: &Path, sel: &Selection) {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(path, encode_cache(sel).as_bytes());
+}
+
+/// Parse a payload in a known format.
+fn parse_payload(format: PayloadFormat, text: &str) -> Option<Lyrics> {
+    match format {
+        PayloadFormat::LyricsFile => lyricsfile::parse_lyricsfile(text).map(|f| f.into_lyrics()),
+        PayloadFormat::Synced => Lyrics::parse_lrc(text).or_else(|| {
+            let plain = Lyrics::plain(text);
+            (!plain.is_empty()).then_some(plain)
+        }),
+        PayloadFormat::Plain => {
+            let plain = Lyrics::plain(text);
+            (!plain.is_empty()).then_some(plain)
+        }
+    }
+}
+
+/// Parse without knowing the format: the cache body is tagged, but a file a
+/// user hands us may be LRC, plain text or a lyricsfile.
+fn parse_any(text: &str) -> Option<Lyrics> {
     if let Some(lyrics) = Lyrics::parse_lrc(text) {
         return Some(lyrics);
     }
+    if let Some(file) = lyricsfile::parse_lyricsfile(text) {
+        if file.has_words() {
+            return Some(file.into_lyrics());
+        }
+    }
     let plain = Lyrics::plain(text);
     (!plain.is_empty()).then_some(plain)
+}
+
+/// One candidate as the diagnostic prints it: every field that can explain a
+/// wrong choice, including whether it was rejected outright.
+fn describe(c: &Candidate, q: &Query) -> String {
+    let word_lines = c
+        .word_lines()
+        .map(|f| f.lines.iter().filter(|l| !l.words.is_empty()).count())
+        .unwrap_or(0);
+    format!(
+        "cand id={} {:?} - {:?} album={:?} {:.1}s latin={:.2} synced={} hws={} wordlines={} score={:.1} compatible={}",
+        c.id.map(|id| id.to_string()).unwrap_or_default(),
+        c.track,
+        c.artist,
+        c.album,
+        c.duration_ms / 1000.0,
+        latin_ratio(c.text().unwrap_or("")),
+        c.synced.is_some(),
+        c.has_word_sync,
+        word_lines,
+        score(c, q),
+        recording_compatible(c, q)
+    )
+}
+
+/// Diagnostic entry point for `--lyrics-for` / `--lyrics`: one lookup,
+/// narrating each step so a network failure is visible instead of looking like
+/// "this song has none", and showing which candidate won and why.
+pub fn probe(q: &Query) -> Option<Lyrics> {
+    let path = cache_path(&q.artist, &q.title, q.duration_ms, q.script);
+    println!(
+        "[lyrics] query {:?} - {:?} album={:?}",
+        q.artist, q.title, q.album
+    );
+    println!(
+        "[lyrics] duration {:.0}ms -> {}s",
+        q.duration_ms,
+        seconds(q.duration_ms)
+    );
+    println!("[lyrics] cache {}", path.display());
+    println!(
+        "[lyrics] offset {:+}ms",
+        load_offset(&offset_key(&q.artist, &q.title, q.duration_ms))
+    );
+
+    if let Some(lyrics) = read_user(q) {
+        println!(
+            "[lyrics] user correction hit: lines={} timing={}",
+            lyrics.lines.len(),
+            lyrics.timing.label()
+        );
+        return Some(lyrics);
+    }
+    if q.refresh {
+        println!("[lyrics] cache bypassed (refresh)");
+    } else {
+        match std::fs::read_to_string(&path) {
+            Ok(raw) => match decode_cache(&raw) {
+                Some((format, quality, body)) => {
+                    println!(
+                        "[lyrics] cache hit format={} quality={}",
+                        format.key(),
+                        quality.label()
+                    );
+                    let mut lyrics = parse_payload(format, body)?;
+                    lyrics.timing = quality;
+                    return Some(lyrics);
+                }
+                None => println!("[lyrics] cache legacy/unversioned (ignored, kept)"),
+            },
+            Err(_) => println!("[lyrics] cache miss"),
+        }
+    }
+
+    let fetched = fetch_with(q, &mut |line| println!("[lyrics] {line}"));
+    match &fetched.selection {
+        Some(sel) => {
+            println!(
+                "[lyrics] chosen id={} format={} quality={}",
+                sel.record_id.map(|id| id.to_string()).unwrap_or_default(),
+                sel.format.key(),
+                sel.quality.label()
+            );
+            let lyrics = parse_payload(sel.format, &sel.text);
+            if lyrics.is_some() {
+                write_cache(&path, sel);
+            }
+            lyrics
+        }
+        None => {
+            println!("[lyrics] none ({:?})", fetched.outcome);
+            None
+        }
+    }
 }
 
 /// Prefer timed lyrics; fall back to the plain ones LRCLIB also stores.
@@ -637,6 +1148,19 @@ fn cache_dir() -> PathBuf {
 /// lyrics — the cache is authoritative, so it has to answer the question that
 /// was asked.
 pub fn cache_path(artist: &str, title: &str, duration_ms: f64, script: Script) -> PathBuf {
+    cache_dir().join(file_name(artist, title, duration_ms, script))
+}
+
+/// Where a user-supplied correction lives. Same key as the cache, different
+/// directory: corrections outlive every cache version.
+pub fn user_path(artist: &str, title: &str, duration_ms: f64, script: Script) -> PathBuf {
+    cache_dir()
+        .join("user")
+        .join(file_name(artist, title, duration_ms, script))
+}
+
+/// The hashed identity shared by the cache and the corrections directory.
+fn file_name(artist: &str, title: &str, duration_ms: f64, script: Script) -> String {
     let mut hasher = DefaultHasher::new();
     let seconds = (duration_ms.max(0.0) / 1000.0).round() as i64;
     format!(
@@ -647,7 +1171,83 @@ pub fn cache_path(artist: &str, title: &str, duration_ms: f64, script: Script) -
     )
     .hash(&mut hasher);
     let slug = slug(&format!("{artist}-{title}"));
-    cache_dir().join(format!("{slug}-{:016x}.lrc", hasher.finish()))
+    format!("{slug}-{:016x}.lrc", hasher.finish())
+}
+
+/// A correction for this track, if one was imported.
+fn read_user(q: &Query) -> Option<Lyrics> {
+    let raw =
+        std::fs::read_to_string(user_path(&q.artist, &q.title, q.duration_ms, q.script)).ok()?;
+    parse_any(&raw)
+}
+
+/// Store a corrected lyric document for this track. Returns where it was
+/// written, or `None` when the file cannot be read or holds no lyrics.
+pub fn import_correction(q: &Query, from: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(from).ok()?;
+    parse_any(&text)?;
+    let dest = user_path(&q.artist, &q.title, q.duration_ms, q.script);
+    if let Some(dir) = dest.parent() {
+        std::fs::create_dir_all(dir).ok()?;
+    }
+    std::fs::write(&dest, text.as_bytes()).ok()?;
+    Some(dest)
+}
+
+/// Per-recording offset store: `key<TAB>milliseconds` lines. Small enough to
+/// rewrite whole, and readable enough to fix by hand.
+pub fn offsets_path() -> PathBuf {
+    cache_dir().join("offsets.txt")
+}
+
+/// Identity of a recording for offsets: artist, title and length. The same
+/// song at a different length is a different recording with its own timing.
+pub fn offset_key(artist: &str, title: &str, duration_ms: f64) -> String {
+    let clean = |s: &str| s.trim().to_lowercase().replace(['\t', '\n', '\r'], " ");
+    format!(
+        "{}|{}|{}",
+        clean(artist),
+        clean(title),
+        (duration_ms.max(0.0) / 1000.0).round() as i64
+    )
+}
+
+pub fn load_offset(key: &str) -> f64 {
+    load_offset_at(&offsets_path(), key)
+}
+
+pub fn load_offset_at(path: &Path, key: &str) -> f64 {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return 0.0;
+    };
+    text.lines()
+        .filter_map(|line| line.split_once('\t'))
+        .find(|(k, _)| *k == key)
+        .and_then(|(_, v)| v.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0)
+}
+
+pub fn save_offset(key: &str, ms: f64) -> bool {
+    save_offset_at(&offsets_path(), key, ms)
+}
+
+/// Replace this key's line, keeping every other recording's offset.
+pub fn save_offset_at(path: &Path, key: &str, ms: f64) -> bool {
+    let mut lines: Vec<String> = std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| !line.is_empty())
+        .filter(|line| line.split_once('\t').is_none_or(|(k, _)| k != key))
+        .map(str::to_string)
+        .collect();
+    lines.push(format!("{key}\t{ms:.0}"));
+    if let Some(dir) = path.parent() {
+        if std::fs::create_dir_all(dir).is_err() {
+            return false;
+        }
+    }
+    std::fs::write(path, lines.join("\n") + "\n").is_ok()
 }
 
 /// Filename-safe fragment: a readable prefix for humans poking at the cache.
@@ -725,15 +1325,110 @@ mod tests {
 
     #[test]
     fn parsing_falls_back_to_plain_text() {
-        let synced = parse("[00:01.00]a\n[00:05.00]b").expect("timed lyrics");
-        assert!(synced.synced);
+        let synced = parse_any("[00:01.00]a\n[00:05.00]b").expect("timed lyrics");
+        assert!(synced.is_synced());
+        assert_eq!(synced.timing, TimingQuality::LineSync);
         assert_eq!(synced.lines.len(), 2);
 
-        let plain = parse("just\nwords").expect("plain lyrics");
-        assert!(!plain.synced);
+        let plain = parse_any("just\nwords").expect("plain lyrics");
+        assert!(!plain.is_synced());
+        assert_eq!(plain.timing, TimingQuality::Plain);
         assert_eq!(plain.lines.len(), 2);
 
-        assert!(parse("   \n ").is_none());
+        assert!(parse_any("   \n ").is_none());
+    }
+
+    /// LRCLIB documents duration in seconds and rejects a millisecond value as
+    /// out of range. This is the regression test for the conversion bug: 221000
+    /// must never appear in the URL.
+    #[test]
+    fn the_exact_url_sends_seconds_not_milliseconds() {
+        let mut query = q(Script::Latin);
+        query.artist = "New West".into();
+        query.title = "Those Eyes".into();
+        query.album = "Those Eyes".into();
+        query.duration_ms = 221_000.0;
+        let url = exact_url(&query);
+        assert!(url.contains("duration=221"), "got {url}");
+        assert!(
+            !url.contains("221000"),
+            "milliseconds must not reach LRCLIB: {url}"
+        );
+
+        assert_eq!(seconds(221_000.0), "221");
+        assert_eq!(seconds(220_007.0), "220.007");
+        assert_eq!(seconds(0.0), "0");
+    }
+
+    /// A served 404 is an answer; a timeout or a rate limit is not. Only the
+    /// first may be remembered as "this song has no lyrics", and neither may be
+    /// cached. This is the regression test for a bad network minute being
+    /// written down as a missing song.
+    #[test]
+    fn http_failures_are_never_classified_as_missing_lyrics() {
+        let query = q(Script::Latin);
+        let none = net::Response::Error(404);
+        let failed = net::Response::Failed;
+        let rate_limited = net::Response::Error(429);
+        let broken = net::Response::Error(503);
+        let empty = net::Response::Ok("[]".into());
+        let decide =
+            |exact: &net::Response, search: &net::Response| conclude(exact, search, &query).outcome;
+        assert_eq!(
+            decide(&none, &none),
+            Outcome::Unavailable,
+            "both requests were answered: the track really has none"
+        );
+        assert_eq!(decide(&failed, &none), Outcome::Failed);
+        assert_eq!(decide(&none, &failed), Outcome::Failed);
+        assert_eq!(
+            decide(&rate_limited, &empty),
+            Outcome::Failed,
+            "429 says nothing about the track"
+        );
+        assert_eq!(decide(&broken, &empty), Outcome::Failed);
+
+        // A success on either side is still an answer.
+        let json = r#"[{"trackName":"Nee Enna","artistName":"Anirudh Ravichander","albumName":"Album","duration":194.0,"syncedLyrics":"[00:01.00]a"}]"#;
+        let ok = net::Response::Ok(json.into());
+        assert_eq!(decide(&none, &ok), Outcome::Found);
+        assert_eq!(decide(&ok, &failed), Outcome::Found);
+    }
+
+    /// A provider flag is not a document. Word sweeping is allowed only when
+    /// the lyricsfile actually carries per-word timestamps for this recording.
+    #[test]
+    fn word_sync_is_claimed_only_when_the_document_has_words() {
+        let query = q(Script::Latin);
+        let mut c = Candidate {
+            track: "Nee Enna".into(),
+            artist: "Anirudh Ravichander".into(),
+            album: "Album".into(),
+            duration_ms: 194_000.0,
+            synced: Some("[00:12.00]Nee enna".into()),
+            has_word_sync: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            quality_for(&c, &query),
+            TimingQuality::LineSync,
+            "hasWordSync without a lyricsfile is still only a line document"
+        );
+        c.lyricsfile = Some("lines:\n- text: Nee enna\n  start_ms: 12000\n".into());
+        assert_eq!(
+            quality_for(&c, &query),
+            TimingQuality::LineSync,
+            "a lyricsfile with line timings only is not word sync"
+        );
+        c.lyricsfile = Some(
+            "lines:\n- text: Nee enna\n  start_ms: 12000\n  words:\n  - text: Nee \n    start_ms: 12000\n  - text: enna\n    start_ms: 12400\n".into(),
+        );
+        assert_eq!(quality_for(&c, &query), TimingQuality::WordSync);
+
+        // The words may be genuine but belong to another recording: the UI
+        // must fall back to whole-line highlighting instead of sweeping them.
+        c.duration_ms = 260_000.0;
+        assert_eq!(quality_for(&c, &query), TimingQuality::Estimated);
     }
 
     #[test]
@@ -759,28 +1454,88 @@ mod tests {
     }
 
     #[test]
-    fn a_lookup_is_cached_and_read_back_without_the_network() {
-        // A name no other run can collide with: tests run concurrently, and a
-        // fixed pid-based name makes this test fail only when both cache tests
-        // happen to overlap.
-        let dir = scratch_dir().join(format!(
-            "island-lyrics-test-{}-{:x}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        let path = dir.join("cache.lrc");
+    fn a_versioned_cache_round_trips_and_a_legacy_file_is_ignored() {
+        let sel = Selection {
+            format: PayloadFormat::LyricsFile,
+            text: "lines:\n- text: x\n  start_ms: 1\n".into(),
+            quality: TimingQuality::WordSync,
+            record_id: Some(7),
+            record_duration_ms: 221_000.0,
+        };
+        let raw = encode_cache(&sel);
+        let (format, quality, body) = decode_cache(&raw).expect("a versioned document");
+        assert_eq!(format, PayloadFormat::LyricsFile);
+        assert_eq!(quality, TimingQuality::WordSync);
+        assert_eq!(body, sel.text);
+
+        // A legacy file has no version header. It may hold a wrong record or a
+        // plain document, so it is ignored - but not deleted.
+        let dir = scratch_dir().join(format!("island-legacy-{}", std::process::id()));
+        let path = dir.join("legacy.lrc");
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(&path, "[00:01.00]old\n[00:02.00]words").unwrap();
+        assert!(decode_cache(&std::fs::read_to_string(&path).unwrap()).is_none());
+        assert!(
+            read_cache(&path).is_none(),
+            "legacy entries are not trusted"
+        );
+        assert!(path.exists(), "invalidation must not delete the file");
         let _ = std::fs::remove_dir_all(&dir);
-        let doc = "[00:01.00]first\n[00:02.00]second";
-        let first = load_or_fetch(path.clone(), || Some(doc.to_string())).expect("fresh lookup");
-        assert_eq!(first.lines.len(), 2);
-        // The second pass must not call the fetcher at all.
-        let second = load_or_fetch(path.clone(), || panic!("cache hit must not fetch"));
-        assert_eq!(second.expect("cached lookup").lines.len(), 2);
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn a_delayed_reply_cannot_replace_a_newer_request() {
+        let reply = |tag: &str, generation| Fetched {
+            tag: tag.into(),
+            generation,
+            lyrics: None,
+            outcome: Outcome::Unavailable,
+        };
+        assert!(is_current(&reply("track-a", 2), "track-a", 2));
+        assert!(
+            !is_current(&reply("track-a", 1), "track-a", 2),
+            "an older generation of the same track must be dropped"
+        );
+        assert!(
+            !is_current(&reply("track-a", 2), "track-b", 2),
+            "a reply for the previous track must be dropped"
+        );
+    }
+
+    #[test]
+    fn offsets_persist_per_recording() {
+        let dir = scratch_dir().join(format!("island-offsets-{}", std::process::id()));
+        let path = dir.join("offsets.txt");
+        let _ = std::fs::remove_dir_all(&dir);
+        let key = offset_key("New West", "Those Eyes", 221_000.0);
+        assert_eq!(load_offset_at(&path, &key), 0.0);
+        assert!(save_offset_at(&path, &key, 250.0));
+        assert_eq!(load_offset_at(&path, &key), 250.0);
+
+        // A different length is a different recording and its own offset.
+        let other = offset_key("New West", "Those Eyes", 303_000.0);
+        assert_ne!(key, other);
+        assert!(save_offset_at(&path, &other, -100.0));
+        assert_eq!(load_offset_at(&path, &key), 250.0);
+        assert_eq!(load_offset_at(&path, &other), -100.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrections_live_outside_the_versioned_cache() {
+        let cache = cache_path("New West", "Those Eyes", 221_000.0, Script::Latin);
+        let user = user_path("New West", "Those Eyes", 221_000.0, Script::Latin);
+        assert_ne!(cache, user);
+        assert!(
+            user.components().any(|c| c.as_os_str() == "user"),
+            "corrections have their own directory: {}",
+            user.display()
+        );
+        assert_eq!(
+            cache.file_name(),
+            user.file_name(),
+            "the same question maps to the same key in both stores"
+        );
     }
 
     /// The cache tests need somewhere writable. `CARGO_TARGET_TMPDIR` is set by
@@ -794,12 +1549,30 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_lookup_writes_nothing() {
-        let dir = scratch_dir().join(format!("island-lyrics-miss-{}", std::process::id()));
-        let path = dir.join("miss.lrc");
-        assert!(load_or_fetch(path.clone(), || None).is_none());
-        assert!(!path.exists(), "a miss must not poison the cache");
-        let _ = std::fs::remove_dir_all(&dir);
+    fn only_a_found_lookup_may_be_cached() {
+        assert!(Outcome::Found.cacheable());
+        assert!(
+            !Outcome::Unavailable.cacheable(),
+            "a provider answer of 'none' is not stored either: the record may appear later"
+        );
+        assert!(
+            !Outcome::Failed.cacheable(),
+            "a timeout must never be remembered as 'this song has no lyrics'"
+        );
+
+        let sel = |format| Selection {
+            format,
+            text: "x".into(),
+            quality: TimingQuality::Plain,
+            record_id: None,
+            record_duration_ms: 0.0,
+        };
+        assert!(sel(PayloadFormat::Synced).cacheable());
+        assert!(sel(PayloadFormat::LyricsFile).cacheable());
+        assert!(
+            !sel(PayloadFormat::Plain).cacheable(),
+            "a plain document is never shown, so caching it only blocks a later timed record"
+        );
     }
 
     #[test]
@@ -817,6 +1590,8 @@ mod tests {
             album: "Album".into(),
             duration_ms: 194_000.0,
             script,
+            refresh: false,
+            generation: 0,
         }
     }
 
@@ -866,6 +1641,7 @@ mod tests {
             duration_ms: 281_000.0,
             synced: Some(text.to_string()),
             plain: None,
+            ..Default::default()
         };
         let tamil = cand("[00:33.00]என் கோலி சோடாவே");
         let telugu = cand("[00:33.00]నా కోలి సోడా");
@@ -878,6 +1654,8 @@ mod tests {
             album: String::new(),
             duration_ms: 281_000.0,
             script: Script::Latin,
+            refresh: false,
+            generation: 0,
         };
 
         // Only a dub turned up: keep what we already had.
@@ -888,20 +1666,66 @@ mod tests {
         )
         .expect("a pick");
         assert!(
-            got.contains("என்"),
+            got.text().unwrap().contains("என்"),
             "must not trade Tamil for Telugu, got {got:?}"
         );
 
         // A romanised version is exactly what the preference asked for.
-        let got = choose(std::slice::from_ref(&tamil), &[roman], &rq).expect("a pick");
+        let roman_set = [roman];
+        let got = choose(std::slice::from_ref(&tamil), &roman_set, &rq).expect("a pick");
         assert!(
-            got.contains("En koli"),
+            got.text().unwrap().contains("En koli"),
             "expected the romanised version, got {got:?}"
         );
 
         // With no exact record at all, the search is the only evidence there is.
-        let got = choose(&[], &[telugu], &rq).expect("a pick");
-        assert!(got.contains("నా"), "a search-only match is still a match");
+        let telugu_set = [telugu];
+        let got = choose(&[], &telugu_set, &rq).expect("a pick");
+        assert!(
+            got.text().unwrap().contains("నా"),
+            "a search-only match is still a match"
+        );
+    }
+
+    /// `/api/get` tolerates a couple of seconds and has returned a 194 s record
+    /// for a 196 s query. The search may therefore beat a sloppy exact hit - but
+    /// only with a record that satisfies the script preference.
+    #[test]
+    fn a_closer_search_record_beats_a_sloppy_exact_one() {
+        let mut query = q(Script::Latin);
+        query.duration_ms = 196_000.0;
+        let cand = |id: u64, duration_ms: f64, text: &str| Candidate {
+            id: Some(id),
+            track: "Nee Enna".into(),
+            artist: "Anirudh Ravichander".into(),
+            album: "Album".into(),
+            duration_ms,
+            synced: Some(text.into()),
+            ..Default::default()
+        };
+        let sloppy_exact = cand(1, 193_000.0, "[00:01.00]exact");
+        let closer_search = cand(2, 196_000.0, "[00:01.00]search");
+        let got = choose(
+            std::slice::from_ref(&sloppy_exact),
+            std::slice::from_ref(&closer_search),
+            &query,
+        )
+        .expect("a pick");
+        assert_eq!(got.id, Some(2), "the closer recording should win");
+
+        // A search result in the wrong script still may not replace it.
+        let wrong_script = cand(3, 196_000.0, "[00:01.00]நீ என்ன");
+        let got = choose(
+            std::slice::from_ref(&sloppy_exact),
+            std::slice::from_ref(&wrong_script),
+            &query,
+        )
+        .expect("a pick");
+        assert_eq!(
+            got.id,
+            Some(1),
+            "script preference still guards replacement"
+        );
     }
 
     #[test]
@@ -935,6 +1759,7 @@ mod tests {
             duration_ms: 194_000.0,
             synced: Some("[00:12.00]நீ என்ன சொல்ல".into()),
             plain: None,
+            ..Default::default()
         };
         let roman = Candidate {
             track: "Nee Enna".into(),
@@ -943,25 +1768,28 @@ mod tests {
             duration_ms: 194_000.0,
             synced: Some("[00:12.00]Nee enna solla".into()),
             plain: None,
+            ..Default::default()
         };
         // Same evidence, so only the script can separate them.
-        let picked = pick(&[tamil.clone(), roman.clone()], &q(Script::Latin)).expect("a pick");
+        let pair = [tamil.clone(), roman.clone()];
+        let picked = pick(&pair, &q(Script::Latin)).expect("a pick");
         assert!(
-            picked.contains("Nee enna"),
+            picked.text().unwrap().contains("Nee enna"),
             "expected romanised, got {picked:?}"
         );
 
         // With the preference off, the first candidate stands.
-        let native = pick(&[tamil.clone(), roman.clone()], &q(Script::Any)).expect("a pick");
+        let native = pick(&pair, &q(Script::Any)).expect("a pick");
         assert!(
-            native.contains("நீ"),
+            native.text().unwrap().contains("நீ"),
             "native preference must not reorder, got {native:?}"
         );
 
         // The preference is a tie-break, not a filter: if only the original
         // script exists, it is still better than no lyrics at all.
-        let only = pick(&[tamil], &q(Script::Latin)).expect("a pick");
-        assert!(only.contains("நீ"));
+        let only_set = [tamil];
+        let only = pick(&only_set, &q(Script::Latin)).expect("a pick");
+        assert!(only.text().unwrap().contains("நீ"));
     }
 
     /// A timed version beats an untimed translation, because the island's lyric
@@ -975,6 +1803,7 @@ mod tests {
             duration_ms: 194_000.0,
             synced: Some("[00:12.00]நீ என்ன".into()),
             plain: None,
+            ..Default::default()
         };
         let untimed_latin = Candidate {
             track: "Nee Enna".into(),
@@ -983,10 +1812,12 @@ mod tests {
             duration_ms: 194_000.0,
             synced: None,
             plain: Some("Nee enna solla".into()),
+            ..Default::default()
         };
-        let picked = pick(&[timed_native, untimed_latin], &q(Script::Latin)).expect("a pick");
+        let both = [timed_native, untimed_latin];
+        let picked = pick(&both, &q(Script::Latin)).expect("a pick");
         assert!(
-            picked.starts_with("[00:12.00]"),
+            picked.text().unwrap().starts_with("[00:12.00]"),
             "timings must win, got {picked:?}"
         );
     }
@@ -1002,6 +1833,7 @@ mod tests {
             duration_ms: 194_000.0,
             synced: Some("[00:01.00]right".into()),
             plain: None,
+            ..Default::default()
         };
         let live = Candidate {
             track: "Nee Enna (Live)".into(),
@@ -1010,12 +1842,80 @@ mod tests {
             duration_ms: 380_000.0,
             synced: Some("[00:01.00]live".into()),
             plain: None,
+            ..Default::default()
         };
         // Listed first, so only scoring can reject it.
-        let picked = pick(&[live, right], &q(Script::Latin)).expect("a pick");
+        let both = [live, right];
+        let picked = pick(&both, &q(Script::Latin)).expect("a pick");
         assert!(
-            picked.contains("right"),
+            picked.text().unwrap().contains("right"),
             "the album cut should win, got {picked:?}"
+        );
+    }
+
+    /// LRCLIB carries the same song at every length, and the text fields are
+    /// identical across them: a 193 s radio edit, a 220 s album cut and an 80 s
+    /// stub all say "I Think They Call This Love" by the same artist. Only the
+    /// length separates them, and using the wrong one is how every lyric line
+    /// ends up two or three lines ahead.
+    #[test]
+    fn recordings_of_the_same_song_are_separated_by_length() {
+        let cand = |id: u64, duration_ms: f64, track: &str, artist: &str, text: &str| Candidate {
+            id: Some(id),
+            track: track.into(),
+            artist: artist.into(),
+            album: "I Think They Call This Love".into(),
+            duration_ms,
+            synced: Some(text.into()),
+            plain: None,
+            ..Default::default()
+        };
+        let short = cand(
+            14460963,
+            193_000.0,
+            "I Think They Call This Love",
+            "Elliot James Reay • 20M plays",
+            "[00:10.39]short",
+        );
+        let right = cand(
+            20619870,
+            220_007.0,
+            "I Think They Call This Love",
+            "Elliot James Reay",
+            "[00:10.40]right",
+        );
+        let stub = cand(
+            35919326,
+            80_000.0,
+            "I Think They Call This Love",
+            "Elliot James Reay",
+            "[00:10.40]stub",
+        );
+        let cover = cand(
+            20221420,
+            196_000.0,
+            "I Think They Call This Love (Cover)",
+            "Matthew Ifield",
+            "[00:10.22]cover",
+        );
+
+        let mut query = q(Script::Latin);
+        query.artist = "Elliot James Reay".into();
+        query.title = "I Think They Call This Love".into();
+        query.album = "I Think They Call This Love".into();
+        query.duration_ms = 220_007.0;
+
+        // The short edit is listed first, so only scoring can reject it.
+        let set = [short.clone(), right.clone(), cover.clone()];
+        let picked = pick(&set, &query).expect("a pick");
+        assert_eq!(picked.id, Some(20619870), "got {picked:?}");
+        // A stub with three minutes of lyrics in 80 s is not a candidate at all.
+        assert_eq!(pick(&[stub], &query), None);
+        // The cover is a different recording, even though the title matches.
+        assert_eq!(
+            pick(std::slice::from_ref(&cover), &query),
+            None,
+            "a cover is not the track"
         );
     }
 
@@ -1031,6 +1931,7 @@ mod tests {
             duration_ms: 281_000.0,
             synced: Some(text.to_string()),
             plain: None,
+            ..Default::default()
         };
         let tamil = cand(
             r#"Rowdy Baby (From "Maari 2 [Tamil]")"#,
@@ -1044,11 +1945,14 @@ mod tests {
             album: "Maari 2 (Tamil)".into(),
             duration_ms: 281_000.0,
             script: Script::Native,
+            refresh: false,
+            generation: 0,
         };
         // The dub is listed first, so only the album can reject it.
-        let got = pick(&[telugu, tamil], &q).expect("a pick");
+        let set = [telugu, tamil];
+        let got = pick(&set, &q).expect("a pick");
         assert!(
-            got.contains("என்"),
+            got.text().unwrap().contains("என்"),
             "the album should choose the Tamil upload, got {got:?}"
         );
     }
@@ -1063,6 +1967,7 @@ mod tests {
             duration_ms: 60_000.0,
             synced: Some("[00:01.00]nope".into()),
             plain: None,
+            ..Default::default()
         };
         assert_eq!(
             pick(&[wrong], &q(Script::Latin)),

@@ -27,6 +27,10 @@ pub const CMD_TOGGLE: usize = 1;
 pub const CMD_PLAY: usize = 2;
 pub const CMD_AUTOSTART: usize = 3;
 pub const CMD_QUIT: usize = 4;
+pub const CMD_LYRIC_EARLIER: usize = 5;
+pub const CMD_LYRIC_LATER: usize = 6;
+pub const CMD_LYRIC_RESET: usize = 7;
+pub const CMD_LYRIC_REFRESH: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
@@ -187,7 +191,13 @@ pub fn remove(hwnd: HWND, id: u32, icon: Option<HICON>) {
 /// Show the menu at the cursor and return the chosen command. The window is
 /// brought forward first so the menu dismisses when the user clicks away —
 /// without it the popup can outlive the click that opened it.
-pub fn popup(hwnd: HWND, expanded: bool, playing: bool, autostart: bool) -> Option<usize> {
+pub fn popup(
+    hwnd: HWND,
+    expanded: bool,
+    playing: bool,
+    autostart: bool,
+    lyric_offset_ms: i64,
+) -> Option<usize> {
     unsafe {
         let mut at = POINT { x: 0, y: 0 };
         GetCursorPos(&mut at);
@@ -198,11 +208,20 @@ pub fn popup(hwnd: HWND, expanded: bool, playing: bool, autostart: bool) -> Opti
         let toggle = wide(if expanded { "Collapse" } else { "Expand" });
         let play = wide(if playing { "Pause" } else { "Play" });
         let start = wide("Start with Windows");
+        let earlier = wide("Lyrics earlier  (-100 ms)");
+        let later = wide("Lyrics later  (+100 ms)");
+        let reset = wide(&format!("Reset lyric offset  (now {lyric_offset_ms:+} ms)"));
+        let refresh = wide("Refresh lyrics");
         let quit = wide("Quit");
         let flags = MF_STRING | if autostart { MF_CHECKED } else { 0 };
         AppendMenuW(menu, MF_STRING, CMD_TOGGLE, toggle.as_ptr());
         AppendMenuW(menu, MF_STRING, CMD_PLAY, play.as_ptr());
         AppendMenuW(menu, flags, CMD_AUTOSTART, start.as_ptr());
+        AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+        AppendMenuW(menu, MF_STRING, CMD_LYRIC_EARLIER, earlier.as_ptr());
+        AppendMenuW(menu, MF_STRING, CMD_LYRIC_LATER, later.as_ptr());
+        AppendMenuW(menu, MF_STRING, CMD_LYRIC_RESET, reset.as_ptr());
+        AppendMenuW(menu, MF_STRING, CMD_LYRIC_REFRESH, refresh.as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
         AppendMenuW(menu, MF_STRING, CMD_QUIT, quit.as_ptr());
 
@@ -335,7 +354,16 @@ mod tests {
     }
     #[test]
     fn menu_commands_are_distinct() {
-        let ids = [CMD_TOGGLE, CMD_PLAY, CMD_AUTOSTART, CMD_QUIT];
+        let ids = [
+            CMD_TOGGLE,
+            CMD_PLAY,
+            CMD_AUTOSTART,
+            CMD_QUIT,
+            CMD_LYRIC_EARLIER,
+            CMD_LYRIC_LATER,
+            CMD_LYRIC_RESET,
+            CMD_LYRIC_REFRESH,
+        ];
         for (i, a) in ids.iter().enumerate() {
             for b in &ids[i + 1..] {
                 assert_ne!(a, b);

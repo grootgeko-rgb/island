@@ -11,11 +11,67 @@ pub struct Line {
     pub text: String,
 }
 
+/// One timed word inside a line. `text` keeps its trailing space so the words
+/// rebuild the line by concatenation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Word {
+    pub at_ms: u64,
+    pub text: String,
+}
+
+/// What the timings in a lyric document are actually good for.
+///
+/// This is deliberately explicit: the karaoke fill is only allowed to sweep
+/// *within* a line when the words themselves carry timestamps. A line-level
+/// document can say which line is being sung, never which word, and pretending
+/// otherwise is what made the blue fill disagree with the vocals.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TimingQuality {
+    /// Genuine per-word timestamps.
+    WordSync,
+    /// Line timestamps only.
+    LineSync,
+    /// Line timestamps that do not belong to this recording (for example a
+    /// different-duration version), so they may be shifted or drift.
+    Estimated,
+    /// Plain text with no timestamps at all.
+    #[default]
+    Plain,
+}
+
+impl TimingQuality {
+    pub fn label(self) -> &'static str {
+        match self {
+            TimingQuality::WordSync => "words",
+            TimingQuality::LineSync => "lines",
+            TimingQuality::Estimated => "estimated",
+            TimingQuality::Plain => "plain",
+        }
+    }
+
+    pub fn is_synced(self) -> bool {
+        self != TimingQuality::Plain
+    }
+
+    /// The inverse of [`label`](Self::label); unknown labels are `None`.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "words" => Some(TimingQuality::WordSync),
+            "lines" => Some(TimingQuality::LineSync),
+            "estimated" => Some(TimingQuality::Estimated),
+            "plain" => Some(TimingQuality::Plain),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Lyrics {
     pub lines: Vec<Line>,
-    /// False for plain-text lyrics that carry no timings.
-    pub synced: bool,
+    pub timing: TimingQuality,
+    /// Word timings parallel to `lines`; an empty vector for a line without
+    /// genuine word timestamps.
+    pub words: Vec<Vec<Word>>,
     /// Track length, when known. Only used to time the final line.
     pub duration_ms: Option<u64>,
 }
@@ -27,6 +83,11 @@ impl Lyrics {
 
     pub fn len(&self) -> usize {
         self.lines.len()
+    }
+
+    /// True when the document carries positions of any kind.
+    pub fn is_synced(&self) -> bool {
+        self.timing.is_synced()
     }
 
     /// Parse an LRC document. Returns `None` if it contains no timestamps at
@@ -99,9 +160,11 @@ impl Lyrics {
             }
         }
 
+        let words = vec![Vec::new(); merged.len()];
         Some(Lyrics {
             lines: merged,
-            synced: true,
+            timing: TimingQuality::LineSync,
+            words,
             duration_ms: None,
         })
     }
@@ -109,7 +172,7 @@ impl Lyrics {
     /// Plain, untimed lyrics. The view slow-scrolls these instead of
     /// karaoke-filling them.
     pub fn plain(raw: &str) -> Lyrics {
-        let lines = raw
+        let lines: Vec<Line> = raw
             .lines()
             .map(|l| l.trim())
             .filter(|l| !l.is_empty())
@@ -118,9 +181,11 @@ impl Lyrics {
                 text: l.to_string(),
             })
             .collect();
+        let words = vec![Vec::new(); lines.len()];
         Lyrics {
             lines,
-            synced: false,
+            timing: TimingQuality::Plain,
+            words,
             duration_ms: None,
         }
     }
@@ -147,11 +212,15 @@ impl Lyrics {
     }
 
     /// Fraction of the line that should be karaoke-filled, `0.0..=1.0`.
+    ///
+    /// This is the *estimated* sweep: it assumes the line is sung evenly from
+    /// its timestamp to the next one. It is kept for callers that only have
+    /// line timings, but it must never be presented as word synchronization.
     pub fn progress(&self, idx: usize, pos_ms: u64) -> f32 {
         let Some(line) = self.lines.get(idx) else {
             return 0.0;
         };
-        if !self.synced {
+        if !self.is_synced() {
             return 0.0;
         }
         let start = line.at_ms;
@@ -166,6 +235,56 @@ impl Lyrics {
         }
         let p = (pos_ms.saturating_sub(start)) as f32 / (end - start) as f32;
         p.clamp(0.0, 1.0)
+    }
+
+    /// What to paint for the active line at `pos_ms`.
+    ///
+    /// Only genuine word timestamps produce a partial sweep. With line-level
+    /// timings the whole line is highlighted, because a partial fill there is
+    /// an estimate dressed up as karaoke - the exact complaint this exists to
+    /// stop.
+    pub fn fill(&self, idx: usize, pos_ms: u64) -> f32 {
+        match self.timing {
+            TimingQuality::WordSync => self.word_fill(idx, pos_ms).unwrap_or(1.0),
+            TimingQuality::LineSync | TimingQuality::Estimated => 1.0,
+            TimingQuality::Plain => 0.0,
+        }
+    }
+
+    /// Fraction of the line's characters whose words have started, with the
+    /// current word partially filled by elapsed time.
+    pub fn word_fill(&self, idx: usize, pos_ms: u64) -> Option<f32> {
+        let words = self.words.get(idx)?;
+        if words.is_empty() {
+            return None;
+        }
+        let total: usize = words.iter().map(|w| w.text.chars().count()).sum();
+        if total == 0 {
+            return None;
+        }
+        let active = words.partition_point(|w| w.at_ms <= pos_ms);
+        if active == 0 {
+            return Some(0.0);
+        }
+        // Characters of words that have fully started, plus the fraction of
+        // the word now being sung. The current word is not "done" yet.
+        let done: usize = words[..active - 1]
+            .iter()
+            .map(|w| w.text.chars().count())
+            .sum();
+        let current = &words[active - 1];
+        let current_chars = current.text.chars().count();
+        let next = words.get(active).map(|w| w.at_ms);
+        let within = match next {
+            Some(next) if next > current.at_ms => {
+                let p =
+                    (pos_ms.saturating_sub(current.at_ms)) as f32 / (next - current.at_ms) as f32;
+                p.clamp(0.0, 1.0)
+            }
+            _ => 1.0,
+        };
+        let filled = done as f32 + current_chars as f32 * within;
+        Some((filled / total as f32).clamp(0.0, 1.0))
     }
 }
 
@@ -228,7 +347,8 @@ mod tests {
     #[test]
     fn parses_timings_and_skips_metadata() {
         let l = Lyrics::parse_lrc(SAMPLE).expect("should parse");
-        assert!(l.synced);
+        assert!(l.is_synced());
+        assert_eq!(l.timing, TimingQuality::LineSync);
         assert_eq!(l.len(), 3, "blank and metadata lines dropped");
         assert_eq!(l.lines[0].at_ms, 12_400);
         assert_eq!(l.lines[0].text, "First line here");
@@ -253,6 +373,50 @@ mod tests {
         assert!((l.progress(0, 12_400) - 0.0).abs() < 1e-6);
         assert!((l.progress(0, 15_200) - 0.5).abs() < 1e-4);
         assert!((l.progress(0, 60_000) - 1.0).abs() < 1e-6);
+    }
+
+    /// The policy that stops estimated highlighting from masquerading as word
+    /// synchronization: line timings highlight the whole line, never a partial
+    /// sweep.
+    #[test]
+    fn line_timings_highlight_the_whole_line_and_never_guess_words() {
+        let l = Lyrics::parse_lrc(SAMPLE).unwrap();
+        assert_eq!(l.fill(0, 12_400), 1.0);
+        assert_eq!(l.fill(0, 15_200), 1.0);
+        assert_eq!(l.word_fill(0, 15_200), None, "no word timings to sweep");
+    }
+
+    #[test]
+    fn word_timings_fill_only_up_to_the_sung_word() {
+        let mut l = Lyrics::parse_lrc("[00:01.00]one two three\n[00:09.00]next\n").unwrap();
+        l.timing = TimingQuality::WordSync;
+        l.words = vec![
+            vec![
+                Word {
+                    at_ms: 1_000,
+                    text: "one ".into(),
+                },
+                Word {
+                    at_ms: 3_000,
+                    text: "two ".into(),
+                },
+                Word {
+                    at_ms: 5_000,
+                    text: "three".into(),
+                },
+            ],
+            Vec::new(),
+        ];
+        // 13 characters total: "one " 4, "two " 4, "three" 5.
+        assert_eq!(l.fill(0, 500), 0.0, "before the line, nothing is filled");
+        assert_eq!(l.fill(0, 1_000), 0.0, "first word starts at its timestamp");
+        assert!(
+            (l.fill(0, 2_000) - 2.0 / 13.0).abs() < 1e-6,
+            "half of 'one '"
+        );
+        assert!((l.fill(0, 3_000) - 4.0 / 13.0).abs() < 1e-6);
+        assert!((l.fill(0, 4_000) - 6.0 / 13.0).abs() < 1e-6);
+        assert_eq!(l.fill(0, 9_000), 1.0);
     }
 
     #[test]
@@ -292,7 +456,8 @@ mod tests {
     fn rejects_documents_without_timestamps() {
         assert!(Lyrics::parse_lrc("just some words\nno timings at all\n").is_none());
         let plain = Lyrics::plain("line one\n\nline two\n");
-        assert!(!plain.synced);
+        assert!(!plain.is_synced());
+        assert_eq!(plain.timing, TimingQuality::Plain);
         assert_eq!(plain.len(), 2);
         assert_eq!(plain.progress(0, 5_000), 0.0);
     }

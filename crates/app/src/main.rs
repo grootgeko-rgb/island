@@ -245,6 +245,19 @@ fn make_source(demo: bool) -> Box<dyn PlaybackSource> {
     }
 }
 
+/// Identity of a lyric question. Title and artist alone are not enough: the
+/// same song has a 193 s single and a 220 s album cut with different timings,
+/// and a reply for one must not be shown for the other.
+fn lyrics_tag(t: &island_core::playback::Track) -> String {
+    format!(
+        "{}|{}|{}|{}",
+        t.title,
+        t.artist,
+        t.album,
+        (t.duration_ms.max(0.0) / 1000.0).round() as i64
+    )
+}
+
 /// Which line the island shows at a given moment.
 struct LyricLine {
     index: usize,
@@ -256,14 +269,16 @@ struct LyricLine {
 /// Timed lyrics only: a plain-text document carries no positions, so every
 /// line would sit at zero and the band would pin on the last one.
 fn lyric_at(lyrics: &island_core::lrc::Lyrics, at_ms: u64) -> Option<LyricLine> {
-    if !lyrics.synced {
+    if !lyrics.is_synced() {
         return None;
     }
     let index = lyrics.index_at(at_ms)?;
     Some(LyricLine {
         index,
         next: lyrics.next_index(index),
-        fill: lyrics.progress(index, at_ms),
+        // Only genuine word timings sweep within a line; line-level lyrics
+        // highlight whole lines instead of estimating which word is sung.
+        fill: lyrics.fill(index, at_ms),
     })
 }
 
@@ -407,6 +422,11 @@ struct App {
     /// answered. A reply whose tag no longer matches is dropped on arrival.
     lyrics_key: String,
     lyrics_pending: String,
+    /// Incremented on every request, so a reply to an older request for the
+    /// same track cannot replace a newer one.
+    lyrics_generation: u64,
+    /// Set by the tray's refresh command; the next request bypasses the cache.
+    lyrics_refresh: bool,
     lyrics_tx: Sender<lyrics::Query>,
     lyrics_rx: Receiver<lyrics::Fetched>,
     /// Lyrics supplied on the command line; when set the network is never asked.
@@ -424,8 +444,14 @@ struct App {
     /// logical; this is the only place it becomes physical.
     scale: f32,
     /// Milliseconds added to the playback position before it is used to pick a
-    /// lyric line. Cancels output latency the player cannot report.
+    /// lyric line. Cancels output latency the player cannot report. This is the
+    /// global calibration.
     lyric_offset: f64,
+    /// The same calibration for the recording that is playing, persisted
+    /// across runs and adjusted from the tray.
+    track_offset: f64,
+    /// Identity of the recording `track_offset` belongs to.
+    track_offset_key: String,
     /// Which script the lyrics should be in when the source has both.
     script: lyrics::Script,
     /// Should the island be on screen at all.
@@ -523,6 +549,8 @@ impl App {
                 lyrics: None,
                 lyrics_key: String::new(),
                 lyrics_pending: String::new(),
+                lyrics_generation: 0,
+                lyrics_refresh: false,
                 lyrics_tx,
                 lyrics_rx,
                 sidecar: opts.sidecar,
@@ -532,6 +560,8 @@ impl App {
                 renderer: render::Renderer::cached(),
                 scale: 1.0,
                 lyric_offset: opts.lyric_offset,
+                track_offset: 0.0,
+                track_offset_key: String::new(),
                 script: opts.script,
                 want_visible: true,
                 hide_not_before: t_start + Duration::from_millis(STARTUP_MS as u64),
@@ -636,7 +666,7 @@ impl App {
         // The offset is applied here, not to the clock: it is a correction for
         // the listener's output latency, so the bar keeps telling the truth
         // about the track while the words land on the beat they are sung to.
-        let at_ms = (position_ms + self.lyric_offset).max(0.0) as u64;
+        let at_ms = (position_ms + self.lyric_offset + self.track_offset).max(0.0) as u64;
         let (lyric_text, lyric_next, lyric_fill);
         if let Some(demo) = self.lyric.as_mut() {
             let t = self.t_start.elapsed().as_secs_f32();
@@ -948,25 +978,43 @@ impl App {
             }
             return;
         }
+        // The recording's own offset follows the track, before any lyrics
+        // arrive, so an adjustment made while lyrics are loading still lands.
+        if let Some(t) = self.snap.track.as_ref() {
+            let key = lyrics::offset_key(&t.artist, &t.title, t.duration_ms);
+            if key != self.track_offset_key {
+                self.track_offset_key = key.clone();
+                self.track_offset = lyrics::load_offset(&key);
+            }
+        }
         let query = self.snap.track.as_ref().and_then(|t| {
-            let tag = self.track_key();
-            (!tag.is_empty() && t.duration_ms > 0.0).then(|| lyrics::Query {
+            let tag = lyrics_tag(t);
+            // A zero duration is not a reason to skip the lookup: browsers
+            // often publish none, and artist/title/album still identify the
+            // recording. The exact request simply omits the duration.
+            (!tag.is_empty()).then(|| lyrics::Query {
                 tag,
                 artist: t.artist.clone(),
                 title: t.title.clone(),
                 album: t.album.clone(),
                 duration_ms: t.duration_ms,
                 script: self.script,
+                refresh: self.lyrics_refresh,
+                generation: self.lyrics_generation,
             })
         });
         match query {
             Some(q) if q.tag != self.lyrics_key && q.tag != self.lyrics_pending => {
+                self.lyrics_generation += 1;
+                let mut q = q;
+                q.generation = self.lyrics_generation;
                 self.lyrics_pending = q.tag.clone();
                 self.lyrics = None;
                 self.dirty = true;
                 // If the worker is gone the request never answers, which only
                 // costs the lyric band, never the frame.
                 let _ = self.lyrics_tx.send(q);
+                self.lyrics_refresh = false;
             }
             None if !self.lyrics_key.is_empty() => {
                 self.lyrics_key.clear();
@@ -976,16 +1024,19 @@ impl App {
             }
             _ => {}
         }
-        // Collect what the worker finished. The tag check drops a reply that
-        // arrived after the track changed under it.
+        // Collect what the worker finished. Tag and generation together drop a
+        // reply that arrived after the track changed or after a refresh.
         while let Ok(fetched) = self.lyrics_rx.try_recv() {
-            if fetched.tag != self.lyrics_pending {
+            if !lyrics::is_current(&fetched, &self.lyrics_pending, self.lyrics_generation) {
                 continue;
             }
             self.lyrics_key = fetched.tag;
             self.lyrics = fetched.lyrics;
             self.lyrics_pending.clear();
             self.dirty = true;
+            if fetched.outcome == lyrics::Outcome::Failed {
+                trace("lyrics lookup failed; the track was not marked as having none");
+            }
         }
     }
 
@@ -1171,7 +1222,13 @@ impl App {
             }
             tray::Event::RightClick => {
                 let playing = self.snap.is_playing();
-                let cmd = tray::popup(self.hwnd_island, self.open, playing, self.autostart);
+                let cmd = tray::popup(
+                    self.hwnd_island,
+                    self.open,
+                    playing,
+                    self.autostart,
+                    self.track_offset.round() as i64,
+                );
                 if let Some(cmd) = cmd {
                     self.tray_command(cmd);
                 }
@@ -1203,9 +1260,38 @@ impl App {
                     eprintln!("[m0] warn: could not update the login entry");
                 }
             }
+            tray::CMD_LYRIC_EARLIER => self.adjust_offset(-100.0),
+            tray::CMD_LYRIC_LATER => self.adjust_offset(100.0),
+            tray::CMD_LYRIC_RESET => self.adjust_offset(-self.track_offset),
+            tray::CMD_LYRIC_REFRESH => {
+                // Forget what was loaded and what was asked for; the next sync
+                // requests the same track again with the cache bypassed.
+                self.lyrics_key.clear();
+                self.lyrics_pending.clear();
+                self.lyrics = None;
+                self.lyrics_refresh = true;
+                self.lyrics_generation += 1;
+                self.dirty = true;
+            }
             tray::CMD_QUIT => self.quit(),
             _ => {}
         }
+    }
+
+    /// Nudge this recording's lyric offset and persist it. The identity comes
+    /// from the track metadata, so the correction follows the recording across
+    /// restarts and is not shared with a different cut of the same song.
+    fn adjust_offset(&mut self, delta: f64) {
+        if self.track_offset_key.is_empty() {
+            return;
+        }
+        self.track_offset = (self.track_offset + delta).clamp(-30_000.0, 30_000.0);
+        lyrics::save_offset(&self.track_offset_key, self.track_offset);
+        println!(
+            "[lyrics] offset {:+}ms for {}",
+            self.track_offset, self.track_offset_key
+        );
+        self.dirty = true;
     }
 
     /// Quit from the tray. The icon goes first, so no ghost is left behind.
@@ -2135,12 +2221,25 @@ fn main() {
                 .unwrap_or(0.0)
                 * 1000.0,
             script,
+            refresh: args.iter().any(|a| a == "--lyrics-refresh"),
+            generation: 0,
         };
+        // Import a hand-corrected document for exactly this track, then exit.
+        if let Some(from) = arg_value(&args, "--lyrics-import") {
+            match lyrics::import_correction(&query, std::path::Path::new(&from)) {
+                Some(path) => println!("[lyrics] imported into {}", path.display()),
+                None => {
+                    eprintln!("[lyrics] could not import {from}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
         match lyrics::probe(&query) {
             Some(l) => println!(
-                "[lyrics] ok lines={} synced={} first={:?}",
+                "[lyrics] ok lines={} timing={} first={:?}",
                 l.lines.len(),
-                l.synced,
+                l.timing.label(),
                 l.lines.first().map(|x| x.text.as_str()).unwrap_or("")
             ),
             None => println!("[lyrics] none"),
@@ -2163,12 +2262,25 @@ fn main() {
             album: t.album.clone(),
             duration_ms: t.duration_ms,
             script,
+            refresh: args.iter().any(|a| a == "--lyrics-refresh"),
+            generation: 0,
         };
+        // Import a hand-corrected document for the playing track, then exit.
+        if let Some(from) = arg_value(&args, "--lyrics-import") {
+            match lyrics::import_correction(&query, std::path::Path::new(&from)) {
+                Some(path) => println!("[lyrics] imported into {}", path.display()),
+                None => {
+                    eprintln!("[lyrics] could not import {from}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
         match lyrics::probe(&query) {
             Some(l) => println!(
-                "[lyrics] ok lines={} synced={} first={:?}",
+                "[lyrics] ok lines={} timing={} first={:?}",
                 l.lines.len(),
-                l.synced,
+                l.timing.label(),
                 l.lines.first().map(|x| x.text.as_str()).unwrap_or("")
             ),
             None => println!("[lyrics] none"),
@@ -2580,10 +2692,33 @@ mod tests {
             at.next.map(|i| lyrics.lines[i].text.as_str()),
             Some("three")
         );
+        assert_eq!(
+            at.fill, 1.0,
+            "line-level lyrics highlight the whole line: there are no word timings to sweep"
+        );
+
+        // Genuine word timings do sweep, and only up to the word being sung.
+        let mut worded = island_core::lrc::Lyrics::parse_lrc("[00:01.00]one two\n[00:05.00]next")
+            .expect("timed lyrics");
+        worded.timing = island_core::lrc::TimingQuality::WordSync;
+        worded.words = vec![
+            vec![
+                island_core::lrc::Word {
+                    at_ms: 1_000,
+                    text: "one ".into(),
+                },
+                island_core::lrc::Word {
+                    at_ms: 3_000,
+                    text: "two".into(),
+                },
+            ],
+            Vec::new(),
+        ];
+        let mid = lyric_at(&worded, 2_000).expect("a line is playing");
         assert!(
-            (at.fill - 0.15).abs() < 0.02,
-            "1.5 s into a 10 s line should be 15 %, got {}",
-            at.fill
+            mid.fill > 0.0 && mid.fill < 1.0,
+            "halfway through the first word should be a partial fill, got {}",
+            mid.fill
         );
 
         // Before the first timestamp, and for untimed lyrics, nothing shows.
@@ -2592,6 +2727,25 @@ mod tests {
         assert!(
             lyric_at(&plain, 5_000).is_none(),
             "untimed lyrics have no position"
+        );
+    }
+
+    /// The same title and artist at two lengths are two different lyric
+    /// questions; a reply for one must not be shown for the other.
+    #[test]
+    fn the_same_song_at_two_lengths_is_two_lyric_questions() {
+        let track = |duration_ms| island_core::playback::Track {
+            title: "I Think They Call This Love".into(),
+            artist: "Elliot James Reay".into(),
+            album: "I Think They Call This Love".into(),
+            duration_ms,
+            has_art: false,
+        };
+        assert_ne!(lyrics_tag(&track(193_000.0)), lyrics_tag(&track(220_000.0)));
+        assert_eq!(
+            lyrics_tag(&track(193_000.0)),
+            lyrics_tag(&track(193_400.0)),
+            "sub-second jitter is the same recording"
         );
     }
 
