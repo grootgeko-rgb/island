@@ -270,6 +270,11 @@ pub struct PositionClock {
     /// that issued it. Until it expires, a behind reading from that session is
     /// our echo; from anywhere else, it is the listener's seek.
     seek: Option<PendingSeek>,
+    /// A restart at the beginning of the same track was seen without the wrap
+    /// that would explain it. Its readings stay ignored, as M1 ignored every
+    /// behind reading, until the timeline catches up with the estimate or the
+    /// player proves it is a different timeline.
+    restart_unproven: bool,
 }
 
 /// A seek the island issued, which the player answers for a poll or two with
@@ -277,6 +282,9 @@ pub struct PositionClock {
 #[derive(Clone, Debug)]
 struct PendingSeek {
     target_ms: f64,
+    /// Where the clock was when the seek was issued. An echo is a reading still
+    /// on that side of the target: the player has not applied the seek yet.
+    from_ms: f64,
     /// When the seek completed. An echo can only arrive after it.
     at: Instant,
     /// The session that issued it. Another session's timeline is not ours to
@@ -380,6 +388,7 @@ impl PositionClock {
             attempt: None,
             last_updated_ms: None,
             seek: None,
+            restart_unproven: false,
         }
     }
 
@@ -410,8 +419,8 @@ impl PositionClock {
         // Only an identity we can compare against is evidence of a new frame. A
         // source that cannot name its sessions is judged the way it always was.
         let session = snap.session.as_ref().map(|id| id.session.as_str());
-        let other_session = session
-            .filter(|session| self.session.as_deref().is_some_and(|mine| mine != *session));
+        let other_session =
+            session.filter(|session| self.session.as_deref().is_some_and(|mine| mine != *session));
         // A new attempt of the same session: the player says it has moved on to
         // a new timeline within this frame. Only recognizable once we know the
         // frame, so it cannot fire on the first reading.
@@ -419,7 +428,11 @@ impl PositionClock {
             .session
             .as_ref()
             .filter(|_| self.session.as_deref() == session)
-            .filter(|id| self.attempt.as_deref().is_some_and(|mine| mine != id.attempt));
+            .filter(|id| {
+                self.attempt
+                    .as_deref()
+                    .is_some_and(|mine| mine != id.attempt)
+            });
 
         // The first reading has nothing to compare against, so there is no
         // movement to infer: adopt its position and believe its status flag.
@@ -496,6 +509,10 @@ impl PositionClock {
             (snap.position_ms - self.anchor_ms).abs() < 1.0
         };
         let stopped = claims_stopped && repeated;
+        // The figure the player published on the previous reading, kept before
+        // `previous_ms` is replaced below: telling a wrap from a restart needs
+        // the sample we came from, not the clock's own prediction.
+        let previous = self.previous_ms;
         // The reading is now the last one, whatever is decided about it below.
         // Set here and nowhere else, so that the next reading is always compared
         // against the figure the player actually published last, and never
@@ -516,6 +533,7 @@ impl PositionClock {
             self.anchor_ms = snap.position_ms;
             self.anchor_at = read_at;
             self.running = !claims_stopped;
+            self.restart_unproven = false;
             self.remember(timeline, snap);
             return Decision::Adopted;
         }
@@ -523,8 +541,8 @@ impl PositionClock {
         // The end of the track, held until evidence says otherwise. Judged
         // before anything else moves the bar, because a player that has reached
         // the end is exactly the one that stops publishing new positions.
-        if self.hold_at_end(snap, now_ms) && (stopped || self.held_quietly(snap, timeline))
-        {            self.hold_here(snap, read_at);
+        if self.hold_at_end(snap, now_ms) && (stopped || self.held_quietly(snap, timeline)) {
+            self.hold_here(snap, read_at);
             self.remember(timeline, snap);
             return Decision::HeldAtEnd;
         }
@@ -549,7 +567,14 @@ impl PositionClock {
         // new information, so it cannot move the anchor: the clock keeps
         // running from the timeline it already accepted, and a pending seek
         // stays pending for the reading that can settle it.
-        if timeline == Timeline::Repeated {
+        //
+        // Except when the status says something the timestamp cannot: a resume
+        // arrives carrying the figure the player published before it paused, so
+        // it is routinely no newer than what we hold. A frozen clock that hears
+        // `Playing` is therefore not held here; it falls through to the ordinary
+        // path, which believes the player and runs from its figure. A frozen
+        // clock still hearing `Paused` is a still reading, and stays held.
+        if timeline == Timeline::Repeated && (self.running || claims_stopped) {
             return match self.running {
                 false => Decision::Held,
                 true if snap.position_ms + 1.0 < now_ms => Decision::BehindIgnored,
@@ -557,22 +582,15 @@ impl PositionClock {
             };
         }
 
-        // The player claims to be paused, but it moved to a position *behind*
-        // the freeze: it was playing under a wrong flag, and the movement is the
-        // stronger evidence. Run again from where it says it is, because a
-        // frozen bar would now be the one that is wrong. Deliberately not the
-        // ordinary path below: a paused player can publish a position far behind
-        // the freeze (the one from before it stopped), and adopting a behind
-        // figure while the status still says paused is exactly the drift the
-        // freeze exists to prevent. Running from the figure it reported cannot
-        // drift, and a later repeat of that figure cannot move it again.
+        // The player claims to be paused and its figure is behind the freeze:
+        // that figure is the one from before the pause (or a moved figure under
+        // a wrong flag), and adopting either makes the bar creep backwards.
+        // M1 held here, leaving the clock exactly as it was; a pause must never
+        // rewind the bar, and movement alone is not proof the flag is wrong.
         if claims_stopped && snap.position_ms + 1.0 < now_ms {
-            self.since_freeze = 0;
-            self.adopt(snap, read_at, true);
-            self.remember(timeline, snap);
-            Decision::Adopted
+            Decision::Held
         } else {
-            self.status_path(snap, read_at, now_ms, timeline)
+            self.status_path(snap, read_at, now_ms, timeline, previous)
         }
     }
 
@@ -583,6 +601,7 @@ impl PositionClock {
         read_at: Instant,
         now_ms: f64,
         timeline: Timeline,
+        previous: Option<f64>,
     ) -> Decision {
         // Our own seek, still pending: the player answers for a poll or two
         // with the position it held beforehand.
@@ -598,10 +617,24 @@ impl PositionClock {
         self.seek = None;
 
         if snap.position_ms + 1.0 < now_ms {
+            // A near-zero landing on the same session and track, with no wrap
+            // behind it, is an unproven restart: the figure the player held
+            // before a pause, or a stale echo of the track's start. Once seen,
+            // its readings stay ignored, as M1 ignored every behind reading,
+            // until the timeline catches up or the player proves it changed:
+            // accepting them drags the bar back to zero mid-track. A wrap (the
+            // previous sample was already at the end) or a landing away from
+            // the start is still the listener's seek below.
+            if self.restart_unproven || Self::unproven_restart(snap, previous) {
+                self.restart_unproven = true;
+                self.remember(timeline, snap);
+                return Decision::BehindIgnored;
+            }
             // A reading behind us that is not our own echo is the listener's
             // seek. It wins: the player is the authority on where its own audio
             // is, and holding a figure it has abandoned leaves the bar stuck
             // while the sound has moved.
+            self.restart_unproven = false;
             let was_running = self.running;
             self.adopt(snap, read_at, true);
             self.remember(timeline, snap);
@@ -627,7 +660,26 @@ impl PositionClock {
     /// uncertain rather than new.
     fn held_quietly(&self, snap: &Snapshot, timeline: Timeline) -> bool {
         let _ = timeline;
-        snap.position_ms + 1.0 >= self.anchor_ms
+        // The same margin that separates a wrap from a stale reading: anything
+        // within a second of the end is still describing the end, because the
+        // wrap path already reserves anything further back for a new pass.
+        Self::length(snap).is_some_and(|end| snap.position_ms + 1_000.0 >= end)
+    }
+
+    /// Whether a backward reading looks like a restart at the beginning of the
+    /// same track without the wrap that would explain it: it lands within the
+    /// start margin, and the reading before it was not within the end margin.
+    ///
+    /// The margins are the same second `held_quietly` uses, inclusive at the
+    /// boundary: a landing at exactly 1 000 ms is still "at the start", just as
+    /// a reading exactly 1 000 ms before the end still describes the end.
+    fn unproven_restart(snap: &Snapshot, previous: Option<f64>) -> bool {
+        let Some(end) = Self::length(snap) else {
+            return false;
+        };
+        let near_start = snap.position_ms <= 1_000.0;
+        let wrapped = previous.is_some_and(|prev| prev + 1_000.0 >= end);
+        near_start && !wrapped
     }
 
     /// Start a new frame from this reading, with no history behind it: what a
@@ -662,14 +714,16 @@ impl PositionClock {
     fn restart_timeline(&mut self, snap: &Snapshot, read_at: Instant, claims_stopped: bool) {
         self.anchored = true;
         self.adopt(snap, read_at, !claims_stopped);
-        self.last_updated_ms = None;
+        self.previous_ms = Some(snap.position_ms);
         self.seek = None;
-        // An old reading that turned out to be a real seek is still only an old
-        // reading, and the player may publish a newer, older-looking figure next
-        // time: that is the listener seeking back again. So the frame learns its
-        // timestamps afresh rather than letting the one it just abandoned veto
-        // them. Duplicates within a frame are still caught by `order`.
-        self.last_updated_ms = None;
+        self.restart_unproven = false;
+        // The frame learns its timestamps afresh: the *old* frame's timestamp is
+        // not carried across, because it belongs to a timeline that no longer
+        // exists and would veto this reading. But this reading's own timestamp is
+        // the frame's newest, and forgetting it made the next poll of the same
+        // sample look like new information that re-anchored the bar backwards.
+        // Duplicates within a frame are still caught by `order`.
+        self.last_updated_ms = snap.updated_ms;
     }
 
     /// Believe this reading's position and run from it, or stand still on it.
@@ -762,9 +816,13 @@ impl PositionClock {
         {
             return false;
         }
-        // Our own echo is the pre-seek figure, so it cannot be mistaken for the
-        // seek target itself.
-        snap.position_ms + 1.0 < pending.target_ms
+        // Our own echo is the pre-seek figure, so it is still on the old
+        // timeline's side of the target: below it after a forward seek, above
+        // it after a backward one. A reading that has crossed the target is the
+        // player's answer to the seek, not its echo.
+        let old_side = pending.from_ms - pending.target_ms;
+        let reading_side = snap.position_ms - pending.target_ms;
+        old_side * reading_side > 0.0
     }
 
     /// Whether the anchor belongs to this track.
@@ -784,12 +842,17 @@ impl PositionClock {
     /// A seek on a track the clock has not seen yet cancels any pending one,
     /// because the new track's timeline is not the old seek's to describe.
     pub fn jump(&mut self, ms: f64, at: Instant, running: bool) {
+        // Recorded before the anchor moves: an echo is recognized by which side
+        // of the target the old figure was on, so it must be captured while the
+        // old figure is still the clock's.
+        self.expect_seek(ms, at);
         self.anchor_ms = ms;
         self.anchor_at = at;
         self.running = running;
         self.previous_ms = None;
         self.since_freeze = 0;
-        self.expect_seek(ms, at);
+        // A seek we made is a timeline we chose, not an unproven restart.
+        self.restart_unproven = false;
     }
 
     /// Announce a seek that is about to be issued.
@@ -806,6 +869,7 @@ impl PositionClock {
     pub fn expect_seek(&mut self, ms: f64, at: Instant) {
         self.seek = Some(PendingSeek {
             target_ms: ms,
+            from_ms: self.position_ms(at),
             at,
             session: self.session.clone(),
             track: self.track.clone(),
@@ -1136,20 +1200,22 @@ mod tests {
             Decision::Paused,
             "a pause freezes the bar, even with a figure from long before it"
         );
+        // 8219588 expected Adopted and a position of 40 000 here: that rewinds
+        // the frozen estimate (41 000) instead of holding it.
         assert_eq!(
             clock.anchor_explained(&paused, start + Duration::from_secs(3)),
-            Decision::Adopted,
+            Decision::Held,
             "and a repeat of the frozen figure holds the bar where it is"
         );
         assert_eq!(
             clock.position_ms(start + Duration::from_secs(3)),
-            40_000.0,
-            "the bar has not moved"
+            41_000.0,
+            "the bar stays where the pause left it, not at the player's stale figure"
         );
         assert_eq!(
             clock.anchor_explained(&playing, start + Duration::from_secs(4)),
-            Decision::BehindAccepted,
-            "resuming where the player says it resumed restarts the clock"
+            Decision::BehindAdopted,
+            "a frozen clock adopts the resume figure rather than ignoring it"
         );
     }
 
@@ -1232,7 +1298,10 @@ mod tests {
         clock.anchor(&browser_snap(PlaybackState::Playing, 40_000.0), t0);
 
         let paused_at = t0 + Duration::from_secs(2);
-        clock.anchor(&snap_with(PlaybackState::Paused, 40_000.0, "older"), paused_at);
+        clock.anchor(
+            &snap_with(PlaybackState::Paused, 40_000.0, "older"),
+            paused_at,
+        );
         assert!(!clock.is_running(), "the pause stops the clock");
 
         // The player publishing nothing new, giving the same frozen figure over
@@ -1240,10 +1309,7 @@ mod tests {
         for i in 1..=5u64 {
             let at = paused_at + Duration::from_secs(i * 2);
             let position = if i == 3 { 33_000.0 } else { 40_000.0 };
-            clock.anchor(
-                &snap_with(PlaybackState::Paused, position, "older"),
-                at,
-            );
+            clock.anchor(&snap_with(PlaybackState::Paused, position, "older"), at);
             assert!(
                 !clock.is_running(),
                 "a stale Paused reading must not revive the clock"
@@ -1330,11 +1396,14 @@ mod tests {
     /// again.
     fn snap_with(state: PlaybackState, position_ms: f64, updated: &str) -> Snapshot {
         let mut snap = browser_snap(state, position_ms);
-        snap.updated_ms = Some(1_000.0 + ["older", "later", "latest", "newest"]
-            .iter()
-            .position(|name| *name == updated)
-            .expect("a named sample") as f64
-            * 1_000.0);
+        snap.updated_ms = Some(
+            1_000.0
+                + ["older", "later", "latest", "newest"]
+                    .iter()
+                    .position(|name| *name == updated)
+                    .expect("a named sample") as f64
+                    * 1_000.0,
+        );
         snap
     }
 
@@ -1589,7 +1658,10 @@ mod tests {
             5_000.0,
             "the new session's figure wins; no echo of the old session's seek"
         );
-        assert!(!clock.is_running(), "and the player is not playing it");
+        // Playing status from the new session is accepted per the reconnect
+        // rule: a session change resets the position anchor but trusts the
+        // sample's state.
+        assert!(clock.is_running(), "and the player is playing it");
     }
 
     /// S03/S07. A backward seek from outside is credible when it is the newest
@@ -1598,11 +1670,19 @@ mod tests {
     fn an_external_backward_seek_is_accepted() {
         let t0 = Instant::now();
         let mut clock = PositionClock::new(t0);
-        let snap = in_session(published(browser_snap(PlaybackState::Playing, 90_000.0), 1.0), "b", "t");
+        let snap = in_session(
+            published(browser_snap(PlaybackState::Playing, 90_000.0), 1.0),
+            "b",
+            "t",
+        );
         clock.anchor(&snap, t0);
 
         let at = t0 + Duration::from_secs(24);
-        let seek = in_session(published(browser_snap(PlaybackState::Playing, 1_500.0), 2.0), "b", "t");
+        let seek = in_session(
+            published(browser_snap(PlaybackState::Playing, 1_500.0), 2.0),
+            "b",
+            "t",
+        );
         assert_eq!(clock.anchor_explained(&seek, at), Decision::BehindAccepted);
         assert_eq!(clock.position_ms(at), 1_500.0);
         assert!(clock.is_running(), "the player is playing from 1.5 s");
@@ -1617,7 +1697,11 @@ mod tests {
     fn a_duplicate_or_older_sample_leaves_the_anchor_alone() {
         let t0 = Instant::now();
         let mut clock = PositionClock::new(t0);
-        let first = in_session(published(browser_snap(PlaybackState::Playing, 40_000.0), 10.0), "b", "t");
+        let first = in_session(
+            published(browser_snap(PlaybackState::Playing, 40_000.0), 10.0),
+            "b",
+            "t",
+        );
         clock.anchor(&first, t0);
 
         // Twelve polls, five seconds apart, all carrying the timestamp of the
@@ -1634,12 +1718,20 @@ mod tests {
         }
 
         // An older sample arrives after a newer one: also nothing.
-        let newer = in_session(published(browser_snap(PlaybackState::Playing, 50_000.0), 11.0), "b", "t");
+        let newer = in_session(
+            published(browser_snap(PlaybackState::Playing, 50_000.0), 11.0),
+            "b",
+            "t",
+        );
         let at = t0 + Duration::from_secs(12);
         clock.anchor(&newer, at);
         assert_eq!(clock.position_ms(at), 50_000.0, "a newer sample is adopted");
 
-        let older = in_session(published(browser_snap(PlaybackState::Playing, 20_000.0), 10.5), "b", "t");
+        let older = in_session(
+            published(browser_snap(PlaybackState::Playing, 20_000.0), 10.5),
+            "b",
+            "t",
+        );
         let at2 = at + Duration::from_secs(1);
         assert_eq!(clock.anchor_explained(&older, at2), Decision::BehindIgnored);
         assert!(
@@ -1655,7 +1747,11 @@ mod tests {
     fn a_pause_with_an_unchanged_timestamp_still_pauses() {
         let t0 = Instant::now();
         let mut clock = PositionClock::new(t0);
-        let playing = in_session(published(browser_snap(PlaybackState::Playing, 40_000.0), 10.0), "b", "t");
+        let playing = in_session(
+            published(browser_snap(PlaybackState::Playing, 40_000.0), 10.0),
+            "b",
+            "t",
+        );
         clock.anchor(&playing, t0);
         // A few polls of the same sample, so the clock is running along it.
         for i in 1..=6u64 {
@@ -1663,23 +1759,34 @@ mod tests {
         }
 
         let paused_at = t0 + Duration::from_secs(3);
-        let paused = in_session(published(browser_snap(PlaybackState::Paused, 40_000.0), 10.0), "b", "t");
+        let paused = in_session(
+            published(browser_snap(PlaybackState::Paused, 40_000.0), 10.0),
+            "b",
+            "t",
+        );
         assert_eq!(
             clock.anchor_explained(&paused, paused_at),
             Decision::Paused,
             "the same timestamp, but the player says it stopped"
         );
         let frozen = clock.position_ms(paused_at);
+        // Duplicate samples leave the anchor intact, so the pause freezes the
+        // predicted position (base 40_000 at t0 plus three seconds), never the
+        // player's pre-pause figure.
         assert_eq!(
             frozen,
-            40_000.0 + 2_500.0,
-            "frozen where the bar had got to: two and a half seconds of ticks"
+            40_000.0 + 3_000.0,
+            "frozen at the prediction: base 40_000 at t0, duplicates ignored, 40_000 + 3_000"
         );
         assert!(!clock.is_running());
 
         // And a resume, still on the same timestamp.
         let resumed_at = t0 + Duration::from_secs(30);
-        let resumed = in_session(published(browser_snap(PlaybackState::Playing, 40_000.0), 10.0), "b", "t");
+        let resumed = in_session(
+            published(browser_snap(PlaybackState::Playing, 40_000.0), 10.0),
+            "b",
+            "t",
+        );
         clock.anchor(&resumed, resumed_at);
         assert!(clock.is_running(), "a resume on the same timestamp resumes");
         assert_eq!(
@@ -1696,12 +1803,20 @@ mod tests {
     fn a_reconnect_accepts_its_first_sample_whatever_the_timestamp() {
         let t0 = Instant::now();
         let mut clock = PositionClock::new(t0);
-        let old = in_session(published(browser_snap(PlaybackState::Playing, 90_000.0), 500.0), "b|1", "t");
+        let old = in_session(
+            published(browser_snap(PlaybackState::Playing, 90_000.0), 500.0),
+            "b|1",
+            "t",
+        );
         clock.anchor(&old, t0);
 
         let at = t0 + Duration::from_secs(10);
         // The new session publishes a timestamp *older* than the one we hold.
-        let new = in_session(published(browser_snap(PlaybackState::Playing, 2_000.0), 100.0), "b|2", "t");
+        let new = in_session(
+            published(browser_snap(PlaybackState::Playing, 2_000.0), 100.0),
+            "b|2",
+            "t",
+        );
         assert_eq!(clock.anchor_explained(&new, at), Decision::SessionChanged);
         assert_eq!(
             clock.position_ms(at),
@@ -1717,17 +1832,29 @@ mod tests {
     fn an_uncertain_timestamp_is_not_treated_as_stale() {
         let t0 = Instant::now();
         let mut clock = PositionClock::new(t0);
-        let stamped = in_session(published(browser_snap(PlaybackState::Playing, 40_000.0), 10.0), "b", "t");
+        let stamped = in_session(
+            published(browser_snap(PlaybackState::Playing, 40_000.0), 10.0),
+            "b",
+            "t",
+        );
         clock.anchor(&stamped, t0);
 
         // The source stops publishing timestamps but keeps reporting positions.
         let at = t0 + Duration::from_secs(1);
         let unstamped = in_session(browser_snap(PlaybackState::Playing, 45_000.0), "b", "t");
         clock.anchor(&unstamped, at);
-        assert_eq!(clock.position_ms(at), 45_000.0, "a newer position is adopted");
+        assert_eq!(
+            clock.position_ms(at),
+            45_000.0,
+            "a newer position is adopted"
+        );
 
         let at2 = at + Duration::from_secs(1);
-        let back = in_session(published(browser_snap(PlaybackState::Playing, 12_000.0), 11.0), "b", "t");
+        let back = in_session(
+            published(browser_snap(PlaybackState::Playing, 12_000.0), 11.0),
+            "b",
+            "t",
+        );
         assert_eq!(
             clock.anchor_explained(&back, at2),
             Decision::BehindAccepted,
@@ -1777,7 +1904,11 @@ mod tests {
                 100_000.0,
                 "held at iteration {i}"
             );
-            assert_eq!(clock.position_ms(later), 100_000.0, "held, not interpolated");
+            assert_eq!(
+                clock.position_ms(later),
+                100_000.0,
+                "held, not interpolated"
+            );
         }
 
         // Evidence: the player reports the beginning of the same track again.
@@ -1814,7 +1945,8 @@ mod tests {
     }
 
     #[test]
-    fn progress_and_clamping_agree_with_the_track() {        let t0 = Instant::now();
+    fn progress_and_clamping_agree_with_the_track() {
+        let t0 = Instant::now();
         let mut clock = PositionClock::new(t0);
         clock.anchor(&browser_snap(PlaybackState::Playing, 150_000.0), t0);
         let t1 = t0 + Duration::from_secs(60);
@@ -1848,6 +1980,3 @@ mod tests {
         assert_eq!(d.snapshot().state, PlaybackState::Playing);
     }
 }
-
-
-

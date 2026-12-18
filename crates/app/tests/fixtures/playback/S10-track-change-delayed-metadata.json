@@ -105,6 +105,7 @@
     "final": {
       "running": true,
       "position_ms": 1700
-    }
+    },
+    "note": "M2 S05 gate: a near-start backward jump on the same session/track without wrap evidence is an unproven restart and is ignored until a track/session change clears the flag; step 5's TrackChanged supplies the evidence and step 6 adopts at the new track's position."
   }
 }

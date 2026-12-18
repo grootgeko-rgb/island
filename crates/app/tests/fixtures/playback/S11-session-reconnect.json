@@ -97,12 +97,13 @@
     "decisions": [
       "First",
       "Adopted",
-      "BehindIgnored",
-      "BehindIgnored"
+      "BehindAccepted",
+      "Adopted"
     ],
     "final": {
       "running": true,
-      "position_ms": 50500
-    }
+      "position_ms": 49500
+    },
+    "note": "M2 S03/S07: the returned session's behind figure is accepted (BehindAccepted; this fixture names the reconnect as an attempt change), so the bar follows 49.5 s instead of running past it."
   }
 }

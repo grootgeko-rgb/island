@@ -98,13 +98,14 @@
       "First",
       "Adopted",
       "Adopted",
-      "BehindIgnored",
-      "BehindIgnored",
-      "BehindIgnored"
+      "BehindAccepted",
+      "Adopted",
+      "Adopted"
     ],
     "final": {
       "running": true,
-      "position_ms": 74500
-    }
+      "position_ms": 19000
+    },
+    "note": "M2 S03: a backward seek from the active session is accepted (BehindAccepted) instead of ignored; the bar follows the player to 19 s."
   }
 }

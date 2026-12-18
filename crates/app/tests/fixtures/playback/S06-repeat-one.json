@@ -98,13 +98,14 @@
       "First",
       "Adopted",
       "Adopted",
-      "BehindIgnored",
-      "BehindIgnored",
-      "BehindIgnored"
+      "BehindAccepted",
+      "Adopted",
+      "Adopted"
     ],
     "final": {
       "running": true,
-      "position_ms": 181000
-    }
+      "position_ms": 1000
+    },
+    "note": "M2 S06: the repeat-one wrap (the source returning to 0 while the bar is at the end) is accepted, so the bar follows to 1 s instead of running past the duration."
   }
 }

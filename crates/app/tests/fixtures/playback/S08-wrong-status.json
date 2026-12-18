@@ -130,13 +130,14 @@
       "Adopted",
       "Adopted",
       "Adopted",
-      "BehindIgnored",
+      "BehindAccepted",
       "BehindIgnored",
       "BehindIgnored"
     ],
     "final": {
       "running": true,
-      "position_ms": 54500
-    }
+      "position_ms": 54000
+    },
+    "note": "M2 S03: the buffering stall's behind figure at 53 s (outside the start margin) is accepted as a backward seek instead of ignored; the repeated stall samples after it are still ignored."
   }
 }
