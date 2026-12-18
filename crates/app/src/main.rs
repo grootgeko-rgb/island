@@ -367,6 +367,28 @@ struct LyricDemo {
     fill: f32,
 }
 
+/// The demo band lyric as a timed document, so `--demo --fullscreen-preview`
+/// has the same words to animate that the band shows. Two lines alternate
+/// every six seconds (the band's fill loop) across the demo track's length.
+/// Test-only infrastructure: live playback still uses `lyrics` below.
+fn demo_lyrics() -> island_core::lrc::Lyrics {
+    const LINES: [&str; 2] = [
+        "and the needle drops on a quiet room",
+        "we let the evening say the rest",
+    ];
+    let mut lrc = String::new();
+    for i in 0..36usize {
+        let at = i * 6;
+        lrc.push_str(&format!(
+            "[{:02}:{:02}.00]{}\n",
+            at / 60,
+            at % 60,
+            LINES[i % 2]
+        ));
+    }
+    island_core::lrc::Lyrics::parse_lrc(&lrc).expect("demo lyric is valid LRC")
+}
+
 /// Everything needed to draw one frame, decoupled from `App` so the complete
 /// composition can be exercised headlessly in tests.
 struct Scene<'a> {
@@ -640,7 +662,10 @@ impl App {
                     next: "we let the evening say the rest".to_string(),
                     fill: 0.0,
                 }),
-                lyrics: None,
+                // In demo mode the band loops `lyric`, but fullscreen reads
+                // `lyrics`: give it the same words as a timed document so the
+                // motion surface is exercised without a player.
+                lyrics: opts.demo.then(demo_lyrics),
                 lyrics_key: String::new(),
                 lyrics_pending: String::new(),
                 lyrics_generation: 0,
