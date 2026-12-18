@@ -241,6 +241,39 @@ fn present_interval(expand: f32) -> u32 {
     }
 }
 
+/// Which one-shot timer a frame arms, in ms, or `None` when nothing is left to
+/// draw. Kept out of `frame()` so every cadence rule is testable without a
+/// window.
+///
+/// Fullscreen is a motion surface: while it presents it stays at 60 Hz even
+/// when the camera has settled, because the word reveal and the trail are
+/// continuous. Reduced motion cuts the camera travel, so the only motion left
+/// is the 340 ms word cross-fade (`in_flight`): pay for 60 Hz during it, then
+/// fall back to the band's tick. The band itself is unchanged.
+fn tick_ms(
+    fullscreen: bool,
+    presenting: bool,
+    in_flight: bool,
+    moving: bool,
+    reduced: bool,
+    expand: f32,
+) -> Option<u32> {
+    if moving {
+        return Some(FRAME_MS);
+    }
+    if !presenting {
+        return None;
+    }
+    if !fullscreen {
+        return Some(present_interval(expand));
+    }
+    if reduced && !in_flight {
+        Some(PRESENT_LYRICS_MS)
+    } else {
+        Some(FRAME_MS)
+    }
+}
+
 /// Stand-in for a real spectrum analyser: three bars drifting at different
 /// rates while playing, flat when not. Honest about what it is — the artwork
 /// slot and the lyric line are the things worth attention.
@@ -300,6 +333,31 @@ fn lyric_at(lyrics: &island_core::lrc::Lyrics, at_ms: u64) -> Option<LyricLine> 
         // the estimate across the line, so the band is never a still colour.
         fill: lyrics.fill(index, at_ms),
     })
+}
+
+/// The M3 `[trace] lyric` gate, shared by the band and the fullscreen surface:
+/// one line per selection change, then a 250 ms heartbeat while it stays put.
+#[derive(Default)]
+struct LyricTrace {
+    last: Option<(usize, usize)>,
+    last_ms: u64,
+}
+
+impl LyricTrace {
+    /// Whether this reading should be traced, remembering it when it is.
+    fn due(&mut self, sel: usize, drawn: usize, t: u64) -> bool {
+        if self.last != Some((sel, drawn)) || t.saturating_sub(self.last_ms) >= 250 {
+            self.last = Some((sel, drawn));
+            self.last_ms = t;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn reset(&mut self) {
+        self.last = None;
+    }
 }
 
 /// Placeholder lyric pair until the Spotify + LRCLIB pipeline exists.
@@ -481,9 +539,9 @@ struct App {
     track_offset_key: String,
     /// Last lyric line traced as `(selected, drawn)`, and when, so the 20 Hz
     /// band does not flood the trace: a line change is logged at once and a
-    /// steady reading every 250 ms.
-    lyric_trace: Option<(usize, usize)>,
-    lyric_trace_ms: u64,
+    /// steady reading every 250 ms. Shared with the fullscreen surface, which
+    /// never paints at the same time as the band.
+    lyric_trace: LyricTrace,
     /// Which script the lyrics should be in when the source has both.
     script: lyrics::Script,
     /// Should the island be on screen at all.
@@ -598,8 +656,7 @@ impl App {
                 lyric_offset: opts.lyric_offset,
                 track_offset: 0.0,
                 track_offset_key: String::new(),
-                lyric_trace: None,
-                lyric_trace_ms: 0,
+                lyric_trace: LyricTrace::default(),
                 script: opts.script,
                 want_visible: true,
                 hide_not_before: t_start + Duration::from_millis(STARTUP_MS as u64),
@@ -741,27 +798,18 @@ impl App {
             if std::env::var_os("ISLAND_TRACE").is_some() {
                 let drawn = sel;
                 let t = self.t_start.elapsed().as_millis() as u64;
-                if self.lyric_trace != Some((sel, drawn))
-                    || t.saturating_sub(self.lyric_trace_ms) >= 250
-                {
-                    self.lyric_trace = Some((sel, drawn));
-                    self.lyric_trace_ms = t;
+                if self.lyric_trace.due(sel, drawn, t) {
                     let text: String = lyric_text
                         .as_deref()
                         .unwrap_or("")
                         .chars()
                         .take(40)
                         .collect();
-                    trace(&format!(
-                        "lyric t={t} raw={position_ms:.0} g={:.0} r={:.0} eff={at_ms} sel={sel} drawn={drawn} fill={fill:.3} next={} text={text:?}",
-                        self.lyric_offset,
-                        self.track_offset,
-                        next.map_or_else(|| "-".to_string(), |i| i.to_string()),
-                    ));
+                    self.trace_lyric(t, position_ms, at_ms, sel, drawn, fill, next, &text);
                 }
             }
         } else {
-            self.lyric_trace = None;
+            self.lyric_trace.reset();
         }
 
         let scene = Scene {
@@ -848,16 +896,21 @@ impl App {
         if self.fullscreen {
             if moving || !self.painted || self.dirty || self.presenting() {
                 self.dirty = false;
-                let travelling = self.paint_full(now);
+                let paint_start = Instant::now();
+                let in_flight = self.paint_full(now);
+                self.full.record_frame(paint_start.elapsed());
                 self.painted = true;
-                // A frozen clock freezes the camera mid-travel too: do not spin
+                // A frozen clock freezes the motion mid-flight too: do not spin
                 // at 60 Hz repainting the same paused frame.
-                if moving || (travelling && self.presenting()) {
-                    self.arm_anim();
-                } else if self.presenting() {
-                    // Settled: keep the band's slow tick so a line change is
-                    // still picked up within 50 ms.
-                    unsafe { SetTimer(self.hwnd_island, TIMER_ANIM, PRESENT_LYRICS_MS, None) };
+                if let Some(ms) = tick_ms(
+                    true,
+                    self.presenting(),
+                    in_flight,
+                    moving,
+                    self.full_reduced,
+                    1.0,
+                ) {
+                    unsafe { SetTimer(self.hwnd_island, TIMER_ANIM, ms, None) };
                 }
             }
             return;
@@ -894,12 +947,18 @@ impl App {
         }
 
         self.on_settled();
-        if self.presenting() {
+        if let Some(ms) = tick_ms(
+            false,
+            self.presenting(),
+            false,
+            false,
+            false,
+            self.expand.value,
+        ) {
             trace(&format!(
                 "repaint at {} ms",
                 self.t_start.elapsed().as_millis()
             ));
-            let ms = present_interval(self.expand.value);
             unsafe { SetTimer(self.hwnd_island, TIMER_ANIM, ms, None) };
         }
     }
@@ -1576,17 +1635,70 @@ impl App {
     }
 
     /// One fullscreen frame, driven by the same clock and offsets as the band.
-    /// Returns whether the camera is still travelling.
+    /// Returns whether any motion (camera travel or word cross-fade) is still
+    /// in flight.
     fn paint_full(&mut self, now: Instant) -> bool {
-        let at_ms = (self.position_ms(now) + self.lyric_offset + self.track_offset).max(0.0) as u64;
+        let position_ms = self.position_ms(now);
+        let at_ms = (position_ms + self.lyric_offset + self.track_offset).max(0.0) as u64;
         let title = self.snap.track.as_ref().map_or("", |t| t.title.as_str());
+
+        // The M3 lyric trace used to die at the band: frame() returns before
+        // the band's paint. Same gate and same format here, so fullscreen
+        // motion is observable under ISLAND_TRACE=1 too.
+        let view = self.lyrics.as_ref().and_then(|l| lyric_at(l, at_ms));
+        if let Some(view) = view {
+            if std::env::var_os("ISLAND_TRACE").is_some() {
+                let t = self.t_start.elapsed().as_millis() as u64;
+                if self.lyric_trace.due(view.index, view.index, t) {
+                    let text: String = self.lyrics.as_ref().map_or_else(String::new, |l| {
+                        l.lines[view.index].text.chars().take(40).collect()
+                    });
+                    self.trace_lyric(
+                        t,
+                        position_ms,
+                        at_ms,
+                        view.index,
+                        view.index,
+                        view.fill,
+                        view.next,
+                        &text,
+                    );
+                }
+            }
+        } else {
+            self.lyric_trace.reset();
+        }
+
         self.full.paint(
             self.hwnd_full,
             self.lyrics.as_ref(),
+            self.lyrics_generation,
             at_ms,
             self.full_reduced,
             title,
         )
+    }
+
+    /// One `[trace] lyric` line, the M3 format byte for byte. The gate lives in
+    /// `LyricTrace`, so the band and the fullscreen surface behave the same.
+    #[allow(clippy::too_many_arguments)]
+    fn trace_lyric(
+        &self,
+        t: u64,
+        position_ms: f64,
+        at_ms: u64,
+        sel: usize,
+        drawn: usize,
+        fill: f32,
+        next: Option<usize>,
+        text: &str,
+    ) {
+        trace(&format!(
+            "lyric t={t} raw={position_ms:.0} g={:.0} r={:.0} eff={at_ms} sel={sel} drawn={drawn} fill={fill:.3} next={} text={text:?}",
+            self.lyric_offset,
+            self.track_offset,
+            next.map_or_else(|| "-".to_string(), |i| i.to_string()),
+        ));
     }
 
     /// The window's DPI changed — it moved to a display with a different scale,
@@ -3165,6 +3277,53 @@ mod tests {
             present_interval(1.0) * 2 <= present_interval(0.0),
             "the open card must present at least twice as often"
         );
+    }
+
+    /// Fullscreen is a motion surface: it keeps the 60 Hz tick while it
+    /// presents, whatever the camera has settled to. Reduced motion is the one
+    /// exception, and only once its word cross-fade is over.
+    #[test]
+    fn fullscreen_presents_at_60_hz_until_reduced_motion_settles() {
+        // Playing with the camera settled: still 60 Hz.
+        assert_eq!(
+            tick_ms(true, true, false, false, false, 1.0),
+            Some(FRAME_MS)
+        );
+        // Travelling: 60 Hz.
+        assert_eq!(tick_ms(true, true, true, false, false, 1.0), Some(FRAME_MS));
+        // Reduced motion, cross-fade in flight: 60 Hz.
+        assert_eq!(tick_ms(true, true, true, false, true, 1.0), Some(FRAME_MS));
+        // Reduced motion, settled: the band's tick.
+        assert_eq!(
+            tick_ms(true, true, false, false, true, 1.0),
+            Some(PRESENT_LYRICS_MS)
+        );
+        // The band is untouched.
+        assert_eq!(
+            tick_ms(false, true, false, false, false, 1.0),
+            Some(PRESENT_LYRICS_MS)
+        );
+        assert_eq!(
+            tick_ms(false, true, false, false, false, 0.0),
+            Some(PRESENT_MS)
+        );
+        // Nothing presenting and nothing morphing: no timer at all.
+        assert_eq!(tick_ms(true, false, false, false, false, 1.0), None);
+        // A window morph always wins.
+        assert_eq!(tick_ms(true, false, false, true, true, 1.0), Some(FRAME_MS));
+    }
+
+    /// The M3 trace gate: a change is logged at once, a steady reading every
+    /// 250 ms, and a change is never held back by the heartbeat.
+    #[test]
+    fn the_lyric_trace_fires_on_change_then_heartbeats() {
+        let mut gate = LyricTrace::default();
+        assert!(gate.due(3, 3, 1_000));
+        assert!(!gate.due(3, 3, 1_100));
+        assert!(gate.due(3, 3, 1_250));
+        assert!(gate.due(4, 4, 1_300), "a line change is never held back");
+        gate.reset();
+        assert!(gate.due(4, 4, 1_310), "a reset forgets the last reading");
     }
 
     #[test]

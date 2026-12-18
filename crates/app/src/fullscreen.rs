@@ -18,6 +18,7 @@ use island_core::lrc::Lyrics;
 use island_core::motion;
 use std::ffi::c_void;
 use std::ptr;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{COLORREF, HWND, RECT, SIZE};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -68,6 +69,104 @@ struct FontSlot {
     handle: HFONT,
 }
 
+/// The motion model for the current lyric document, rebuilt only when the
+/// document identity changes.
+///
+/// `key` is the app's lyrics generation: it moves when a query is issued for a
+/// new track (and on a forced refresh), which is exactly when `App::lyrics` is
+/// replaced. A pointer would not do: `App::lyrics` is an `Option<Lyrics>` field
+/// living at one address for the whole process, so `&Lyrics` can be identical
+/// across a track change. Sidecar lyrics never change, so a key that stays put
+/// for them is correct.
+#[derive(Default)]
+struct TrackCache {
+    key: Option<u64>,
+    track: motion::Track,
+    /// How many times the plane was built. A dev counter, not state; the unit
+    /// test uses it to prove the cache really hits.
+    builds: u32,
+}
+
+impl TrackCache {
+    fn ensure(&mut self, key: u64, lyrics: &Lyrics) {
+        if self.key == Some(key) {
+            return;
+        }
+        self.key = Some(key);
+        self.track = motion::Track::from_lyrics(lyrics);
+        self.builds += 1;
+        if std::env::var_os("ISLAND_TRACE").is_some() {
+            crate::trace(&format!(
+                "fullscreen track key={key} units={} word_timed={}",
+                self.track.len(),
+                self.track.is_word_timed()
+            ));
+        }
+    }
+}
+
+/// Samples kept for the fullscreen frame-time trace.
+const FRAME_SAMPLES: usize = 120;
+
+/// Frame times of the last window, plus the process counters at its start.
+/// A fixed array: recording a frame never allocates.
+struct FrameRing {
+    ms: [f32; FRAME_SAMPLES],
+    next: usize,
+    window: Option<(Instant, u64)>,
+}
+
+impl FrameRing {
+    fn new() -> Self {
+        Self {
+            ms: [0.0; FRAME_SAMPLES],
+            next: 0,
+            window: None,
+        }
+    }
+
+    /// Record one painted frame. Every `FRAME_SAMPLES` frames, narrate the
+    /// window: median and p99 frame time, CPU share and working set.
+    fn record(&mut self, elapsed: Duration) {
+        let now = Instant::now();
+        let cpu = crate::process_cpu_100ns();
+        let (start, cpu_start) = *self.window.get_or_insert((now, cpu));
+        self.ms[self.next] = elapsed.as_secs_f32() * 1000.0;
+        self.next = (self.next + 1) % FRAME_SAMPLES;
+        if self.next != 0 {
+            return;
+        }
+        if std::env::var_os("ISLAND_TRACE").is_some() {
+            // Sorting a copy keeps the ring intact and stays on the stack.
+            let mut sorted = self.ms;
+            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let wall = now.duration_since(start).as_secs_f64().max(1e-9);
+            let cpu_pct = cpu.saturating_sub(cpu_start) as f64 / (wall * 1e7) * 100.0;
+            let ws_mb = crate::process_memory().0 as f64 / 1_048_576.0;
+            crate::trace(&format!(
+                "fullscreen frame p50={:.2} p99={:.2} cpu={:.1} ws={:.1}",
+                percentile(&sorted, 0.50),
+                percentile(&sorted, 0.99),
+                cpu_pct,
+                ws_mb
+            ));
+        }
+        self.window = Some((now, cpu));
+    }
+}
+
+/// Linear-interpolated percentile of a sorted sample.
+fn percentile(sorted: &[f32; FRAME_SAMPLES], p: f64) -> f32 {
+    let rank = p * (sorted.len() - 1) as f64;
+    let lo = rank.floor() as usize;
+    let hi = rank.ceil() as usize;
+    if lo == hi {
+        sorted[lo]
+    } else {
+        sorted[lo] + (sorted[hi] - sorted[lo]) * (rank - lo as f64) as f32
+    }
+}
+
 /// Owns the fullscreen back buffer and the GDI objects reused every frame.
 pub struct Fullscreen {
     dc: HDC,
@@ -79,6 +178,10 @@ pub struct Fullscreen {
     /// Trail pens, brightest first.
     pens: Vec<HPEN>,
     bg: HBRUSH,
+    /// The plane for the current lyric document, reused across frames.
+    track: TrackCache,
+    /// The last 120 frame times, for the trace line.
+    frames: FrameRing,
 }
 
 impl Fullscreen {
@@ -104,6 +207,8 @@ impl Fullscreen {
                 font: None,
                 pens,
                 bg,
+                track: TrackCache::default(),
+                frames: FrameRing::new(),
             }
         }
     }
@@ -300,12 +405,15 @@ impl Fullscreen {
         self.size = (0, 0);
     }
 
-    /// Paint one frame. Returns whether the camera is still travelling, so the
-    /// caller can keep the frame timer fast until it settles.
+    /// Paint one frame. Returns whether any motion is still in flight (camera
+    /// travel or word cross-fade), so the caller can keep the frame timer fast
+    /// until it settles.
+    #[allow(clippy::too_many_arguments)]
     pub fn paint(
         &mut self,
         hwnd: HWND,
         lyrics: Option<&Lyrics>,
+        lyrics_key: u64,
         at_ms: u64,
         reduced: bool,
         title: &str,
@@ -330,16 +438,21 @@ impl Fullscreen {
 
         let (cx, cy) = (w as f32 * 0.5, h as f32 * 0.5);
         let mut travelling = false;
+        let mut crossfading = false;
         let mut message = None;
 
         if let Some(lyrics) = lyrics {
             if !lyrics.is_synced() {
                 message = Some("No timed lyrics for this track");
             } else {
-                let track = motion::Track::from_lyrics(lyrics);
-                if track.is_empty() {
+                self.track.ensure(lyrics_key, lyrics);
+                if self.track.track.is_empty() {
                     message = Some("No lyrics for this track");
                 } else {
+                    // The draw helpers take &mut self, so the cached plane is
+                    // moved out for the pass and put back after: a move, not an
+                    // allocation.
+                    let track = std::mem::take(&mut self.track.track);
                     // Before the first line starts, hold on it dimly rather than
                     // showing an empty screen through the intro.
                     let (index, age, started) = match track.active(at_ms) {
@@ -351,6 +464,10 @@ impl Fullscreen {
                     // "this is the next line".
                     let cam = motion::camera(index, if reduced { motion::TRAVEL_MS } else { age });
                     travelling = cam.settled < 1.0;
+                    // The cross-fade runs on `age` even when reduced motion has
+                    // pinned the camera: that reveal is the motion the timer
+                    // must stay fast for.
+                    crossfading = started && age < motion::TRAVEL_MS;
 
                     let base = (h as f32 * 0.16).clamp(40.0, 320.0);
                     // Depth: the neighbours on either side, faint.
@@ -389,6 +506,7 @@ impl Fullscreen {
                         w,
                         reveal.max(0.02),
                     );
+                    self.track.track = track;
                 }
             }
         } else {
@@ -424,7 +542,12 @@ impl Fullscreen {
             // default paint handler does not run for nothing.
             ValidateRect(hwnd, ptr::null());
         }
-        travelling
+        travelling || crossfading
+    }
+
+    /// Record one painted frame for the `[trace] fullscreen frame` line.
+    pub fn record_frame(&mut self, elapsed: Duration) {
+        self.frames.record(elapsed);
     }
 }
 
@@ -447,5 +570,42 @@ impl Drop for Fullscreen {
             }
             DeleteDC(self.dc);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn doc(lines: &str) -> Lyrics {
+        Lyrics::parse_lrc(lines).expect("timed lyrics")
+    }
+
+    /// The acceptance for the cache: the plane is built on the first frame of
+    /// a document and then reused, and a new document identity rebuilds it.
+    #[test]
+    fn the_plane_is_rebuilt_only_when_the_document_identity_changes() {
+        let mut cache = TrackCache::default();
+        let a = doc("[00:01.00]one two\n[00:03.00]three\n");
+        cache.ensure(7, &a);
+        assert_eq!(cache.builds, 1);
+        assert_eq!(cache.track.len(), 2);
+        cache.ensure(7, &a);
+        assert_eq!(cache.builds, 1, "the same key must hit the cache");
+        let b = doc("[00:05.00]other\n");
+        cache.ensure(8, &b);
+        assert_eq!(cache.builds, 2, "a new key is a new document");
+        assert_eq!(cache.track.len(), 1);
+    }
+
+    #[test]
+    fn frame_percentiles_are_linear_interpolated() {
+        let mut samples = [0.0f32; FRAME_SAMPLES];
+        for (i, v) in samples.iter_mut().enumerate() {
+            *v = i as f32;
+        }
+        assert!((percentile(&samples, 0.50) - 59.5).abs() < 1e-3);
+        assert!((percentile(&samples, 0.99) - 117.81).abs() < 1e-3);
+        assert_eq!(percentile(&samples, 1.0), 119.0);
     }
 }
