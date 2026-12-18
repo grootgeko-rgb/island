@@ -155,6 +155,13 @@ impl FrameRing {
     }
 }
 
+/// Whether the word cross-fade is still running: the selected unit's reveal
+/// has not finished its ease window. The camera's own travel is read off
+/// `Camera::settled`, which the lookahead may keep below 1 for longer.
+fn crossfade(started: bool, age_ms: u64, ease_ms: f32) -> bool {
+    started && (age_ms as f32) < ease_ms
+}
+
 /// Linear-interpolated percentile of a sorted sample.
 fn percentile(sorted: &[f32; FRAME_SAMPLES], p: f64) -> f32 {
     let rank = p * (sorted.len() - 1) as f64;
@@ -457,17 +464,21 @@ impl Fullscreen {
                     // showing an empty screen through the intro.
                     let (index, age, started) = match track.active(at_ms) {
                         Some(active) => (active.index, active.age_ms, true),
-                        None => (0, motion::TRAVEL_MS, false),
+                        None => (0, 0, false),
                     };
+                    // The active unit's own ease: short words snap, long lines
+                    // glide. The camera leads it on word timing; the reveal
+                    // does not.
+                    let ease = track.ease_ms_for_active(at_ms);
                     // Reduced motion keeps the word fade but cuts the camera
                     // travel: a cross-fade is the least motion that still says
                     // "this is the next line".
-                    let cam = motion::camera(index, if reduced { motion::TRAVEL_MS } else { age });
+                    let cam = track.camera_at(at_ms, reduced);
                     travelling = cam.settled < 1.0;
                     // The cross-fade runs on `age` even when reduced motion has
                     // pinned the camera: that reveal is the motion the timer
                     // must stay fast for.
-                    crossfading = started && age < motion::TRAVEL_MS;
+                    crossfading = crossfade(started, age, ease);
 
                     let base = (h as f32 * 0.16).clamp(40.0, 320.0);
                     // Depth: the neighbours on either side, faint.
@@ -494,7 +505,11 @@ impl Fullscreen {
                     if travelling && !reduced && index > 0 {
                         self.trail(index, cam, cx, cy);
                     }
-                    let reveal = if started { motion::reveal(age) } else { 0.22 };
+                    let reveal = if started {
+                        motion::reveal(age, ease)
+                    } else {
+                        0.22
+                    };
                     self.draw_unit(
                         &track,
                         lyrics,
@@ -607,5 +622,15 @@ mod tests {
         assert!((percentile(&samples, 0.50) - 59.5).abs() < 1e-3);
         assert!((percentile(&samples, 0.99) - 117.81).abs() < 1e-3);
         assert_eq!(percentile(&samples, 1.0), 119.0);
+    }
+
+    /// The in-flight predicate: the cross-fade lasts exactly the active
+    /// unit's ease, and nothing is in flight before the first unit starts.
+    #[test]
+    fn the_cross_fade_follows_the_active_ease() {
+        assert!(!crossfade(false, 0, 100.0), "nothing started yet");
+        assert!(crossfade(true, 0, 100.0));
+        assert!(crossfade(true, 99, 100.0));
+        assert!(!crossfade(true, 100, 100.0), "the reveal is complete");
     }
 }
