@@ -452,6 +452,11 @@ struct App {
     track_offset: f64,
     /// Identity of the recording `track_offset` belongs to.
     track_offset_key: String,
+    /// Last lyric line traced as `(selected, drawn)`, and when, so the 20 Hz
+    /// band does not flood the trace: a line change is logged at once and a
+    /// steady reading every 250 ms.
+    lyric_trace: Option<(usize, usize)>,
+    lyric_trace_ms: u64,
     /// Which script the lyrics should be in when the source has both.
     script: lyrics::Script,
     /// Should the island be on screen at all.
@@ -562,6 +567,8 @@ impl App {
                 lyric_offset: opts.lyric_offset,
                 track_offset: 0.0,
                 track_offset_key: String::new(),
+                lyric_trace: None,
+                lyric_trace_ms: 0,
                 script: opts.script,
                 want_visible: true,
                 hide_not_before: t_start + Duration::from_millis(STARTUP_MS as u64),
@@ -668,6 +675,7 @@ impl App {
         // about the track while the words land on the beat they are sung to.
         let at_ms = (position_ms + self.lyric_offset + self.track_offset).max(0.0) as u64;
         let (lyric_text, lyric_next, lyric_fill);
+        let mut lyric_sel = None;
         if let Some(demo) = self.lyric.as_mut() {
             let t = self.t_start.elapsed().as_secs_f32();
             demo.fill = (t % 6.0) / 6.0;
@@ -684,6 +692,7 @@ impl App {
                     lyric_text = Some(l.lines[view.index].text.clone());
                     lyric_next = view.next.map(|j| l.lines[j].text.clone());
                     lyric_fill = view.fill;
+                    lyric_sel = Some((view.index, view.next, view.fill));
                 }
                 None => {
                     lyric_text = None;
@@ -691,6 +700,37 @@ impl App {
                     lyric_fill = 0.0;
                 }
             }
+        }
+        // One line per lyric-line change, plus a 250 ms heartbeat: the band
+        // repaints at 20 Hz, so a per-frame line would bury every other trace.
+        // `drawn` is the index the active text was taken from - today always
+        // `sel` - kept as its own value so a renderer that swaps lines shows up
+        // here as `drawn != sel`. `raw` is the clock estimate before offsets.
+        if let Some((sel, next, fill)) = lyric_sel {
+            if std::env::var_os("ISLAND_TRACE").is_some() {
+                let drawn = sel;
+                let t = self.t_start.elapsed().as_millis() as u64;
+                if self.lyric_trace != Some((sel, drawn))
+                    || t.saturating_sub(self.lyric_trace_ms) >= 250
+                {
+                    self.lyric_trace = Some((sel, drawn));
+                    self.lyric_trace_ms = t;
+                    let text: String = lyric_text
+                        .as_deref()
+                        .unwrap_or("")
+                        .chars()
+                        .take(40)
+                        .collect();
+                    trace(&format!(
+                        "lyric t={t} raw={position_ms:.0} g={:.0} r={:.0} eff={at_ms} sel={sel} drawn={drawn} fill={fill:.3} next={} text={text:?}",
+                        self.lyric_offset,
+                        self.track_offset,
+                        next.map_or_else(|| "-".to_string(), |i| i.to_string()),
+                    ));
+                }
+            }
+        } else {
+            self.lyric_trace = None;
         }
 
         let scene = Scene {
