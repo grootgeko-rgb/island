@@ -276,8 +276,8 @@ fn lyric_at(lyrics: &island_core::lrc::Lyrics, at_ms: u64) -> Option<LyricLine> 
     Some(LyricLine {
         index,
         next: lyrics.next_index(index),
-        // Only genuine word timings sweep within a line; line-level lyrics
-        // highlight whole lines instead of estimating which word is sung.
+        // Word timings sweep to the sung word; line-only documents fall back to
+        // the estimate across the line, so the band is never a still colour.
         fill: lyrics.fill(index, at_ms),
     })
 }
@@ -1366,6 +1366,13 @@ impl App {
         };
 
         self.last_seek = Instant::now();
+        // Registered *before* the command: the player can publish its old
+        // position the moment it accepts the seek, and a poll that runs while
+        // the command is in flight would otherwise be judged against a guard
+        // that does not exist yet. The anchor stays on the completed instant
+        // below, because the player only began moving then.
+        let running = self.clock.is_running();
+        self.clock.expect_seek(ms, Instant::now());
         let completed_at = self
             .playback_log
             .transport(&mut self.source, Command::Seek(ms));
@@ -1373,7 +1380,6 @@ impl App {
         // lyric line must land on the new position without waiting a poll. The
         // clock keeps whatever running state it had — a seek on a paused player
         // must not start the bar drifting away from the point that was clicked.
-        let running = self.clock.is_running();
         self.clock.jump(ms, completed_at, running);
         self.snap.position_ms = ms;
         // Painting follows the springs. Nothing is moving when the card is open
@@ -2692,9 +2698,11 @@ mod tests {
             at.next.map(|i| lyrics.lines[i].text.as_str()),
             Some("three")
         );
-        assert_eq!(
-            at.fill, 1.0,
-            "line-level lyrics highlight the whole line: there are no word timings to sweep"
+        // "two" runs 10s → 20s, so 11.5s is 1.5s into a 10s line.
+        assert!(
+            (at.fill - 1_500.0 / 10_000.0).abs() < 1e-3,
+            "line-only lyrics sweep the line, got {}",
+            at.fill
         );
 
         // Genuine word timings do sweep, and only up to the word being sung.

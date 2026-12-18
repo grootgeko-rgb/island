@@ -239,14 +239,20 @@ impl Lyrics {
 
     /// What to paint for the active line at `pos_ms`.
     ///
-    /// Only genuine word timestamps produce a partial sweep. With line-level
-    /// timings the whole line is highlighted, because a partial fill there is
-    /// an estimate dressed up as karaoke - the exact complaint this exists to
-    /// stop.
+    /// Genuine word timestamps win: they sweep to the word being sung, which is
+    /// the only fill that can be right on purpose. Without them the line-level
+    /// estimate sweeps the line from its timestamp to the next one - it is
+    /// approximate, but it is what the band had before M1.5 and a still line is
+    /// not a lyric line. It is only ever shown for `LineSync`/`Estimated`, never
+    /// announced as word timing.
+    ///
+    /// Never `1.0` for a line that is merely active: painting the whole line the
+    /// moment it starts is the "blue colour is just applied" regression, and it
+    /// also threw away the sweep for every line-only document.
     pub fn fill(&self, idx: usize, pos_ms: u64) -> f32 {
         match self.timing {
             TimingQuality::WordSync => self.word_fill(idx, pos_ms).unwrap_or(1.0),
-            TimingQuality::LineSync | TimingQuality::Estimated => 1.0,
+            TimingQuality::LineSync | TimingQuality::Estimated => self.progress(idx, pos_ms),
             TimingQuality::Plain => 0.0,
         }
     }
@@ -375,14 +381,18 @@ mod tests {
         assert!((l.progress(0, 60_000) - 1.0).abs() < 1e-6);
     }
 
-    /// The policy that stops estimated highlighting from masquerading as word
-    /// synchronization: line timings highlight the whole line, never a partial
-    /// sweep.
+    /// The sweep for line-only lyrics is the *estimated* one: it advances across
+    /// the line from its timestamp to the next one instead of jumping to a full
+    /// fill the moment the line starts. Word timings are preferred where they
+    /// exist; see `word_timings_fill_only_up_to_the_sung_word`.
     #[test]
-    fn line_timings_highlight_the_whole_line_and_never_guess_words() {
+    fn line_timings_sweep_the_line_instead_of_highlighting_it_at_once() {
         let l = Lyrics::parse_lrc(SAMPLE).unwrap();
-        assert_eq!(l.fill(0, 12_400), 1.0);
-        assert_eq!(l.fill(0, 15_200), 1.0);
+        // 12.400s → 18.000s is a 5.6s line.
+        assert_eq!(l.fill(0, 12_400), 0.0, "an active line starts unfilled");
+        assert!((l.fill(0, 15_200) - 0.5).abs() < 1e-4);
+        assert_eq!(l.fill(0, 18_000), 1.0, "the next line's timestamp ends it");
+        assert_eq!(l.fill(0, 60_000), 1.0);
         assert_eq!(l.word_fill(0, 15_200), None, "no word timings to sweep");
     }
 
@@ -450,6 +460,22 @@ mod tests {
         let l = Lyrics::parse_lrc(raw).unwrap();
         assert_eq!(l.lines[0].at_ms, 7_250);
         assert_eq!(l.lines[1].at_ms, 68_000);
+    }
+
+    /// Providers do publish `[03:08.32] ` as the last line of a document. A
+    /// blank line that survives is an active lyric line with nothing in it, and
+    /// it pushes the line actually being sung into the "next" row.
+    #[test]
+    fn a_timestamped_blank_line_is_not_a_lyric_line() {
+        let raw = "[00:01.00]a\n[03:08.32] \n[00:05.00]b\n";
+        let l = Lyrics::parse_lrc(raw).unwrap();
+        assert_eq!(
+            l.len(),
+            2,
+            "the whitespace-only line was kept: {:?}",
+            l.lines
+        );
+        assert_eq!(l.lines[1].text, "b");
     }
 
     #[test]

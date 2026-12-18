@@ -14,12 +14,14 @@
 
 use crate::art;
 use crate::record::{self, Command, Observation};
-use island_core::playback::{Artwork, PlaybackSource, PlaybackState, Snapshot, Track};
+use island_core::playback::{Artwork, PlaybackSource, PlaybackState, SessionId, Snapshot, Track};
 use std::ptr;
 
+use windows::Foundation::DateTime;
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession, GlobalSystemMediaTransportControlsSessionManager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus,
+    GlobalSystemMediaTransportControlsSessionTimelineProperties as TimelineProperties,
 };
 
 pub struct SmtcSource {
@@ -206,6 +208,55 @@ fn state_of(status: GlobalSystemMediaTransportControlsSessionPlaybackStatus) -> 
     }
 }
 
+/// Which session a reading came from.
+///
+/// WinRT offers no session identifier on the handle, so this is assembled from
+/// what the handle does expose — and all three are already read for the
+/// reading itself, so naming a session costs no extra round trip into another
+/// process:
+///
+/// * the app it belongs to,
+/// * when the player last published its timeline,
+/// * the recording's own identity (title, artist, album, length).
+///
+/// The published timestamp is the important part for `session`: a reconnect, a
+/// reopened tab or a restarted player all begin with a freshly published
+/// timeline, whereas the same session merely answering again reports the one it
+/// already published. Two sessions that agree on every part are
+/// indistinguishable to SMTC, and to the clock they are the same session.
+///
+/// `attempt` is narrower on purpose. It is the recording alone, so a new track
+/// or the same one started again is a new attempt — but nothing about a restart
+/// that keeps the same names *and* length is visible here, and such a restart
+/// will be judged by position like any other reading.
+fn session_id(app: &str, published_ms: Option<f64>, track: Option<&Track>) -> Option<SessionId> {
+    if app.is_empty() {
+        return None;
+    }
+    let track = track?;
+    Some(SessionId {
+        session: format!("{app}|{}", published_ms.map_or(0.0, |ms| ms.round())),
+        attempt: format!(
+            "{}|{}|{}|{:.0}",
+            track.title, track.artist, track.album, track.duration_ms
+        ),
+    })
+}
+
+/// FILETIME is 100 ns ticks since 1601-01-01; `LastUpdatedTime` hands one out.
+fn unix_ms(time: DateTime) -> f64 {
+    (i128::from(time.UniversalTime) - 116_444_736_000_000_000) as f64 / 10_000.0
+}
+
+/// When the player last published this timeline, in Unix ms. `None` means it
+/// did not say, which the clock treats as uncertain rather than stale.
+fn last_updated(timeline: Option<&TimelineProperties>) -> Option<f64> {
+    timeline
+        .and_then(|t| t.LastUpdatedTime().ok())
+        .filter(|t| t.UniversalTime != 0)
+        .map(unix_ms)
+}
+
 impl SmtcSource {
     pub fn observe(&mut self) -> (Snapshot, Observation) {
         let (snapshot, observation) = self.read(true);
@@ -255,6 +306,10 @@ impl SmtcSource {
             .map(|d| d.Duration as f64 / 10_000.0);
         let position_ms = position.unwrap_or(0.0).max(0.0);
         let end_ms = end.unwrap_or(0.0).max(0.0);
+        // When the player says it published this timeline. This is ordering
+        // evidence, not freshness: an old timestamp does not imply a stale
+        // position, and a new one does not prove playback restarted.
+        let published = last_updated(timeline.as_ref());
 
         let mut fetched = None;
         let (title, artist, album) = match session
@@ -339,13 +394,7 @@ impl SmtcSource {
                     .and_then(|t| t.StartTime().ok())
                     .map_or(f64::NAN, |d| d.Duration as f64 / 10_000.0),
                 end_time_ms: end.unwrap_or(f64::NAN),
-                last_updated_ms: timeline
-                    .as_ref()
-                    .and_then(|t| t.LastUpdatedTime().ok())
-                    .filter(|t| t.UniversalTime != 0)
-                    .map(|t| {
-                        (i128::from(t.UniversalTime) - 116_444_736_000_000_000) as f64 / 10_000.0
-                    }),
+                last_updated_ms: published,
                 playback_rate: info
                     .as_ref()
                     .and_then(|i| i.PlaybackRate().ok())
@@ -356,6 +405,8 @@ impl SmtcSource {
                 album,
             }
         });
+        // Named before `track` and `source` move into the snapshot below.
+        let identity = session_id(&source, published, track.as_ref());
         self.last = Snapshot {
             track,
             state,
@@ -366,6 +417,14 @@ impl SmtcSource {
             // clock and corrects it from each reading (see PositionClock).
             position_streams: false,
             source,
+            // Which session this is, assembled from what was already read for
+            // this poll, so that a player which reconnects on the same
+            // recording is still recognizable as a different session.
+            session: identity,
+            // The only ordering evidence SMTC offers. Read on every poll and
+            // not just while recording: without it the clock cannot tell a
+            // repeated sample from a new one.
+            updated_ms: published,
         };
         (self.last.clone(), observation)
     }

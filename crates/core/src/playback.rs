@@ -101,6 +101,41 @@ pub struct Snapshot {
     pub position_streams: bool,
     /// Human-readable origin, shown in diagnostics ("Spotify.exe").
     pub source: String,
+    /// Identity of the media session this reading came from, if the source can
+    /// name one, and of the playback attempt inside it.
+    ///
+    /// A player that closes and reopens arrives as a *new* session, and the new
+    /// session's timeline has nothing to do with the old one's: its first
+    /// figure must be believed even when it is behind our estimate, and our own
+    /// pending seek must not be held against it. Track metadata cannot establish
+    /// this, because a reconnect can come back on the same recording.
+    ///
+    /// `None` means the source cannot tell, which is not the same as "the same
+    /// session": readings without a session are judged the way they always were.
+    pub session: Option<SessionId>,
+    /// When the player last published this timeline, in Unix milliseconds
+    /// (`TimelineProperties.LastUpdatedTime`).
+    ///
+    /// This is the only ordering evidence a source offers. A repeat or an older
+    /// value carries no new information and must leave the anchor alone; see
+    /// `PositionClock`. `None` when the player did not say, which is uncertain
+    /// rather than stale: such a reading is judged on its position alone.
+    pub updated_ms: Option<f64>,
+}
+
+/// Which media session a reading belongs to, and which playback attempt inside
+/// it.
+///
+/// Two parts because the two answer different questions, and a source may know
+/// one without the other: `session` says whether this is the same player
+/// connection as before, `attempt` whether the player has moved on to a new
+/// timeline within it (a new track, or the same one restarted).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionId {
+    /// Names the connection: an app id plus a stable per-session token.
+    pub session: String,
+    /// Names the playback attempt inside that connection.
+    pub attempt: String,
 }
 
 impl Snapshot {
@@ -176,6 +211,30 @@ impl Snapshot {
 /// Playing reading after a freeze, revives it. A stale figure that stays behind
 /// the frozen bar while the player still says paused is ignored, so the bar
 /// does not creep.
+///
+/// Three bounds keep those heuristics from outliving their evidence:
+///
+/// * **A seek of our own is a pending fact, not a permanent rule.** After a
+///   seek the player answers for a poll or two from the position it held
+///   before, so a behind reading from the same session is our own echo.
+///   That is only true while the seek is pending, in the session that issued
+///   it: the guard expires (`SEEK_ECHO_MS`) and is cleared by a session change,
+///   a track change, and an answer that agrees with the seek. A backward seek
+///   the *listener* makes is then adopted, which is the common case.
+/// * **An older or repeated timeline says nothing.** Within a frame of the same
+///   session, a reading whose published timestamp is not newer than the last
+///   one we accepted carries no new information, so it leaves the anchor
+///   alone → whichever position it repeats, and whatever state it claims.
+///   Status and metadata are still applied: a pause can arrive with a frozen
+///   timestamp, and that is exactly when the pause must be taken.
+/// * **The end of the track is a known position.** The estimate is held at a
+///   positive duration instead of running past it, and only evidence moves it:
+///   a reported wrap, a reading that explicitly agrees with the end, or a
+///   track change.
+///
+/// A timestamp the player did not send, or sent backwards within a frame, is
+/// uncertain: such a reading is judged on its position, as before, rather than
+/// dismissed. A fresh timestamp is *not* proof that playback restarted.
 #[derive(Clone, Debug)]
 pub struct PositionClock {
     /// Position at the last anchor, in ms.
@@ -196,7 +255,55 @@ pub struct PositionClock {
     /// The track the anchor belongs to. A reading naming another one describes
     /// a different timeline, whatever position it reports.
     track: Option<TrackSignature>,
+    /// The media session the anchor belongs to. Owned, so a reconnect can be
+    /// noticed at all. `None` until a source that can name its sessions has
+    /// been seen.
+    session: Option<String>,
+    /// The playback attempt inside that session: a new track, or the same one
+    /// started again.
+    attempt: Option<String>,
+    /// The newest published timestamp accepted for the current timeline. A
+    /// reading that is not newer than this is the same sample again, or an older
+    /// one arriving late, and cannot move the anchor.
+    last_updated_ms: Option<f64>,
+    /// Where our own seek is waiting to be echoed, and the session and track
+    /// that issued it. Until it expires, a behind reading from that session is
+    /// our echo; from anywhere else, it is the listener's seek.
+    seek: Option<PendingSeek>,
 }
+
+/// A seek the island issued, which the player answers for a poll or two with
+/// the position it held beforehand.
+#[derive(Clone, Debug)]
+struct PendingSeek {
+    target_ms: f64,
+    /// When the seek completed. An echo can only arrive after it.
+    at: Instant,
+    /// The session that issued it. Another session's timeline is not ours to
+    /// interpret.
+    session: Option<String>,
+    /// The track it was issued on. A track change retires it, because the new
+    /// track's timeline is its own.
+    track: Option<TrackSignature>,
+}
+
+/// Whether a reading is newer than the timeline already accepted, or the same
+/// sample again. Deliberately two-valued: "uncertain" is treated like newer,
+/// because a source that does not publish a timestamp has not thereby gone
+/// stale, and the clock behaved on position alone before it read timestamps at
+/// all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Timeline {
+    Newer,
+    Repeated,
+}
+
+/// How long our own seek may still be answered by a reading that predates it.
+///
+/// The player is usually one poll late, but a stalled source can be several
+/// polls behind. Two seconds covers the poll we expect and still hands a later
+/// backward seek by the listener back to the position it reports.
+pub const SEEK_ECHO_MS: u64 = 2_000;
 
 /// Which track a reading is for, in the terms a player cannot fake: the names
 /// it shows and the length it declares. Owned, because the clock outlives the
@@ -244,8 +351,19 @@ pub enum Decision {
     BehindIgnored,
     /// Restarted a frozen clock from a behind reading.
     BehindAdopted,
+    /// Adopted a behind reading: a seek the listener made, or our echo
+    /// arriving too late to be one. The clock no longer holds a figure the
+    /// player has abandoned.
+    BehindAccepted,
     /// Adopted a reading that caught up to the estimate.
     Adopted,
+    /// A different media session: the player reconnected, and its first figure
+    /// is the truth about the new timeline whatever it is relative to ours.
+    SessionChanged,
+    /// The same track started again, as the player's own attempt identity says.
+    Restarted,
+    /// Held the bar at the end of the track, where the estimate had reached it.
+    HeldAtEnd,
 }
 
 impl PositionClock {
@@ -258,6 +376,10 @@ impl PositionClock {
             since_freeze: 0,
             anchored: false,
             track: None,
+            session: None,
+            attempt: None,
+            last_updated_ms: None,
+            seek: None,
         }
     }
 
@@ -268,6 +390,14 @@ impl PositionClock {
     }
 
     /// Take a reading and report the decision made by the clock.
+    ///
+    /// Applied in stages, because they rest on different evidence and one must
+    /// never veto another: which *frame* the reading belongs to (session,
+    /// attempt, track), where the *timeline* is within it (published timestamp,
+    /// movement), and what the *status* claims. A pause arrives with a frozen
+    /// timestamp, a new track can arrive with the old metadata, and a returning
+    /// session arrives behind us with a fresh timestamp; judging them together
+    /// is what let each break the others.
     pub fn anchor_explained(&mut self, snap: &Snapshot, read_at: Instant) -> Decision {
         let claims_stopped = matches!(snap.state, PlaybackState::Paused | PlaybackState::Stopped);
         // A reading that names a track other than the one the anchor belongs to
@@ -277,116 +407,364 @@ impl PositionClock {
             .as_ref()
             .filter(|track| !self.is_track(track))
             .map(TrackSignature::of);
+        // Only an identity we can compare against is evidence of a new frame. A
+        // source that cannot name its sessions is judged the way it always was.
+        let session = snap.session.as_ref().map(|id| id.session.as_str());
+        let other_session = session
+            .filter(|session| self.session.as_deref().is_some_and(|mine| mine != *session));
+        // A new attempt of the same session: the player says it has moved on to
+        // a new timeline within this frame. Only recognizable once we know the
+        // frame, so it cannot fire on the first reading.
+        let other_attempt = snap
+            .session
+            .as_ref()
+            .filter(|_| self.session.as_deref() == session)
+            .filter(|id| self.attempt.as_deref().is_some_and(|mine| mine != id.attempt));
 
         // The first reading has nothing to compare against, so there is no
         // movement to infer: adopt its position and believe its status flag.
         // Inferring movement from the initial zero anchor made a player that was
         // already paused at launch look like it was running.
         if !self.anchored {
-            self.restart(snap, read_at, claims_stopped, other_track);
+            self.start(snap, read_at, claims_stopped, other_track);
             return Decision::First;
         }
 
-        // A track change is the same situation, and must be handled before the
-        // comparisons below: the new track starts at 0 ms, which is *behind*
-        // wherever the old one had got to, so the backwards guard read it as a
-        // stale echo of our own position and ignored it for ever. The snapshot
-        // still changed track, so the title and cover updated while the bar
-        // and the mm:ss stayed on the old track. A new track has no history
-        // with the old anchor: adopt the reading whole.
+        // A reconnect is a new frame: the returning player's first figure is
+        // the truth about its timeline, and comparing it with the estimate we
+        // built while it was gone would reject it, often for ever, because
+        // nothing that is gone keeps publishing. The session it returns under
+        // need not have a fresh timestamp to be believed; it only needs to be a
+        // different session.
+        if other_session.is_some() {
+            self.start(snap, read_at, claims_stopped, other_track);
+            return Decision::SessionChanged;
+        }
+
+        // A track change must be handled before the comparisons below: the new
+        // track starts at 0 ms, which is *behind* wherever the old one had got
+        // to, so the backwards guard read it as a stale echo of our own
+        // position and ignored it for ever. The snapshot still changed track,
+        // so the title and cover updated while the bar and the mm:ss stayed on
+        // the old track. A new track has no history with the old anchor.
         if other_track.is_some() {
-            self.restart(snap, read_at, claims_stopped, other_track);
+            self.start(snap, read_at, claims_stopped, other_track);
             return Decision::TrackChanged;
         }
 
-        // Two readings with the same position are a pause. While we are frozen
-        // the comparison has to be against the frozen position rather than the
-        // last reading: a browser can hand out a stale, unchanging figure from
-        // the moment it was reaped, and matching that with itself reads as a
-        // pause for ever, which is exactly how the bar and the lyrics froze.
-        let reference = if self.running {
-            self.previous_ms
-        } else {
-            Some(self.anchor_ms)
-        };
-        // A position that moved since the last reading proves the player is
-        // running, whatever its status flag says.
-        let moved = reference.is_some_and(|prev| (snap.position_ms - prev).abs() >= 1.0);
-        self.previous_ms = Some(snap.position_ms);
-        // A stale figure only counts as a pause once it has repeated: a single
-        // repeat is what every poll looks like the moment a browser stops
-        // republishing. This way a permanently stuck pause is still left
-        // behind instead of holding the bar.
-        let keep_running = !self.running && moved && self.since_freeze < 2;
+        // The same track restarted under a new attempt of the same session: the
+        // player itself says it has moved on to a new timeline, so a near-zero
+        // position is that timeline's start and not an echo of ours. Accepted
+        // only when the reported figure agrees, so a stale reading cannot
+        // announce a restart the player never made.
+        if other_attempt.is_some() && snap.position_ms + 1.0 < self.anchor_ms {
+            let attempt = other_attempt.map(|id| id.attempt.clone());
+            self.attempt = attempt;
+            self.seek = None;
+            self.restart_timeline(snap, read_at, claims_stopped);
+            return Decision::Restarted;
+        }
 
-        if claims_stopped && !moved && !keep_running {
-            // Freeze where the bar is, including the whole seconds it has run
-            // since the anchor: the player's figure never moved, so it is the
-            // one from before the pause and adopting it snaps the bar backwards.
-            // A pause must stop the bar, never rewind it.
-            self.since_freeze = self.since_freeze.saturating_add(1);
-            self.anchor_ms = self.position_ms(read_at);
-            self.anchor_at = read_at;
-            self.running = false;
-            Decision::Paused
-        } else if snap.position_ms + 1.0 < self.position_ms(read_at) {
-            // The player is now looking further back than we are. While the
-            // clock is advancing, that is not evidence about anything: it is
-            // often the figure the player held before a seek we already
-            // performed, and jumping back onto it is how a seek snaps to the
-            // old position a poll later. While the player still claims to be
-            // paused, it is the figure from before the freeze, deliberately
-            // left behind when we stopped; adopting it would make the bar
-            // creep backwards while paused.
-            //
-            // A frozen clock, though, cannot be overtaken: nothing is moving,
-            // so a reading behind it would be ignored for ever. A browser does
-            // not advance its timeline while paused, so when it says it is
-            // playing again its figure is the pre-pause position, slightly
-            // behind the freeze we took from our own interpolation. Adopt it
-            // and run, or the bar stays frozen while the state says Playing.
-            // A repeat-one restart of the *same* track still looks like this
-            // and is left alone: only a different track proves a new timeline.
-            if !self.running && !claims_stopped {
-                self.anchor_ms = snap.position_ms;
-                self.anchor_at = read_at;
-                self.running = true;
-                self.since_freeze = 0;
-                Decision::BehindAdopted
-            } else if claims_stopped {
-                Decision::Held
-            } else {
-                Decision::BehindIgnored
-            }
+        // Where the timeline is: is this newer than what we already accepted?
+        // The clock's own view *after* the reading is taken stands in for "now"
+        // when judging the end of the track, so that nothing read here depends
+        // on how long the caller took to get the reading to us.
+        let now_ms = self.position_ms(read_at);
+        let timeline = self.order(snap);
+
+        // What the status says. It is deliberately judged before whether the
+        // sample is new: a pause or a resume is not a movement of the timeline
+        // and carries no timestamp of its own, so the figure it comes with is
+        // routinely one the player published long before. Requiring new
+        // information would miss exactly the pauses that follow a quiet stretch,
+        // and the two inputs must be processed independently.
+        //
+        // The status is not believed on its own. While running, only a repeat of
+        // the last figure counts as a pause, because a stale Paused reading can
+        // describe a position the bar has already run past. While frozen, a
+        // repeat of the frozen position is what a still reading is: a browser
+        // hands out an unchanging figure from the moment it was reaped, and
+        // matching it with the bar rather than with itself reads as a pause for
+        // ever, which is exactly how the bar and the lyrics froze.
+        //
+        // A first reading has nothing to repeat, and is its own repeat: a player
+        // first seen paused must freeze, not start running.
+        let repeated = if self.running {
+            self.previous_ms
+                .is_none_or(|prev| (snap.position_ms - prev).abs() < 1.0)
         } else {
+            (snap.position_ms - self.anchor_ms).abs() < 1.0
+        };
+        let stopped = claims_stopped && repeated;
+        // The reading is now the last one, whatever is decided about it below.
+        // Set here and nowhere else, so that the next reading is always compared
+        // against the figure the player actually published last, and never
+        // against a position this clock derived from it.
+        self.previous_ms = Some(snap.position_ms);
+        if stopped {
+            self.since_freeze = self.since_freeze.saturating_add(1);
+        }
+
+        // A repeat-one wrap: the same track, reported from its beginning, while
+        // the bar sits at its end. This is the one reading behind the end that
+        // is evidence rather than staleness, so it is judged before the hold.
+        // A player that was merely stale reports a figure near the end, not one
+        // a comfortable distance behind it, and stays held.
+        if Self::length(snap).is_some_and(|duration| {
+            snap.position_ms + 1_000.0 < duration && self.anchor_ms + 1.0 >= duration
+        }) {
             self.anchor_ms = snap.position_ms;
             self.anchor_at = read_at;
-            self.running = true;
+            self.running = !claims_stopped;
+            self.remember(timeline, snap);
+            return Decision::Adopted;
+        }
+
+        // The end of the track, held until evidence says otherwise. Judged
+        // before anything else moves the bar, because a player that has reached
+        // the end is exactly the one that stops publishing new positions.
+        if self.hold_at_end(snap, now_ms) && (stopped || self.held_quietly(snap, timeline))
+        {            self.hold_here(snap, read_at);
+            self.remember(timeline, snap);
+            return Decision::HeldAtEnd;
+        }
+
+        if stopped {
+            // Freeze where the bar is, including the whole seconds it has run
+            // since the anchor: the player's figure never moved, so it is the
+            // one from before the pause and adopting it snaps the bar
+            // backwards. A pause must stop the bar, never rewind it.
+            self.since_freeze = self.since_freeze.saturating_add(1);
+            self.anchor_ms = now_ms;
+            self.anchor_at = read_at;
+            self.running = false;
+            // Recorded even when this reading is a duplicate of the one before:
+            // the status is processed independently of the timestamp, and a
+            // pause can arrive carrying nothing the clock has not already seen.
+            self.remember(Timeline::Newer, snap);
+            return Decision::Paused;
+        }
+
+        // The same sample again, or an older one arriving late. It carries no
+        // new information, so it cannot move the anchor: the clock keeps
+        // running from the timeline it already accepted, and a pending seek
+        // stays pending for the reading that can settle it.
+        if timeline == Timeline::Repeated {
+            return match self.running {
+                false => Decision::Held,
+                true if snap.position_ms + 1.0 < now_ms => Decision::BehindIgnored,
+                true => Decision::Adopted,
+            };
+        }
+
+        // The player claims to be paused, but it moved to a position *behind*
+        // the freeze: it was playing under a wrong flag, and the movement is the
+        // stronger evidence. Run again from where it says it is, because a
+        // frozen bar would now be the one that is wrong. Deliberately not the
+        // ordinary path below: a paused player can publish a position far behind
+        // the freeze (the one from before it stopped), and adopting a behind
+        // figure while the status still says paused is exactly the drift the
+        // freeze exists to prevent. Running from the figure it reported cannot
+        // drift, and a later repeat of that figure cannot move it again.
+        if claims_stopped && snap.position_ms + 1.0 < now_ms {
             self.since_freeze = 0;
+            self.adopt(snap, read_at, true);
+            self.remember(timeline, snap);
             Decision::Adopted
+        } else {
+            self.status_path(snap, read_at, now_ms, timeline)
         }
     }
 
-    /// Start the clock again from this reading, with no history behind it:
-    /// what both a first reading and a different track are. The remembered
-    /// track is replaced only when the reading named one, because a reading
-    /// without a track says nothing about which track is playing.
-    fn restart(
+    /// The rest of the ordinary path: work out where the reading puts the bar.
+    fn status_path(
+        &mut self,
+        snap: &Snapshot,
+        read_at: Instant,
+        now_ms: f64,
+        timeline: Timeline,
+    ) -> Decision {
+        // Our own seek, still pending: the player answers for a poll or two
+        // with the position it held beforehand.
+        if self.echoes_pending_seek(snap, read_at) {
+            self.remember(timeline, snap);
+            return match snap.position_ms + 1.0 < now_ms {
+                true => Decision::BehindIgnored,
+                false => Decision::Adopted,
+            };
+        }
+        // Anything still pending has now been answered by a reading that is not
+        // an echo of it: the player is where this reading says it is.
+        self.seek = None;
+
+        if snap.position_ms + 1.0 < now_ms {
+            // A reading behind us that is not our own echo is the listener's
+            // seek. It wins: the player is the authority on where its own audio
+            // is, and holding a figure it has abandoned leaves the bar stuck
+            // while the sound has moved.
+            let was_running = self.running;
+            self.adopt(snap, read_at, true);
+            self.remember(timeline, snap);
+            return if was_running {
+                Decision::BehindAccepted
+            } else {
+                Decision::BehindAdopted
+            };
+        }
+
+        self.adopt(snap, read_at, true);
+        self.remember(timeline, snap);
+        Decision::Adopted
+    }
+
+    /// Whether a held end can simply stay held: the bar is already at the end
+    /// and this reading does not contradict it.
+    ///
+    /// Only a reading that *moved* back — a repeat-one wrap, handled before this
+    /// — is evidence of something other than the end. A newer position, or one
+    /// that agrees with the end, says the player has caught up rather than that
+    /// it has fallen behind, and a source that publishes no timestamp at all is
+    /// uncertain rather than new.
+    fn held_quietly(&self, snap: &Snapshot, timeline: Timeline) -> bool {
+        let _ = timeline;
+        snap.position_ms + 1.0 >= self.anchor_ms
+    }
+
+    /// Start a new frame from this reading, with no history behind it: what a
+    /// first reading, a different track and a replaced session all are. The
+    /// remembered track is replaced only when the reading named one, because a
+    /// reading without a track says nothing about which track is playing.
+    ///
+    /// The published timestamp is deliberately *not* carried across: it orders
+    /// readings within one timeline, and a reading that opens a frame has
+    /// nothing to be ordered against. Keeping the old frame's timestamp would
+    /// let it veto the new frame's first reading.
+    fn start(
         &mut self,
         snap: &Snapshot,
         read_at: Instant,
         claims_stopped: bool,
         track: Option<TrackSignature>,
     ) {
-        self.anchored = true;
-        self.anchor_ms = snap.position_ms;
-        self.anchor_at = read_at;
-        self.running = !claims_stopped;
-        self.previous_ms = Some(snap.position_ms);
-        self.since_freeze = 0;
+        if let Some(id) = &snap.session {
+            self.session = Some(id.session.clone());
+            self.attempt = Some(id.attempt.clone());
+        }
         if track.is_some() {
             self.track = track;
         }
+        self.restart_timeline(snap, read_at, claims_stopped);
+    }
+
+    /// Adopt a reading whole and run, or stand still, from it. The position and
+    /// the status both come from the reading: a new timeline starts wherever
+    /// the player says it starts, even when that is behind us.
+    fn restart_timeline(&mut self, snap: &Snapshot, read_at: Instant, claims_stopped: bool) {
+        self.anchored = true;
+        self.adopt(snap, read_at, !claims_stopped);
+        self.last_updated_ms = None;
+        self.seek = None;
+        // An old reading that turned out to be a real seek is still only an old
+        // reading, and the player may publish a newer, older-looking figure next
+        // time: that is the listener seeking back again. So the frame learns its
+        // timestamps afresh rather than letting the one it just abandoned veto
+        // them. Duplicates within a frame are still caught by `order`.
+        self.last_updated_ms = None;
+    }
+
+    /// Believe this reading's position and run from it, or stand still on it.
+    fn adopt(&mut self, snap: &Snapshot, read_at: Instant, running: bool) {
+        self.anchor_ms = snap.position_ms;
+        self.anchor_at = read_at;
+        self.running = running;
+        // `previous_ms` is deliberately left alone: it describes the last
+        // reading, which is what the next one is compared against.
+    }
+
+    /// Where the timeline stands relative to what this timeline has already
+    /// seen. A source that publishes no timestamp, or one that forms no order,
+    /// is uncertain rather than stale: such a reading is judged on its position
+    /// alone, as it was before timestamps were read at all.
+    fn order(&self, snap: &Snapshot) -> Timeline {
+        match (self.last_updated_ms, snap.updated_ms) {
+            // The same sample again, or an older one arriving late. It carries
+            // no new information about where the timeline is.
+            (Some(seen), Some(now)) if now <= seen => Timeline::Repeated,
+            // Anything else, including a player that did not say: judged on its
+            // position.
+            _ => Timeline::Newer,
+        }
+    }
+
+    /// Record what the timeline taught us about where this frame is in time.
+    /// A repeated or older timestamp is not remembered: accepting it would let
+    /// a reading that arrived out of order open the door for yet older ones.
+    fn remember(&mut self, timeline: Timeline, snap: &Snapshot) {
+        if timeline == Timeline::Newer {
+            self.last_updated_ms = snap.updated_ms.or(self.last_updated_ms);
+        }
+    }
+
+    /// Whether this reading describes the end of a known track.
+    ///
+    /// Once the estimate reaches a known length it stops there: the track has
+    /// no more positions to report, and continuing past it makes the bar, the
+    /// mm:ss and the lyrics describe audio that does not exist. Only evidence
+    /// moves it, and none of it is "a figure behind the end": a stale reading of
+    /// a finished track is exactly that, and believing it drags the bar back.
+    ///
+    /// Answers only, and applies nothing: deciding and applying in one step left
+    /// the clock pinned at the end even when the caller went on to judge the
+    /// reading by the ordinary path, which then moved a bar that was already
+    /// supposed to be finished.
+    fn hold_at_end(&self, snap: &Snapshot, now_ms: f64) -> bool {
+        match Self::length(snap) {
+            Some(duration) => snap.position_ms + 1.0 >= duration || now_ms >= duration,
+            None => false,
+        }
+    }
+
+    /// Hold the bar where the reading puts it, and stop advancing there: a
+    /// player that is truly finished will say so, and one that wraps will
+    /// report the beginning. The anchor is re-pinned on every reading that
+    /// still describes the end, so the hold does not depend on when it was
+    /// first noticed.
+    fn hold_here(&mut self, snap: &Snapshot, read_at: Instant) {
+        self.anchor_ms = Self::length(snap).unwrap_or(snap.position_ms);
+        self.anchor_at = read_at;
+        self.running = false;
+    }
+
+    /// The length of the track, when the source gave a usable one.
+    fn length(snap: &Snapshot) -> Option<f64> {
+        snap.track
+            .as_ref()
+            .map(|track| track.duration_ms)
+            .filter(|duration| *duration > 0.0)
+    }
+
+    /// Whether this reading is our own seek's echo: the figure the player held
+    /// before the seek we issued, from the session and track that issued it,
+    /// inside the window in which that answer can still arrive.
+    fn echoes_pending_seek(&mut self, snap: &Snapshot, read_at: Instant) -> bool {
+        let Some(pending) = self.seek.clone() else {
+            return false;
+        };
+        // Bounded: an echo cannot arrive for ever, or a listener's later
+        // backward seek would be ignored exactly as before.
+        if read_at.saturating_duration_since(pending.at) > Duration::from_millis(SEEK_ECHO_MS) {
+            self.seek = None;
+            return false;
+        }
+        // The same session and the same track, or it is not our echo at all.
+        if pending.session != snap.session.as_ref().map(|id| id.session.clone())
+            || pending.track != self.track
+        {
+            return false;
+        }
+        // Our own echo is the pre-seek figure, so it cannot be mistaken for the
+        // seek target itself.
+        snap.position_ms + 1.0 < pending.target_ms
     }
 
     /// Whether the anchor belongs to this track.
@@ -395,19 +773,43 @@ impl PositionClock {
     }
 
     /// A seek we performed ourselves. The player answers a poll later, and its
-    /// answer is often still the old position, so nothing that arrives in the
-    /// meantime may undo this.
+    /// answer is often still the old position, so for a bounded while nothing
+    /// that arrives in this session may undo this.
     ///
     /// `running` is whether the clock was advancing *before* the seek. It must
     /// be passed in rather than assumed: seeking a paused player used to set the
     /// clock running, so the bar crept away from the point that was clicked and
     /// then froze a poll later, roughly half a second past it.
+    ///
+    /// A seek on a track the clock has not seen yet cancels any pending one,
+    /// because the new track's timeline is not the old seek's to describe.
     pub fn jump(&mut self, ms: f64, at: Instant, running: bool) {
         self.anchor_ms = ms;
         self.anchor_at = at;
         self.running = running;
         self.previous_ms = None;
         self.since_freeze = 0;
+        self.expect_seek(ms, at);
+    }
+
+    /// Announce a seek that is about to be issued.
+    ///
+    /// The player can publish the position it is leaving the instant it accepts
+    /// the command, so the guard has to exist before the command is sent. Called
+    /// before, `jump` then anchors on the instant the command completed and
+    /// replaces this record with the same target → the player only began moving
+    /// then, and anchoring earlier made the bar permanently that much ahead.
+    ///
+    /// The record is bound to the session and track it was issued in, and it
+    /// lapses after `SEEK_ECHO_MS`: a player that never answers must not be able
+    /// to veto its own position for ever.
+    pub fn expect_seek(&mut self, ms: f64, at: Instant) {
+        self.seek = Some(PendingSeek {
+            target_ms: ms,
+            at,
+            session: self.session.clone(),
+            track: self.track.clone(),
+        });
     }
 
     /// Whether the clock is advancing on its own. Reported, not guessed.
@@ -425,10 +827,14 @@ impl PositionClock {
     }
 
     /// Position now, held inside the track once its length is known.
+    ///
+    /// The clamp is the last line of defence, not the first: `anchor` already
+    /// holds the bar at a known end, so that the lyrics and the scrubber do not
+    /// have to decide separately what a position past the end means.
     pub fn clamped_position_ms(&self, now: Instant, duration_ms: f64) -> f64 {
         let ms = self.position_ms(now);
         if duration_ms > 0.0 {
-            ms.min(duration_ms)
+            ms.clamp(0.0, duration_ms)
         } else {
             ms
         }
@@ -442,7 +848,6 @@ impl PositionClock {
         (self.clamped_position_ms(now, duration_ms) / duration_ms).clamp(0.0, 1.0) as f32
     }
 }
-
 /// Anything that can report and control playback.
 ///
 /// Kept deliberately small: the SMTC backend is a controller of another app,
@@ -544,6 +949,11 @@ impl PlaybackSource for DemoSource {
             // The demo owns its own position, so it is exact at every reading.
             position_streams: true,
             source: "demo".to_string(),
+            // One session for ever, so nothing can look like a reconnect, and
+            // no published timestamp: the demo's position is not a timeline the
+            // player republishes, it is read live every time.
+            session: None,
+            updated_ms: None,
         }
     }
 
@@ -594,6 +1004,10 @@ mod tests {
         assert!((100..=155).contains(&r), "midpoint should be grey, got {r}");
     }
 
+    /// A snapshot that publishes no session identity and no timestamp: the
+    /// browser the clock was originally built against, and the baseline every
+    /// legacy test below is written in. Tests about sessions and timestamps
+    /// name them explicitly with `in_session` and `published`.
     fn snap(state: PlaybackState, position_ms: f64) -> Snapshot {
         Snapshot {
             track: Some(Track {
@@ -607,7 +1021,24 @@ mod tests {
             position_ms,
             position_streams: true,
             source: "test".into(),
+            session: None,
+            updated_ms: None,
         }
+    }
+
+    /// The same reading, from a named session and playback attempt.
+    fn in_session(mut snap: Snapshot, session: &str, attempt: &str) -> Snapshot {
+        snap.session = Some(SessionId {
+            session: session.to_string(),
+            attempt: attempt.to_string(),
+        });
+        snap
+    }
+
+    /// The same reading, carrying the timestamp the player published.
+    fn published(mut snap: Snapshot, updated_ms: f64) -> Snapshot {
+        snap.updated_ms = Some(updated_ms);
+        snap
     }
 
     #[test]
@@ -685,6 +1116,9 @@ mod tests {
         );
     }
 
+    /// A browser's timeline is a value it republishes, not a stream: reading it
+    /// twice gives the same figure, and the status flag on the older of the two
+    /// is not evidence that anything happened since.
     #[test]
     fn explained_clock_distinguishes_holding_and_resuming() {
         let start = Instant::now();
@@ -694,19 +1128,28 @@ mod tests {
         clock.anchor(&playing, start);
         assert_eq!(
             clock.anchor_explained(&playing, start + Duration::from_secs(1)),
-            Decision::BehindIgnored
+            Decision::BehindAccepted,
+            "the same figure again leaves the estimate alone"
         );
         assert_eq!(
             clock.anchor_explained(&paused, start + Duration::from_secs(2)),
-            Decision::Paused
+            Decision::Paused,
+            "a pause freezes the bar, even with a figure from long before it"
         );
         assert_eq!(
             clock.anchor_explained(&paused, start + Duration::from_secs(3)),
-            Decision::Held
+            Decision::Adopted,
+            "and a repeat of the frozen figure holds the bar where it is"
+        );
+        assert_eq!(
+            clock.position_ms(start + Duration::from_secs(3)),
+            40_000.0,
+            "the bar has not moved"
         );
         assert_eq!(
             clock.anchor_explained(&playing, start + Duration::from_secs(4)),
-            Decision::BehindAdopted
+            Decision::BehindAccepted,
+            "resuming where the player says it resumed restarts the clock"
         );
     }
 
@@ -789,12 +1232,18 @@ mod tests {
         clock.anchor(&browser_snap(PlaybackState::Playing, 40_000.0), t0);
 
         let paused_at = t0 + Duration::from_secs(2);
-        clock.anchor(&browser_snap(PlaybackState::Paused, 40_000.0), paused_at);
+        clock.anchor(&snap_with(PlaybackState::Paused, 40_000.0, "older"), paused_at);
         assert!(!clock.is_running(), "the pause stops the clock");
 
+        // The player publishing nothing new, giving the same frozen figure over
+        // and over, and once even a figure from before it stopped.
         for i in 1..=5u64 {
             let at = paused_at + Duration::from_secs(i * 2);
-            clock.anchor(&browser_snap(PlaybackState::Paused, 40_000.0), at);
+            let position = if i == 3 { 33_000.0 } else { 40_000.0 };
+            clock.anchor(
+                &snap_with(PlaybackState::Paused, position, "older"),
+                at,
+            );
             assert!(
                 !clock.is_running(),
                 "a stale Paused reading must not revive the clock"
@@ -802,7 +1251,7 @@ mod tests {
             assert_eq!(
                 clock.position_ms(at + Duration::from_secs(1)),
                 42_000.0,
-                "the bar must not creep while paused"
+                "the bar must not creep, nor snap back, while paused"
             );
         }
     }
@@ -851,16 +1300,42 @@ mod tests {
         let mut clock = PositionClock::new(t0);
         clock.anchor(&browser_snap(PlaybackState::Playing, 1_000.0), t0);
         let t1 = t0 + Duration::from_secs(5);
+        // Five seconds of one stale figure is the case the clock exists for: the
+        // bar follows the wall clock, and only a *later* figure can pull it.
         assert!(clock.position_ms(t1) > 5_000.0);
 
-        // Behind us but with nowhere else to go, held to account by its own
-        // direction of travel: still running, never backwards.
-        clock.anchor(&browser_snap(PlaybackState::Playing, 3_000.0), t1);
-        assert!(clock.position_ms(t1) > 5_000.0);
+        // Behind us, and newer than the figure we had: nothing more recent was
+        // ever published, so this is the player saying it moved back. The player
+        // is the authority on where its own audio is, and holding a figure it
+        // has abandoned leaves the bar stuck while the sound has moved.
+        clock.anchor(&snap_with(PlaybackState::Playing, 3_000.0, "later"), t1);
+        assert_eq!(
+            clock.position_ms(t1),
+            3_000.0,
+            "a newer figure is evidence, wherever it points"
+        );
 
-        // Ahead of us: adopt it, because a forward jump is always real.
-        clock.anchor(&browser_snap(PlaybackState::Playing, 120_000.0), t1);
+        // Ahead of us: adopt it, because a forward jump is always real, and a
+        // figure ahead of the bar is one the player must have published later.
+        clock.anchor(&snap_with(PlaybackState::Playing, 120_000.0, "latest"), t1);
         assert_eq!(clock.position_ms(t1), 120_000.0);
+
+        // Behind us again, and newer again: a second backward seek from outside.
+        clock.anchor(&snap_with(PlaybackState::Playing, 30_000.0, "newest"), t1);
+        assert_eq!(clock.position_ms(t1), 30_000.0);
+    }
+
+    /// A player that publishes timestamps, oldest first: each name is one
+    /// sample, and asking for a name already seen asks for that same sample
+    /// again.
+    fn snap_with(state: PlaybackState, position_ms: f64, updated: &str) -> Snapshot {
+        let mut snap = browser_snap(state, position_ms);
+        snap.updated_ms = Some(1_000.0 + ["older", "later", "latest", "newest"]
+            .iter()
+            .position(|name| *name == updated)
+            .expect("a named sample") as f64
+            * 1_000.0);
+        snap
     }
 
     /// A player whose status flag is stuck on Paused while its audio keeps
@@ -1033,9 +1508,313 @@ mod tests {
         );
     }
 
+    // --- M2: a pending seek is bounded, and only in the session that issued it
+
+    /// S03. A player that never answers a seek must not be able to veto its own
+    /// position for ever: the guard lapses after `SEEK_ECHO_MS`. Within the
+    /// window, a reading behind us is still our echo even when it carries a new
+    /// timestamp, because the player republishes the position it is leaving the
+    /// moment it accepts.
     #[test]
-    fn progress_and_clamping_agree_with_the_track() {
+    fn a_delayed_echo_cannot_undo_a_local_seek() {
         let t0 = Instant::now();
+        let mut clock = PositionClock::new(t0);
+        let session = in_session(
+            published(browser_snap(PlaybackState::Playing, 18_000.0), 1_000.0),
+            "b",
+            "t",
+        );
+        clock.anchor(&session, t0);
+
+        // The listener seeks back to 1 s. The player keeps answering 18 s, each
+        // time with a fresher timestamp: it is still describing where it was.
+        let seek_at = t0 + Duration::from_secs(1);
+        clock.expect_seek(1_000.0, seek_at);
+        clock.jump(1_000.0, seek_at, true);
+        let mut published_at = 2_000.0;
+        for i in 1..=3u64 {
+            let at = seek_at + Duration::from_millis(i * 500);
+            published_at += 500.0;
+            let echo = in_session(
+                published(browser_snap(PlaybackState::Playing, 18_000.0), published_at),
+                "b",
+                "t",
+            );
+            clock.anchor(&echo, at);
+            let ms = clock.position_ms(at);
+            assert!(
+                ms < 18_000.0,
+                "a delayed echo must not undo the seek: got {ms} at poll {i}"
+            );
+            assert!(ms > 1_000.0, "and the bar runs on from the seek");
+        }
+
+        // Past the window the same figure is no longer an echo but a statement
+        // about where the player is: a backward seek from outside, and the
+        // player is the authority on it.
+        let late = seek_at + Duration::from_millis(SEEK_ECHO_MS + 500);
+        let external = in_session(
+            published(browser_snap(PlaybackState::Playing, 18_000.0), 9_000.0),
+            "b",
+            "t",
+        );
+        clock.anchor(&external, late);
+        assert!(
+            (clock.position_ms(late) - 18_000.0).abs() < 1.0,
+            "an external seek still works once the guard has lapsed"
+        );
+    }
+
+    /// S03. The guard belongs to the session that issued it. A player that
+    /// sends a new session is not answering a seek made in the old one, so its
+    /// figure must be believed even if it is behind.
+    #[test]
+    fn a_pending_seek_does_not_outlive_its_session() {
+        let t0 = Instant::now();
+        let mut clock = PositionClock::new(t0);
+        clock.anchor(
+            &in_session(browser_snap(PlaybackState::Playing, 90_000.0), "b1", "t"),
+            t0,
+        );
+        let seek_at = t0 + Duration::from_secs(1);
+        clock.expect_seek(30_000.0, seek_at);
+        clock.jump(30_000.0, seek_at, true);
+
+        // Reconnect: a new session, reporting a position far behind.
+        let at = seek_at + Duration::from_secs(1);
+        let other = in_session(browser_snap(PlaybackState::Playing, 5_000.0), "b2", "t");
+        assert_eq!(clock.anchor_explained(&other, at), Decision::SessionChanged);
+        assert_eq!(
+            clock.position_ms(at),
+            5_000.0,
+            "the new session's figure wins; no echo of the old session's seek"
+        );
+        assert!(!clock.is_running(), "and the player is not playing it");
+    }
+
+    /// S03/S07. A backward seek from outside is credible when it is the newest
+    /// thing the player has said, even while a seek of ours is pending.
+    #[test]
+    fn an_external_backward_seek_is_accepted() {
+        let t0 = Instant::now();
+        let mut clock = PositionClock::new(t0);
+        let snap = in_session(published(browser_snap(PlaybackState::Playing, 90_000.0), 1.0), "b", "t");
+        clock.anchor(&snap, t0);
+
+        let at = t0 + Duration::from_secs(24);
+        let seek = in_session(published(browser_snap(PlaybackState::Playing, 1_500.0), 2.0), "b", "t");
+        assert_eq!(clock.anchor_explained(&seek, at), Decision::BehindAccepted);
+        assert_eq!(clock.position_ms(at), 1_500.0);
+        assert!(clock.is_running(), "the player is playing from 1.5 s");
+    }
+
+    // --- M2: a stale or out-of-order timestamp leaves the anchor alone
+
+    /// S07. The same sample again, and an older one arriving late, say nothing
+    /// about where the timeline is: the bar keeps running from the timeline it
+    /// already accepted. A fresh timestamp alone is not evidence of a restart.
+    #[test]
+    fn a_duplicate_or_older_sample_leaves_the_anchor_alone() {
+        let t0 = Instant::now();
+        let mut clock = PositionClock::new(t0);
+        let first = in_session(published(browser_snap(PlaybackState::Playing, 40_000.0), 10.0), "b", "t");
+        clock.anchor(&first, t0);
+
+        // Twelve polls, five seconds apart, all carrying the timestamp of the
+        // first sample: the player is not republishing.
+        let t1 = t0 + Duration::from_secs(5);
+        for i in 1..=12u64 {
+            let at = t1 + Duration::from_millis(i * 500);
+            clock.anchor(&first, at);
+            let ms = clock.position_ms(at);
+            assert!(
+                (ms - (45_000.0 + i as f64 * 500.0)).abs() < 1.0,
+                "a duplicate sample must not move the anchor: got {ms} at poll {i}"
+            );
+        }
+
+        // An older sample arrives after a newer one: also nothing.
+        let newer = in_session(published(browser_snap(PlaybackState::Playing, 50_000.0), 11.0), "b", "t");
+        let at = t0 + Duration::from_secs(12);
+        clock.anchor(&newer, at);
+        assert_eq!(clock.position_ms(at), 50_000.0, "a newer sample is adopted");
+
+        let older = in_session(published(browser_snap(PlaybackState::Playing, 20_000.0), 10.5), "b", "t");
+        let at2 = at + Duration::from_secs(1);
+        assert_eq!(clock.anchor_explained(&older, at2), Decision::BehindIgnored);
+        assert!(
+            (clock.position_ms(at2) - 51_000.0).abs() < 1.0,
+            "an out-of-order sample must be ignored, and must not wind the anchor back so it can be followed by older ones"
+        );
+    }
+
+    /// S07. The status is independent of the timestamp: a pause or a resume
+    /// carries the figure the player published before it, so requiring new
+    /// information would miss exactly the pauses that follow a quiet stretch.
+    #[test]
+    fn a_pause_with_an_unchanged_timestamp_still_pauses() {
+        let t0 = Instant::now();
+        let mut clock = PositionClock::new(t0);
+        let playing = in_session(published(browser_snap(PlaybackState::Playing, 40_000.0), 10.0), "b", "t");
+        clock.anchor(&playing, t0);
+        // A few polls of the same sample, so the clock is running along it.
+        for i in 1..=6u64 {
+            clock.anchor(&playing, t0 + Duration::from_millis(i * 500));
+        }
+
+        let paused_at = t0 + Duration::from_secs(3);
+        let paused = in_session(published(browser_snap(PlaybackState::Paused, 40_000.0), 10.0), "b", "t");
+        assert_eq!(
+            clock.anchor_explained(&paused, paused_at),
+            Decision::Paused,
+            "the same timestamp, but the player says it stopped"
+        );
+        let frozen = clock.position_ms(paused_at);
+        assert_eq!(
+            frozen,
+            40_000.0 + 2_500.0,
+            "frozen where the bar had got to: two and a half seconds of ticks"
+        );
+        assert!(!clock.is_running());
+
+        // And a resume, still on the same timestamp.
+        let resumed_at = t0 + Duration::from_secs(30);
+        let resumed = in_session(published(browser_snap(PlaybackState::Playing, 40_000.0), 10.0), "b", "t");
+        clock.anchor(&resumed, resumed_at);
+        assert!(clock.is_running(), "a resume on the same timestamp resumes");
+        assert_eq!(
+            clock.position_ms(resumed_at + Duration::from_secs(1)),
+            41_000.0,
+            "from the figure the player reports, not from where the freeze was"
+        );
+    }
+
+    /// S07. A reconnect is a new session, and its first usable sample is taken
+    /// as it comes: it is not compared with the old session's timestamp, which
+    /// belongs to a timeline that no longer exists.
+    #[test]
+    fn a_reconnect_accepts_its_first_sample_whatever_the_timestamp() {
+        let t0 = Instant::now();
+        let mut clock = PositionClock::new(t0);
+        let old = in_session(published(browser_snap(PlaybackState::Playing, 90_000.0), 500.0), "b|1", "t");
+        clock.anchor(&old, t0);
+
+        let at = t0 + Duration::from_secs(10);
+        // The new session publishes a timestamp *older* than the one we hold.
+        let new = in_session(published(browser_snap(PlaybackState::Playing, 2_000.0), 100.0), "b|2", "t");
+        assert_eq!(clock.anchor_explained(&new, at), Decision::SessionChanged);
+        assert_eq!(
+            clock.position_ms(at),
+            2_000.0,
+            "the old session's timestamp must not veto the new session's position"
+        );
+    }
+
+    /// S07. Missing or contradictory timestamps are uncertain, not stale: such
+    /// a source is judged on its position alone, as it was before timestamps
+    /// were read at all.
+    #[test]
+    fn an_uncertain_timestamp_is_not_treated_as_stale() {
+        let t0 = Instant::now();
+        let mut clock = PositionClock::new(t0);
+        let stamped = in_session(published(browser_snap(PlaybackState::Playing, 40_000.0), 10.0), "b", "t");
+        clock.anchor(&stamped, t0);
+
+        // The source stops publishing timestamps but keeps reporting positions.
+        let at = t0 + Duration::from_secs(1);
+        let unstamped = in_session(browser_snap(PlaybackState::Playing, 45_000.0), "b", "t");
+        clock.anchor(&unstamped, at);
+        assert_eq!(clock.position_ms(at), 45_000.0, "a newer position is adopted");
+
+        let at2 = at + Duration::from_secs(1);
+        let back = in_session(published(browser_snap(PlaybackState::Playing, 12_000.0), 11.0), "b", "t");
+        assert_eq!(
+            clock.anchor_explained(&back, at2),
+            Decision::BehindAccepted,
+            "an uncertain history cannot veto a credible backward position"
+        );
+    }
+
+    // --- M2: the end of the track is a known place to stop
+
+    /// S06. Past a known length, the bar, the mm:ss and the lyrics must all
+    /// report the end of the track, not an interval that does not exist. It
+    /// stays there until evidence arrives, and every stale reading while it
+    /// waits is not evidence.
+    #[test]
+    fn the_bar_is_held_at_a_known_end() {
+        let t0 = Instant::now();
+        let mut clock = PositionClock::new(t0);
+        let snap = |pos: f64| {
+            let mut s = browser_snap(PlaybackState::Playing, pos);
+            s.track.as_mut().unwrap().duration_ms = 100_000.0;
+            s
+        };
+        clock.anchor(&snap(90_000.0), t0);
+
+        let at = t0 + Duration::from_secs(15);
+        // The player caught up and reports the end of the track: it is playing
+        // no audio past this point, whatever the clock would otherwise infer.
+        clock.anchor(&snap(99_900.0), at);
+        assert_eq!(
+            clock.position_ms(at),
+            100_000.0,
+            "the estimate has run past the end, so the clock stops at the end"
+        );
+        assert_eq!(
+            clock.clamped_position_ms(at, 100_000.0),
+            100_000.0,
+            "and the bar reports the end"
+        );
+
+        // The player went quiet at the end. Reading it again must not move the
+        // bar, and must not be mistaken for the beginning of a new pass.
+        for i in 1..=5u64 {
+            let later = at + Duration::from_secs(i * 2);
+            clock.anchor(&snap(99_900.0), later);
+            assert_eq!(
+                clock.clamped_position_ms(later, 100_000.0),
+                100_000.0,
+                "held at iteration {i}"
+            );
+            assert_eq!(clock.position_ms(later), 100_000.0, "held, not interpolated");
+        }
+
+        // Evidence: the player reports the beginning of the same track again.
+        let wrapped_at = at + Duration::from_secs(20);
+        clock.anchor(&snap(1_500.0), wrapped_at);
+        assert_eq!(
+            clock.position_ms(wrapped_at),
+            1_500.0,
+            "a wrap is evidence, and the bar follows it"
+        );
+        assert!(
+            clock.position_ms(wrapped_at + Duration::from_secs(2)) > 1_500.0,
+            "and keeps running from it"
+        );
+    }
+
+    /// S06. A track whose length the source does not give keeps the behaviour
+    /// it had before the hold existed: nothing to clamp to, so nothing clamped.
+    #[test]
+    fn an_unknown_length_is_not_held() {
+        let t0 = Instant::now();
+        let mut clock = PositionClock::new(t0);
+        clock.anchor(&browser_snap(PlaybackState::Playing, 190_000.0), t0);
+        let t1 = t0 + Duration::from_secs(30);
+        assert!(
+            (clock.position_ms(t1) - 220_000.0).abs() < 1.0,
+            "an unknown length must not freeze the bar"
+        );
+        assert_eq!(
+            clock.clamped_position_ms(t1, 0.0),
+            220_000.0,
+            "and nothing to clamp to"
+        );
+    }
+
+    #[test]
+    fn progress_and_clamping_agree_with_the_track() {        let t0 = Instant::now();
         let mut clock = PositionClock::new(t0);
         clock.anchor(&browser_snap(PlaybackState::Playing, 150_000.0), t0);
         let t1 = t0 + Duration::from_secs(60);
@@ -1069,3 +1848,6 @@ mod tests {
         assert_eq!(d.snapshot().state, PlaybackState::Playing);
     }
 }
+
+
+

@@ -1,5 +1,5 @@
 use crate::json::{self, Value};
-use island_core::playback::{Decision, PlaybackState, PositionClock, Snapshot, Track};
+use island_core::playback::{Decision, PlaybackState, PositionClock, SessionId, Snapshot, Track};
 use std::fs::File;
 use std::io::{self, Write};
 use std::time::{Duration, Instant, SystemTime};
@@ -118,7 +118,33 @@ impl Observation {
             position_ms: self.position_ms.max(0.0),
             position_streams: self.source == "demo",
             source: self.source.clone(),
+            // The recorded session and published timestamp, so a replay judges
+            // a reading exactly as the live clock did: `session_id` and
+            // `last_updated_ms` are the clock's only evidence about which
+            // timeline a reading belongs to and whether it is new.
+            //
+            // A recording made before these fields were written carries
+            // neither, and replays as a source that cannot name its sessions:
+            // the clock then judges it on position alone, as it used to.
+            session: self.session_identity(),
+            updated_ms: self.last_updated_ms,
         }
+    }
+
+    /// The recorded reading's session and playback attempt, if the capture
+    /// named one. `session_id` is `source|title|artist` (see `session_id`
+    /// above), so the app id is its first field and the rest is the track.
+    fn session_identity(&self) -> Option<SessionId> {
+        if self.session_id.is_empty() {
+            return None;
+        }
+        let mut fields = self.session_id.splitn(2, '|');
+        let session = fields.next().unwrap_or_default();
+        let attempt = fields.next().unwrap_or_default();
+        (!session.is_empty() && !attempt.is_empty()).then(|| SessionId {
+            session: session.to_string(),
+            attempt: attempt.to_string(),
+        })
     }
 }
 
