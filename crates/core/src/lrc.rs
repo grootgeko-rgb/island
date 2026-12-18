@@ -19,6 +19,19 @@ pub struct Word {
     pub text: String,
 }
 
+/// The word a playback position lands in, as returned by [`Lyrics::word_at`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WordAt {
+    /// Index into the line's `words`.
+    pub index: usize,
+    /// Progress through that word, `0.0..=1.0`.
+    pub progress: f32,
+    /// When the word started.
+    pub start_ms: u64,
+    /// When the next word starts, or `None` for the last word of the line.
+    pub next_ms: Option<u64>,
+}
+
 /// What the timings in a lyric document are actually good for.
 ///
 /// This is deliberately explicit: the karaoke fill is only allowed to sweep
@@ -201,6 +214,41 @@ impl Lyrics {
         } else {
             Some(idx - 1)
         }
+    }
+
+    /// The word being sung inside line `idx` at `pos_ms`, with how far through
+    /// it playback is.
+    ///
+    /// This is the word-level query the karaoke fill computes internally but
+    /// does not expose: a caller that wants to place or size the *active word*
+    /// (kinetic typography) needs the word, not just the aggregate fraction.
+    /// `None` before the line's first word and for lines without word timings.
+    pub fn word_at(&self, idx: usize, pos_ms: u64) -> Option<WordAt> {
+        let words = self.words.get(idx)?;
+        if words.is_empty() {
+            return None;
+        }
+        let started = words.partition_point(|w| w.at_ms <= pos_ms);
+        if started == 0 {
+            return None;
+        }
+        let index = started - 1;
+        let word = &words[index];
+        let next_ms = words.get(index + 1).map(|w| w.at_ms);
+        let progress = match next_ms {
+            Some(next) if next > word.at_ms => ((pos_ms.saturating_sub(word.at_ms)) as f32
+                / (next - word.at_ms) as f32)
+                .clamp(0.0, 1.0),
+            // The last word has no successor to interpolate against; treat it as
+            // complete rather than dividing by zero.
+            _ => 1.0,
+        };
+        Some(WordAt {
+            index,
+            progress,
+            start_ms: word.at_ms,
+            next_ms,
+        })
     }
 
     pub fn next_index(&self, idx: usize) -> Option<usize> {
@@ -427,6 +475,50 @@ mod tests {
         assert!((l.fill(0, 3_000) - 4.0 / 13.0).abs() < 1e-6);
         assert!((l.fill(0, 4_000) - 6.0 / 13.0).abs() < 1e-6);
         assert_eq!(l.fill(0, 9_000), 1.0);
+    }
+
+    #[test]
+    fn word_at_names_the_sung_word_and_its_progress() {
+        let mut l = Lyrics::parse_lrc("[00:01.00]one two three\n[00:09.00]next\n").unwrap();
+        l.timing = TimingQuality::WordSync;
+        l.words = vec![
+            vec![
+                Word {
+                    at_ms: 1_000,
+                    text: "one ".into(),
+                },
+                Word {
+                    at_ms: 3_000,
+                    text: "two ".into(),
+                },
+                Word {
+                    at_ms: 5_000,
+                    text: "three".into(),
+                },
+            ],
+            Vec::new(),
+        ];
+        assert_eq!(l.word_at(0, 500), None, "nothing has started yet");
+        let first = l.word_at(0, 1_000).unwrap();
+        assert_eq!(
+            (first.index, first.start_ms, first.next_ms),
+            (0, 1_000, Some(3_000))
+        );
+        assert_eq!(first.progress, 0.0);
+        let half = l.word_at(0, 2_000).unwrap();
+        assert_eq!(half.index, 0);
+        assert!((half.progress - 0.5).abs() < 1e-6);
+        let second = l.word_at(0, 3_500).unwrap();
+        assert_eq!(second.index, 1);
+        assert!((second.progress - 0.25).abs() < 1e-6);
+        // The last word has no next one: it reads as complete.
+        let last = l.word_at(0, 6_000).unwrap();
+        assert_eq!(last.index, 2);
+        assert_eq!(last.next_ms, None);
+        assert_eq!(last.progress, 1.0);
+        // A line without word timings has no word answer.
+        assert_eq!(l.word_at(1, 9_500), None);
+        assert_eq!(l.word_at(7, 9_500), None);
     }
 
     #[test]

@@ -186,7 +186,7 @@ impl Drop for TextRaster {
     }
 }
 
-fn make_font(px: i32, weight: i32) -> HFONT {
+pub(crate) fn make_font(px: i32, weight: i32) -> HFONT {
     // Negative height means character height rather than cell height, which is
     // what a layout expressed in pixels wants.
     let face: Vec<u16> = "Segoe UI Variable Display\0".encode_utf16().collect();

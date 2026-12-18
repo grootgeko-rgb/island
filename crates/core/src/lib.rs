@@ -11,6 +11,7 @@ pub mod geometry;
 pub mod layout;
 pub mod lrc;
 pub mod lyricsfile;
+pub mod motion;
 pub mod playback;
 pub mod theme;
 

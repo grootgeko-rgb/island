@@ -12,6 +12,7 @@
 //!   island.exe --version                which commit this executable was built from
 //!   island.exe --build-id               the same identifier as one bare token
 //!   island.exe --diagnostics            build identity + environment + sessions
+//!   island.exe --lyrics-file x.lrc --fullscreen-preview   open the motion view at once
 //!
 //! Why two windows: the island must be *hidden* by default but must still know
 //! when the pointer approaches, and a hidden window receives no mouse input.
@@ -23,6 +24,7 @@
 mod art;
 mod autostart;
 mod build_info;
+mod fullscreen;
 mod json;
 mod lyrics;
 mod net;
@@ -60,18 +62,19 @@ use windows_sys::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, ReleaseCapture, SetCapture, MOD_ALT, MOD_CONTROL, VK_SPACE,
+    RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, UnregisterHotKey, MOD_ALT, MOD_CONTROL,
+    VK_ESCAPE, VK_SPACE,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, KillTimer, LoadCursorW,
-    PostQuitMessage, RegisterClassW, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow, CREATESTRUCTW, GWLP_USERDATA,
-    HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, MSG, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_DESTROY, WM_DISPLAYCHANGE,
-    WM_DPICHANGED, WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE,
-    WM_NCHITTEST, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    PostQuitMessage, RegisterClassW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow,
+    CREATESTRUCTW, GWLP_USERDATA, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, MSG,
+    SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_NCHITTEST, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 /// Transparent gutter reserved for the halo, in device pixels.
@@ -111,6 +114,10 @@ const SENSOR_H: i32 = 3;
 
 /// Global hotkey: an entry point that does not depend on the sensor at all.
 const HOTKEY_ID: i32 = 0xB1D;
+/// Esc while the fullscreen surface is open. Registered for exactly that
+/// lifetime: the island never takes focus by design, so a focus-based key
+/// handler alone could not be trusted to see it.
+const FULLSCREEN_HOTKEY_ID: i32 = 0xB1E;
 /// When the hotkey reveals the island, the pointer is elsewhere — hold it long
 /// enough to be seen and used before the hover watcher takes over.
 const HOTKEY_REVEAL_MS: u32 = 3_000;
@@ -175,6 +182,19 @@ fn transport_hit(expand: f32, playing: bool, sx: f32, sy: f32) -> Option<layout:
         // overlaps.
         .find(|b| b.rect.inset(-5.0).contains(sx, sy))
         .map(|b| b.icon)
+}
+
+/// Is this click on the expanded card a request for the fullscreen view?
+///
+/// The lyric band is the affordance: it is the content that fullscreen exists
+/// to show, and the widget has no keyboard focus to bind Enter to. Clicks
+/// elsewhere on the card keep toggling the expansion.
+fn fullscreen_hit(open: bool, expand: f32, has_lyrics: bool, sx: f32, sy: f32) -> bool {
+    if !open || expand <= 0.9 || !has_lyrics {
+        return false;
+    }
+    let (w, h) = layout::window_size(expand);
+    layout::lyric_region(w, h).contains(sx, sy)
 }
 
 /// Where a point on the scrub track lands in the track, in milliseconds.
@@ -399,6 +419,13 @@ struct App {
     hwnd_island: HWND,
     hwnd_sensor: HWND,
     sensor_rect: (i32, i32, i32, i32),
+    /// The fullscreen motion window, hidden until the lyric band is clicked.
+    /// It is a separate window so the band's layered paint path stays intact.
+    hwnd_full: HWND,
+    fullscreen: bool,
+    full: fullscreen::Fullscreen,
+    /// The reduced-motion preference, read when fullscreen opens.
+    full_reduced: bool,
 
     expand: Animated,
     shown: Animated,
@@ -537,6 +564,10 @@ impl App {
                 hwnd_island,
                 hwnd_sensor,
                 sensor_rect,
+                hwnd_full: ptr::null_mut(),
+                fullscreen: false,
+                full: fullscreen::Fullscreen::new(),
+                full_reduced: false,
                 expand: Animated::new(0.0),
                 shown: Animated::new(0.0),
                 open: opts.selftest,
@@ -811,6 +842,26 @@ impl App {
 
         let mut moving = self.expand.advance(Spring::snappy(), expand_target, dt);
         moving |= self.shown.advance(Spring::smooth(), shown_target, dt);
+
+        // Fullscreen owns the frame while it is open: the band is off the
+        // compositor, and this loop is already the one running.
+        if self.fullscreen {
+            if moving || !self.painted || self.dirty || self.presenting() {
+                self.dirty = false;
+                let travelling = self.paint_full(now);
+                self.painted = true;
+                // A frozen clock freezes the camera mid-travel too: do not spin
+                // at 60 Hz repainting the same paused frame.
+                if moving || (travelling && self.presenting()) {
+                    self.arm_anim();
+                } else if self.presenting() {
+                    // Settled: keep the band's slow tick so a line change is
+                    // still picked up within 50 ms.
+                    unsafe { SetTimer(self.hwnd_island, TIMER_ANIM, PRESENT_LYRICS_MS, None) };
+                }
+            }
+            return;
+        }
 
         // Presenting counts as a reason to paint: the springs are settled, so
         // nothing else would ever redraw the clock-derived bar and lyric line.
@@ -1162,6 +1213,15 @@ impl App {
         unsafe { KillTimer(self.hwnd_island, TIMER_WATCH) };
         let now = Instant::now();
 
+        // The fullscreen surface is deliberately outside the hover model: while
+        // it is open the island must stay "visible" so the poll timer keeps
+        // feeding the motion. Closing it restores the normal watch.
+        if self.fullscreen {
+            self.hide_not_before = now + self.grace();
+            self.arm_watch();
+            return;
+        }
+
         if self.cursor_on_sensor() || self.cursor_on_island() {
             self.hide_not_before = now + self.grace();
             self.arm_watch();
@@ -1233,6 +1293,14 @@ impl App {
             return;
         }
 
+        // The expanded lyric band is the way into the fullscreen motion view.
+        // The widget never takes keyboard focus by design, so there is no
+        // Enter to bind here: the click is the equivalent gesture.
+        if fullscreen_hit(self.open, self.expand.value, self.lyrics.is_some(), sx, sy) {
+            self.open_fullscreen();
+            return;
+        }
+
         self.toggle_expand();
     }
 
@@ -1252,6 +1320,12 @@ impl App {
     fn on_tray(&mut self, lparam: LPARAM) {
         match tray::event(lparam) {
             tray::Event::LeftClick => {
+                // Fullscreen covers the island; a tray click means "give me
+                // the island back", not "stack another window on top".
+                if self.fullscreen {
+                    self.close_fullscreen();
+                    return;
+                }
                 self.reveal();
                 if !self.open {
                     self.toggle_expand();
@@ -1280,6 +1354,10 @@ impl App {
     fn tray_command(&mut self, cmd: usize) {
         match cmd {
             tray::CMD_TOGGLE => {
+                if self.fullscreen {
+                    self.close_fullscreen();
+                    return;
+                }
                 self.reveal();
                 self.toggle_expand();
             }
@@ -1440,6 +1518,77 @@ impl App {
         self.arm_anim();
     }
 
+    // --- fullscreen motion --------------------------------------------------
+
+    /// Open the fullscreen motion surface from the expanded card.
+    ///
+    /// Playback is deliberately untouched: no source command, no clock jump,
+    /// and the poll timer keeps running because `want_visible` stays true. The
+    /// band is only taken off the compositor; the fullscreen window covers the
+    /// screen anyway.
+    fn open_fullscreen(&mut self) {
+        if self.fullscreen || self.hwnd_full.is_null() {
+            return;
+        }
+        self.fullscreen = true;
+        self.full_reduced = fullscreen::reduced_motion();
+        trace("fullscreen open");
+        unsafe {
+            ShowWindow(self.hwnd_island, SW_HIDE);
+            ShowWindow(self.hwnd_full, SW_SHOW);
+            SetForegroundWindow(self.hwnd_full);
+            SetFocus(self.hwnd_full);
+            // Esc must work even if the focus bid above loses: the island is a
+            // no-activate widget, so our process may not own the foreground.
+            if RegisterHotKey(self.hwnd_full, FULLSCREEN_HOTKEY_ID, 0, VK_ESCAPE as u32) == 0 {
+                trace("fullscreen: Esc hotkey unavailable; relying on focus");
+            }
+        }
+        self.painted = false;
+        self.last_tick = Instant::now();
+        self.arm_anim();
+    }
+
+    /// Esc: back to the collapsed island. Playback keeps running.
+    fn close_fullscreen(&mut self) {
+        if !self.fullscreen {
+            return;
+        }
+        self.fullscreen = false;
+        trace("fullscreen close");
+        // Esc promises the collapsed state, not whatever the card was before.
+        self.open = false;
+        unsafe {
+            UnregisterHotKey(self.hwnd_full, FULLSCREEN_HOTKEY_ID);
+            ShowWindow(self.hwnd_full, SW_HIDE);
+            if self.want_visible {
+                ShowWindow(self.hwnd_island, SW_SHOWNOACTIVATE);
+            }
+        }
+        self.hide_not_before = Instant::now() + Duration::from_millis(GRACE_COLLAPSED_MS as u64);
+        // The full-screen back buffer is transient: giving it back keeps the
+        // idle footprint what it was before fullscreen existed.
+        self.full.release();
+        self.painted = false;
+        self.dirty = true;
+        self.last_tick = Instant::now();
+        self.arm_anim();
+    }
+
+    /// One fullscreen frame, driven by the same clock and offsets as the band.
+    /// Returns whether the camera is still travelling.
+    fn paint_full(&mut self, now: Instant) -> bool {
+        let at_ms = (self.position_ms(now) + self.lyric_offset + self.track_offset).max(0.0) as u64;
+        let title = self.snap.track.as_ref().map_or("", |t| t.title.as_str());
+        self.full.paint(
+            self.hwnd_full,
+            self.lyrics.as_ref(),
+            at_ms,
+            self.full_reduced,
+            title,
+        )
+    }
+
     /// The window's DPI changed — it moved to a display with a different scale,
     /// or the user changed it. Rebuild the canvas at the new size.
     fn set_dpi(&mut self, dpi: u32) {
@@ -1464,6 +1613,12 @@ impl App {
     /// Re-anchor after a display change. `paint` recomputes the origin from the
     /// screen size every frame, so asking for a repaint is enough.
     fn recenter(&mut self) {
+        // The fullscreen window is sized to the screen, so a resolution change
+        // has to resize it as well as re-anchor the card.
+        if self.fullscreen && !self.hwnd_full.is_null() {
+            let (sw, sh) = screen_size();
+            unsafe { SetWindowPos(self.hwnd_full, HWND_TOPMOST, 0, 0, sw, sh, SWP_NOACTIVATE) };
+        }
         self.painted = false;
         self.dirty = true;
         self.last_tick = Instant::now();
@@ -1740,7 +1895,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_LBUTTONDOWN => {
             let app = app_ptr(hwnd);
-            if !app.is_null() {
+            if !app.is_null() && hwnd != (*app).hwnd_full {
                 let (cx, cy) = client_point(lparam);
                 (*app).on_lbutton_down(cx, cy);
             }
@@ -1748,7 +1903,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_MOUSEMOVE => {
             let app = app_ptr(hwnd);
-            if !app.is_null() {
+            if !app.is_null() && hwnd != (*app).hwnd_full {
                 if (*app).scrubbing {
                     let (cx, _) = client_point(lparam);
                     (*app).on_drag(cx);
@@ -1760,15 +1915,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_HOTKEY => {
             let app = app_ptr(hwnd);
-            trace("hotkey");
+            trace(&format!("hotkey id={wparam}"));
             if !app.is_null() {
-                (*app).on_hotkey();
+                if wparam as i32 == FULLSCREEN_HOTKEY_ID {
+                    (*app).close_fullscreen();
+                } else {
+                    (*app).on_hotkey();
+                }
             }
             0
         }
         WM_LBUTTONUP => {
             let app = app_ptr(hwnd);
-            if !app.is_null() {
+            if !app.is_null() && hwnd != (*app).hwnd_full {
                 let (cx, cy) = client_point(lparam);
                 trace(&format!("lbuttonup {cx},{cy}"));
                 // A finished drag consumes the gesture: releasing over the bar
@@ -1779,6 +1938,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             0
         }
+        WM_KEYDOWN => {
+            let app = app_ptr(hwnd);
+            if !app.is_null()
+                && hwnd == (*app).hwnd_full
+                && wparam == VK_ESCAPE as usize
+                && (*app).fullscreen
+            {
+                (*app).close_fullscreen();
+            }
+            0
+        }
+        WM_ERASEBKGND => {
+            let app = app_ptr(hwnd);
+            if !app.is_null() && hwnd == (*app).hwnd_full {
+                // The fullscreen surface paints every pixel itself.
+                1
+            } else {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+        }
         WM_NCHITTEST => {
             let app = app_ptr(hwnd);
             if app.is_null() {
@@ -1788,6 +1967,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             // design; the island only claims the shape itself, so clicks in its
             // transparent corners fall through to whatever is underneath.
             if (*app).hwnd_sensor == hwnd {
+                return HTCLIENT as LRESULT;
+            }
+            // The fullscreen surface is a plain rectangle: everything on it is
+            // ours, unlike the island's rounded shape.
+            if (*app).hwnd_full == hwnd {
                 return HTCLIENT as LRESULT;
             }
             let sx = (((lparam as u32) & 0xFFFF) as u16 as i16) as i32;
@@ -2366,7 +2550,7 @@ fn main() {
             }
         }
 
-        let (sw, _) = screen_size();
+        let (sw, sh) = screen_size();
         let sensor_w = SENSOR_W.min(sw / 2);
         let sensor_x = (sw - sensor_w) / 2;
 
@@ -2429,12 +2613,30 @@ fn main() {
             hinstance,
             app as *const c_void,
         );
-        if hwnd_island.is_null() || hwnd_sensor.is_null() {
+        // Fullscreen motion surface: same class and wndproc, but activatable
+        // (it needs Esc) and hidden until the expanded lyric band is clicked.
+        // No layered style: it is opaque and paints through GDI.
+        let hwnd_full = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            class_island.as_ptr(),
+            title.as_ptr(),
+            WS_POPUP,
+            0,
+            0,
+            sw,
+            sh,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            hinstance,
+            app as *const c_void,
+        );
+        if hwnd_island.is_null() || hwnd_sensor.is_null() || hwnd_full.is_null() {
             eprintln!("CreateWindowExW failed");
             std::process::exit(1);
         }
         (*app).hwnd_island = hwnd_island;
         (*app).hwnd_sensor = hwnd_sensor;
+        (*app).hwnd_full = hwnd_full;
         // The DPI is only knowable once there is a window, and the first paint
         // has to happen at the right scale or the card resizes on its first
         // frame. `App::new` cannot do this: it runs before `CreateWindowExW`.
@@ -2505,6 +2707,13 @@ fn main() {
             // reports exactly what `frame()` produced.
             (*app).run_probe(ms);
             std::process::exit(0);
+        }
+
+        // Design aid: open the motion surface immediately instead of clicking
+        // the band. Same path as the real gesture, so it exercises the window,
+        // the paint and the Esc registration without a player.
+        if args.iter().any(|a| a == "--fullscreen-preview") {
+            (*app).open_fullscreen();
         }
 
         let mut msg: MSG = std::mem::zeroed();
@@ -2872,6 +3081,31 @@ mod tests {
         assert_eq!(
             scrub_target_ms(island_core::Rect::default(), 10.0, dur),
             None
+        );
+    }
+
+    /// The fullscreen gesture is the lyric band, and only when the card is
+    /// actually open with something to animate.
+    #[test]
+    fn the_lyric_band_is_the_way_into_fullscreen() {
+        let region = layout::lyric_region(layout::BAR_W, layout::BAR_H);
+        let (x, y) = (region.mid_x(), region.mid_y());
+        assert!(fullscreen_hit(true, 1.0, true, x, y));
+        assert!(
+            !fullscreen_hit(false, 1.0, true, x, y),
+            "a collapsed card has no band"
+        );
+        assert!(
+            !fullscreen_hit(true, 0.5, true, x, y),
+            "the band only exists once the card is open"
+        );
+        assert!(
+            !fullscreen_hit(true, 1.0, false, x, y),
+            "nothing to animate without lyrics"
+        );
+        assert!(
+            !fullscreen_hit(true, 1.0, true, 4.0, 4.0),
+            "clicks outside the band still toggle the card"
         );
     }
 
