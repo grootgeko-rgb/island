@@ -5,10 +5,16 @@
 //! bilingual files where two lines share a timestamp.
 
 /// One lyric line. `at_ms` is absolute milliseconds from track start.
+///
+/// `end_ms` is only set when the source document carries it: LRCLIB's
+/// `lyricsfile` field does, plain `syncedLyrics` (LRC) does not. The workspace
+/// has no serde, and the disk cache stores the raw payload text, so an older
+/// cache simply re-parses to `None` here.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Line {
     pub at_ms: u64,
     pub text: String,
+    pub end_ms: Option<u64>,
 }
 
 /// One timed word inside a line. `text` keeps its trailing space so the words
@@ -148,6 +154,7 @@ impl Lyrics {
                 entries.push(Line {
                     at_ms: adjusted,
                     text: text.clone(),
+                    end_ms: None,
                 });
             }
         }
@@ -192,6 +199,7 @@ impl Lyrics {
             .map(|l| Line {
                 at_ms: 0,
                 text: l.to_string(),
+                end_ms: None,
             })
             .collect();
         let words = vec![Vec::new(); lines.len()];

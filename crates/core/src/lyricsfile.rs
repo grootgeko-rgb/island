@@ -38,6 +38,8 @@ use crate::lrc::{Line, Lyrics, TimingQuality, Word};
 #[derive(Clone, Debug, PartialEq)]
 pub struct LineWords {
     pub at_ms: u64,
+    /// When the line ends, when the provider said so.
+    pub end_ms: Option<u64>,
     pub text: String,
     /// Empty when the record only knows where the line starts.
     pub words: Vec<Word>,
@@ -63,6 +65,7 @@ impl LyricsFile {
             .map(|l| Line {
                 at_ms: l.at_ms,
                 text: l.text.clone(),
+                end_ms: l.end_ms,
             })
             .collect()
     }
@@ -99,6 +102,7 @@ impl LyricsFile {
             lines.push(Line {
                 at_ms: line.at_ms,
                 text,
+                end_ms: line.end_ms,
             });
             words.push(line.words);
         }
@@ -181,6 +185,7 @@ pub fn parse_lyricsfile(raw: &str) -> Option<LyricsFile> {
             line_indent = indent;
             cur_line = Some(LineWords {
                 at_ms: 0,
+                end_ms: None,
                 text: String::new(),
                 words: Vec::new(),
             });
@@ -258,6 +263,9 @@ fn apply_line_key(line: &mut Option<LineWords>, in_words: &mut bool, entry: &str
     match key {
         "text" => line.text = scalar(value),
         "start_ms" => line.at_ms = number(value).unwrap_or(line.at_ms),
+        // The provider's line end is kept: the motion state machine uses it to
+        // know when a word or line stops being on screen.
+        "end_ms" => line.end_ms = number(value),
         _ => {}
     }
 }
@@ -400,6 +408,10 @@ mod tests {
         );
         assert_eq!(f.lines[0].at_ms, 5_300);
         assert_eq!(f.lines[0].text, "And nobody knows why");
+        // The provider's line end is kept, not dropped.
+        assert_eq!(f.lines[0].end_ms, Some(9_650));
+        assert_eq!(f.lines[1].end_ms, Some(17_260));
+        assert_eq!(f.lines[2].end_ms, Some(22_060));
         assert_eq!(f.lines[0].words.len(), 4);
         assert!(f.has_words());
         // Trailing spaces are kept so the words rebuild the line.
@@ -455,5 +467,6 @@ mod tests {
         assert_eq!(lines.len(), 3);
         assert_eq!(lines[0].at_ms, 5_300);
         assert_eq!(lines[0].text, "And nobody knows why");
+        assert_eq!(lines[0].end_ms, Some(9_650));
     }
 }

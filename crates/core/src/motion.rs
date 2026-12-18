@@ -25,6 +25,24 @@ pub const LOOKAHEAD_MS: u64 = 30;
 const WORD_FALLBACK_MS: u64 = 600;
 const LINE_FALLBACK_MS: u64 = 1_000;
 
+/// Longest guessed display lifetime when no line end is published: a word is
+/// never held longer than this, nor a line.
+const WORD_END_CAP_MS: u64 = 1_200;
+const LINE_END_CAP_MS: u64 = 4_000;
+
+/// How long a finished unit stays fully lit before it starts to fade, and how
+/// long the fade lasts.
+const HOLD_AFTER_END_MS: u64 = 1_500;
+const FADE_OUT_MS: u64 = 500;
+
+/// How long before a unit starts that it begins to pre-roll.
+const PREROLL_MS: u64 = 250;
+
+/// While paused, how long past its end a unit is still held on screen. The
+/// same 2 s as hold + fade: a paused word never fades, and a bridge has no word
+/// to hold.
+const PAUSED_HOLD_MS: u64 = HOLD_AFTER_END_MS + FADE_OUT_MS;
+
 /// Units per row of the plane ribbon.
 pub const ROW_UNITS: usize = 4;
 /// Horizontal pitch between plane points, logical px.
@@ -127,13 +145,57 @@ fn ease_ms(duration_ms: u64, word_timed: bool) -> f32 {
 /// unit, and a unit whose successor shares (or precedes) its start, have no
 /// measurable gap and take `fallback_ms`.
 ///
-/// Kept in one place so richer timing sources (a lyricsfile's line end) can
-/// extend it without touching the ease formula.
+/// This is the ease view of a unit. The visible end is a separate question and
+/// lives in `unit_end_ms`, so a provider's end timestamp never disturbs the
+/// adaptive ease from 2.1.
 fn unit_duration_ms(start_ms: u64, next_start_ms: Option<u64>, fallback_ms: u64) -> u64 {
     match next_start_ms {
         Some(next) if next > start_ms => next - start_ms,
         _ => fallback_ms,
     }
+}
+
+/// When a unit stops being on screen.
+///
+/// A word ends where the next word starts. The last word of a line has no
+/// successor inside it: it takes the line's published end, or a bounded guess
+/// towards the next unit so a long instrumental gap cannot keep one word lit
+/// for a verse. A line unit is bounded the same way, with a longer cap because
+/// a line is meant to own more of the screen.
+///
+/// The bounds are the whole point: an end is a display lifetime, not a claim
+/// about the song, and the provider's own end always wins when it has one.
+fn unit_end_ms(
+    start_ms: u64,
+    next_start_ms: Option<u64>,
+    line_end_ms: Option<u64>,
+    last_in_line: bool,
+    word: bool,
+) -> u64 {
+    if word && !last_in_line {
+        if let Some(next) = next_start_ms.filter(|next| *next > start_ms) {
+            return next;
+        }
+    }
+    if let Some(end) = line_end_ms.filter(|end| *end > start_ms) {
+        return end;
+    }
+    let cap = if word {
+        WORD_END_CAP_MS
+    } else {
+        LINE_END_CAP_MS
+    };
+    let until_next = next_start_ms
+        .filter(|next| *next > start_ms)
+        .map_or(cap, |next| (next - start_ms).min(cap));
+    start_ms + until_next
+}
+
+/// Opacity of a unit during its pre-roll: 0 at the start of the window, 1 when
+/// it begins.
+fn preroll_alpha(start_ms: u64, at_ms: u64) -> f32 {
+    let left = start_ms.saturating_sub(at_ms);
+    (1.0 - left as f32 / PREROLL_MS as f32).clamp(0.0, 1.0)
 }
 
 /// The unit playback is on, and how long it has been on it.
@@ -143,10 +205,51 @@ pub struct Active {
     pub age_ms: u64,
 }
 
+/// What the kinetic view shows at one instant.
+///
+/// A pure result of position, play state and the clock's end hold: no
+/// hysteresis and no internal time, so a pause or a backward seek lands in
+/// exactly the phase playback would have reached.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MotionPhase {
+    /// Nothing to show: text hidden, background only.
+    Idle,
+    /// The next unit is about to start: it fades in while the camera travels.
+    PreRoll { index: usize, alpha: f32 },
+    /// The active unit is fully lit.
+    Active { index: usize, alpha: f32 },
+    /// The active unit has ended and fades out.
+    FadingOut { index: usize, alpha: f32 },
+}
+
+impl MotionPhase {
+    /// The unit this phase shows, if any.
+    pub fn index(self) -> Option<usize> {
+        match self {
+            Self::Idle => None,
+            Self::PreRoll { index, .. }
+            | Self::Active { index, .. }
+            | Self::FadingOut { index, .. } => Some(index),
+        }
+    }
+
+    /// Opacity of the shown unit.
+    pub fn alpha(self) -> f32 {
+        match self {
+            Self::Idle => 0.0,
+            Self::PreRoll { alpha, .. }
+            | Self::Active { alpha, .. }
+            | Self::FadingOut { alpha, .. } => alpha,
+        }
+    }
+}
+
 /// One plane unit: a word when the document has word timings, otherwise a line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Unit {
     start_ms: u64,
+    /// When the text stops being on screen.
+    end_ms: u64,
     /// Gap to the next unit's start, with a fallback where there is none.
     duration_ms: u64,
     line: usize,
@@ -181,6 +284,7 @@ impl Track {
                 for (word_index, word) in words.iter().enumerate() {
                     units.push(Unit {
                         start_ms: word.at_ms,
+                        end_ms: 0,
                         duration_ms: 0,
                         line: line_index,
                         word: Some(word_index),
@@ -189,14 +293,16 @@ impl Track {
             } else {
                 units.push(Unit {
                     start_ms: line.at_ms,
+                    end_ms: 0,
                     duration_ms: 0,
                     line: line_index,
                     word: None,
                 });
             }
         }
-        // Duration is a property of the sequence, not of one line, so it is
-        // filled after the flattening: every unit lasts until the next starts.
+        // Duration and end are properties of the sequence, not of one line, so
+        // they are filled after the flattening: every unit lasts until the next
+        // starts, and stops when its line or its cap says so.
         let fallback_ms = if lyrics.timing == TimingQuality::WordSync {
             WORD_FALLBACK_MS
         } else {
@@ -206,6 +312,16 @@ impl Track {
             let start_ms = units[i].start_ms;
             let next = units.get(i + 1).map(|u| u.start_ms);
             units[i].duration_ms = unit_duration_ms(start_ms, next, fallback_ms);
+            let line = units[i].line;
+            let word = units[i].word;
+            let line_end = lyrics.lines.get(line).and_then(|l| l.end_ms);
+            let last_in_line = word.is_none_or(|w| {
+                lyrics
+                    .words
+                    .get(line)
+                    .is_none_or(|words| w + 1 >= words.len())
+            });
+            units[i].end_ms = unit_end_ms(start_ms, next, line_end, last_in_line, word.is_some());
         }
         Self { units, word_timed }
     }
@@ -289,6 +405,91 @@ impl Track {
         }
         let end = self.units.last().map_or(at_ms, |u| u.start_ms);
         at_ms.saturating_add(LOOKAHEAD_MS).min(end).max(at_ms)
+    }
+
+    /// When unit `index` stops being on screen.
+    pub fn end_ms(&self, index: usize) -> u64 {
+        self.units.get(index).map_or(0, |u| u.end_ms)
+    }
+
+    /// The lyric line unit `index` belongs to.
+    pub fn line(&self, index: usize) -> Option<usize> {
+        self.units.get(index).map(|u| u.line)
+    }
+
+    /// What to show at `at_ms`.
+    ///
+    /// `is_playing` is the clock's own "the timeline is advancing", not the
+    /// player's claim, so it agrees with the position handed in. `held_at_end`
+    /// is the clock's end hold: the bar is finished even though it is not
+    /// running, and the lyric must still fade out rather than freeze.
+    ///
+    /// Precedence, in order: a pause holds any unit up to 2 s past its end;
+    /// otherwise a unit is active up to 1.5 s past its end, fades for 500 ms,
+    /// and then either pre-rolls the next unit (within 250 ms of its start) or
+    /// goes idle. Before the first unit the same 250 ms window pre-rolls it.
+    pub fn state(&self, at_ms: u64, is_playing: bool, held_at_end: bool) -> MotionPhase {
+        let active = self.active(at_ms);
+        // A pause freezes what is on screen: a word that is up never fades out,
+        // and a bridge has no word to hold.
+        if !is_playing && !held_at_end {
+            return match active {
+                Some(a) if at_ms <= self.end_ms(a.index).saturating_add(PAUSED_HOLD_MS) => {
+                    MotionPhase::Active {
+                        index: a.index,
+                        alpha: 1.0,
+                    }
+                }
+                _ => MotionPhase::Idle,
+            };
+        }
+        let Some(a) = active else {
+            // Pre-intro: roll in the first unit only when it is close.
+            let first = self.start_ms(0).unwrap_or(u64::MAX);
+            return if first.saturating_sub(at_ms) <= PREROLL_MS {
+                MotionPhase::PreRoll {
+                    index: 0,
+                    alpha: preroll_alpha(first, at_ms),
+                }
+            } else {
+                MotionPhase::Idle
+            };
+        };
+        let after = at_ms.saturating_sub(self.end_ms(a.index));
+        if after <= HOLD_AFTER_END_MS {
+            return MotionPhase::Active {
+                index: a.index,
+                alpha: 1.0,
+            };
+        }
+        if after <= HOLD_AFTER_END_MS + FADE_OUT_MS {
+            return MotionPhase::FadingOut {
+                index: a.index,
+                alpha: 1.0 - (after - HOLD_AFTER_END_MS) as f32 / FADE_OUT_MS as f32,
+            };
+        }
+        match self.units.get(a.index + 1) {
+            Some(next) if next.start_ms.saturating_sub(at_ms) <= PREROLL_MS => {
+                MotionPhase::PreRoll {
+                    index: a.index + 1,
+                    alpha: preroll_alpha(next.start_ms, at_ms),
+                }
+            }
+            _ => MotionPhase::Idle,
+        }
+    }
+
+    /// Camera during pre-roll: travels from the previous point onto `index`
+    /// over the pre-roll window. Reduced motion snaps onto the upcoming unit
+    /// without travel, while its text still fades in.
+    pub fn preroll_camera(&self, at_ms: u64, index: usize, reduced: bool) -> Camera {
+        if reduced {
+            let (x, y) = plane_point(index);
+            return Camera { x, y, settled: 1.0 };
+        }
+        let start = self.start_ms(index).unwrap_or(at_ms);
+        let from = start.saturating_sub(PREROLL_MS);
+        camera(index, at_ms.saturating_sub(from), PREROLL_MS as f32)
     }
 
     /// The text of unit `index`, borrowed from the document it was built from.
@@ -455,6 +656,7 @@ mod tests {
             crate::lrc::Line {
                 at_ms: 1_000,
                 text: "b".into(),
+                end_ms: None,
             },
         );
         let t = Track::from_lyrics(&l);
@@ -523,6 +725,165 @@ mod tests {
         let l = Lyrics::parse_lrc("[00:01.00]a\n[00:05.00]b\n[00:09.00]c\n").unwrap();
         let lt = Track::from_lyrics(&l);
         assert_eq!(lt.camera_at(8_990, false), camera(1, 3_990, lt.ease_ms(1)));
+    }
+
+    /// Two word-timed lines: the first carries a published line end, the second
+    /// does not. Units: 1000, 2000 (line 0), 6000, 7000 (line 1).
+    fn phase_doc() -> Lyrics {
+        let mut l = Lyrics::parse_lrc("[00:01.00]a b\n[00:06.00]c d\n").unwrap();
+        l.timing = TimingQuality::WordSync;
+        l.words = vec![
+            vec![
+                Word {
+                    at_ms: 1_000,
+                    text: "a ".into(),
+                },
+                Word {
+                    at_ms: 2_000,
+                    text: "b".into(),
+                },
+            ],
+            vec![
+                Word {
+                    at_ms: 6_000,
+                    text: "c ".into(),
+                },
+                Word {
+                    at_ms: 7_000,
+                    text: "d".into(),
+                },
+            ],
+        ];
+        l.lines[0].end_ms = Some(3_000);
+        l
+    }
+
+    #[test]
+    fn the_pre_intro_rolls_in_only_when_the_first_unit_is_close() {
+        let t = Track::from_lyrics(&phase_doc());
+        assert_eq!(t.state(0, true, false), MotionPhase::Idle);
+        match t.state(800, true, false) {
+            MotionPhase::PreRoll { index: 0, alpha } => assert!((alpha - 0.2).abs() < 1e-4),
+            other => panic!("expected pre-roll, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_bridge_goes_active_then_fades_then_idles_then_pre_rolls() {
+        let t = Track::from_lyrics(&phase_doc());
+        // Unit 1 ends at the published line end, 3000; the next starts at 6000.
+        assert_eq!(t.end_ms(1), 3_000);
+        assert_eq!(
+            t.state(4_400, true, false),
+            MotionPhase::Active {
+                index: 1,
+                alpha: 1.0
+            }
+        );
+        match t.state(4_750, true, false) {
+            MotionPhase::FadingOut { index: 1, alpha } => assert!((alpha - 0.5).abs() < 1e-4),
+            other => panic!("expected fade-out, got {other:?}"),
+        }
+        assert_eq!(t.state(5_100, true, false), MotionPhase::Idle);
+        match t.state(5_800, true, false) {
+            MotionPhase::PreRoll { index: 2, alpha } => assert!((alpha - 0.2).abs() < 1e-4),
+            other => panic!("expected pre-roll, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_pause_holds_a_word_and_drops_a_bridge() {
+        let t = Track::from_lyrics(&phase_doc());
+        // Frozen inside the first word: still lit, however long the pause.
+        assert_eq!(
+            t.state(1_500, false, false),
+            MotionPhase::Active {
+                index: 0,
+                alpha: 1.0
+            }
+        );
+        // A pure function: ten seconds of wall time is the same at_ms.
+        assert_eq!(t.state(1_500, false, false), t.state(1_500, false, false));
+        // Paused in the bridge, more than 2 s past the end: nothing to hold.
+        assert_eq!(t.state(5_100, false, false), MotionPhase::Idle);
+    }
+
+    #[test]
+    fn a_held_end_fades_out_like_playback() {
+        let t = Track::from_lyrics(&phase_doc());
+        let end = t.end_ms(3);
+        assert_eq!(end, 8_200, "last word with no line end is capped at 1200");
+        match t.state(end + 1_750, false, true) {
+            MotionPhase::FadingOut { index: 3, alpha } => assert!((alpha - 0.5).abs() < 1e-4),
+            other => panic!("expected fade-out, got {other:?}"),
+        }
+        assert_eq!(t.state(end + 2_100, false, true), MotionPhase::Idle);
+    }
+
+    #[test]
+    fn ends_fall_back_to_the_next_start_with_a_cap() {
+        // Word: the last word of a line without a published end uses the next
+        // unit's start, capped at 1200 ms.
+        let mut w = Lyrics::parse_lrc("[00:01.00]a b\n[00:02.80]c\n").unwrap();
+        w.timing = TimingQuality::WordSync;
+        w.words = vec![
+            vec![
+                Word {
+                    at_ms: 1_000,
+                    text: "a ".into(),
+                },
+                Word {
+                    at_ms: 1_500,
+                    text: "b".into(),
+                },
+            ],
+            Vec::new(),
+        ];
+        let t = Track::from_lyrics(&w);
+        // The next unit is 1300 ms away, so the cap wins.
+        assert_eq!(t.end_ms(1), 1_500 + 1_200);
+        // Line: the same rule with the 4000 ms cap.
+        let l = Lyrics::parse_lrc("[00:01.00]a\n[00:05.00]b\n[00:09.00]c\n").unwrap();
+        let t = Track::from_lyrics(&l);
+        assert_eq!(t.end_ms(0), 5_000, "the next line is inside the cap");
+        assert_eq!(t.end_ms(2), 9_000 + 4_000, "no next line: the cap");
+        // A published end wins over the guess.
+        let mut l = l;
+        l.lines[0].end_ms = Some(4_000);
+        let t = Track::from_lyrics(&l);
+        assert_eq!(t.end_ms(0), 4_000);
+    }
+
+    #[test]
+    fn the_end_does_not_change_the_ease_duration() {
+        let t = Track::from_lyrics(&phase_doc());
+        assert_eq!(t.units[1].duration_ms, 4_000);
+        assert_eq!(t.end_ms(1), 3_000);
+    }
+
+    #[test]
+    fn the_phase_is_pure_and_a_backward_seek_rewinds_it() {
+        let t = Track::from_lyrics(&phase_doc());
+        let late = t.state(5_800, true, false);
+        let early = t.state(1_200, true, false);
+        assert_ne!(early, late);
+        // Visiting the late position first changes nothing.
+        assert_eq!(early, t.state(1_200, true, false));
+    }
+
+    #[test]
+    fn reduced_motion_pre_roll_snaps_the_camera_but_keeps_the_fade() {
+        let t = Track::from_lyrics(&phase_doc());
+        let snapped = t.preroll_camera(5_800, 2, true);
+        assert_eq!(snapped.settled, 1.0);
+        assert_eq!((snapped.x, snapped.y), plane_point(2));
+        let travelling = t.preroll_camera(5_800, 2, false);
+        assert!(travelling.settled < 1.0, "the pre-roll camera travels");
+        // The text fade is the phase's, independent of the camera.
+        match t.state(5_800, true, false) {
+            MotionPhase::PreRoll { alpha, .. } => assert!(alpha > 0.0 && alpha < 1.0),
+            other => panic!("expected pre-roll, got {other:?}"),
+        }
     }
 
     #[test]

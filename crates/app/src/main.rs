@@ -38,7 +38,7 @@ use record::{Command, MonoClock, Observation, Reading, RealClock, Recorder};
 
 use island_core::anim::{Animated, Spring};
 use island_core::layout;
-use island_core::playback::{DemoSource, PlaybackSource, PositionClock, Snapshot};
+use island_core::playback::{Decision, DemoSource, PlaybackSource, PositionClock, Snapshot};
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::mpsc::{Receiver, Sender};
@@ -1660,48 +1660,85 @@ impl App {
     }
 
     /// One fullscreen frame, driven by the same clock and offsets as the band.
-    /// Returns whether any motion (camera travel or word cross-fade) is still
-    /// in flight.
+    /// Returns whether any motion is still in flight.
     fn paint_full(&mut self, now: Instant) -> bool {
         let position_ms = self.position_ms(now);
         let at_ms = (position_ms + self.lyric_offset + self.track_offset).max(0.0) as u64;
         let title = self.snap.track.as_ref().map_or("", |t| t.title.as_str());
+        // The clock's own state, not the player's claim: `at_ms` comes from it,
+        // and `paint` already uses the same predicate for the band. The end
+        // hold is the one case where "not running" is not "paused".
+        let is_playing = self.clock.is_running();
+        let held_at_end = self.playback_log.held_at_end();
 
-        // The M3 lyric trace used to die at the band: frame() returns before
-        // the band's paint. Same gate and same format here, so fullscreen
-        // motion is observable under ISLAND_TRACE=1 too.
-        let view = self.lyrics.as_ref().and_then(|l| lyric_at(l, at_ms));
-        if let Some(view) = view {
-            if std::env::var_os("ISLAND_TRACE").is_some() {
-                let t = self.t_start.elapsed().as_millis() as u64;
-                if self.lyric_trace.due(view.index, view.index, t) {
-                    let text: String = self.lyrics.as_ref().map_or_else(String::new, |l| {
-                        l.lines[view.index].text.chars().take(40).collect()
-                    });
-                    self.trace_lyric(
-                        t,
-                        position_ms,
-                        at_ms,
-                        view.index,
-                        view.index,
-                        view.fill,
-                        view.next,
-                        &text,
-                    );
-                }
-            }
-        } else {
-            self.lyric_trace.reset();
-        }
-
-        self.full.paint(
+        let painted = self.full.paint(
             self.hwnd_full,
             self.lyrics.as_ref(),
             self.lyrics_generation,
             at_ms,
+            is_playing,
+            held_at_end,
             self.full_reduced,
             title,
-        )
+        );
+        // The M3 lyric trace used to die at the band: frame() returns before
+        // the band's paint. Same gate and same format here, so fullscreen
+        // motion is observable under ISLAND_TRACE=1 too.
+        self.trace_fullscreen_lyric(position_ms, at_ms, painted.phase, painted.line);
+        painted.in_flight
+    }
+
+    /// Trace what the fullscreen surface actually drew.
+    ///
+    /// `sel` is the state machine's selected unit and `drawn` the unit whose
+    /// text was laid out. They agree while a unit is active or fading; during
+    /// pre-roll the upcoming unit is drawn while the selection is still the
+    /// previous one, and while idle nothing is drawn (`drawn = 0`).
+    fn trace_fullscreen_lyric(
+        &mut self,
+        position_ms: f64,
+        at_ms: u64,
+        phase: island_core::motion::MotionPhase,
+        line: Option<usize>,
+    ) {
+        use island_core::motion::MotionPhase;
+        if std::env::var_os("ISLAND_TRACE").is_none() {
+            return;
+        }
+        let t = self.t_start.elapsed().as_millis() as u64;
+        let (sel, drawn, fill) = match phase {
+            MotionPhase::Idle => (0, 0, 0.0),
+            MotionPhase::PreRoll { index, alpha } => (index.saturating_sub(1), index, alpha),
+            MotionPhase::Active { index, .. } => {
+                // The karaoke sweep is the interesting number while active;
+                // the phase alpha is always 1.
+                let fill = self
+                    .lyrics
+                    .as_ref()
+                    .zip(line)
+                    .map_or(1.0, |(l, i)| l.fill(i, at_ms));
+                (index, index, fill)
+            }
+            MotionPhase::FadingOut { index, alpha } => (index, index, alpha),
+        };
+        if !self.lyric_trace.due(sel, drawn, t) {
+            return;
+        }
+        let text: String = self
+            .lyrics
+            .as_ref()
+            .zip(line)
+            .map_or_else(String::new, |(l, i)| {
+                l.lines
+                    .get(i)
+                    .map_or_else(String::new, |line| line.text.chars().take(40).collect())
+            });
+        let next = self
+            .lyrics
+            .as_ref()
+            .zip(line)
+            .and_then(|(l, i)| l.next_index(i));
+        self.trace_lyric(t, position_ms, at_ms, sel, drawn, fill, next, &text);
     }
 
     /// One `[trace] lyric` line, the M3 format byte for byte. The gate lives in
@@ -2264,6 +2301,10 @@ struct PlaybackLog {
     recorder: Option<Recorder>,
     tracing: bool,
     seq: u32,
+    /// The clock's verdict on the latest reading. Kept because the app needs
+    /// to know about the end hold, and the clock's decision is otherwise only
+    /// traced or recorded.
+    last_decision: Option<Decision>,
 }
 
 impl PlaybackLog {
@@ -2273,7 +2314,14 @@ impl PlaybackLog {
             recorder,
             tracing: std::env::var_os("ISLAND_TRACE").is_some(),
             seq: 0,
+            last_decision: None,
         }
+    }
+
+    /// Whether the clock is holding the bar at the end of the track. A held
+    /// end is not a pause: the lyric still finishes its fade.
+    fn held_at_end(&self) -> bool {
+        self.last_decision == Some(Decision::HeldAtEnd)
     }
 
     fn enabled(&self) -> bool {
@@ -2298,6 +2346,7 @@ impl PlaybackLog {
         obs.seq = self.seq;
         obs.t_mono_ms = self.clock.at_ms(at);
         let reading = Reading::take(clock, snap, self.clock.base(), at, initial);
+        self.last_decision = reading.decision;
         if self.tracing {
             trace_observation(&obs, reading);
         }

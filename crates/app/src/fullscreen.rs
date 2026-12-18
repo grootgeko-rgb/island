@@ -155,13 +155,6 @@ impl FrameRing {
     }
 }
 
-/// Whether the word cross-fade is still running: the selected unit's reveal
-/// has not finished its ease window. The camera's own travel is read off
-/// `Camera::settled`, which the lookahead may keep below 1 for longer.
-fn crossfade(started: bool, age_ms: u64, ease_ms: f32) -> bool {
-    started && (age_ms as f32) < ease_ms
-}
-
 /// Linear-interpolated percentile of a sorted sample.
 fn percentile(sorted: &[f32; FRAME_SAMPLES], p: f64) -> f32 {
     let rank = p * (sorted.len() - 1) as f64;
@@ -172,6 +165,37 @@ fn percentile(sorted: &[f32; FRAME_SAMPLES], p: f64) -> f32 {
     } else {
         sorted[lo] + (sorted[hi] - sorted[lo]) * (rank - lo as f64) as f32
     }
+}
+
+/// What one fullscreen frame showed: the phase drives the lyric trace, the
+/// line names its text, and the flag drives the frame timer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Painted {
+    pub phase: motion::MotionPhase,
+    /// Lyric line of the shown unit, for the trace's text.
+    pub line: Option<usize>,
+    /// Any motion still in flight (camera travel, cross-fade, pre-roll).
+    pub in_flight: bool,
+}
+
+impl Painted {
+    fn idle() -> Self {
+        Self {
+            phase: motion::MotionPhase::Idle,
+            line: None,
+            in_flight: false,
+        }
+    }
+}
+
+/// Whether a frame still has motion to deliver: the camera is travelling, or
+/// a pre-roll / fade-out is changing the text's opacity.
+fn in_flight(phase: motion::MotionPhase, cam: motion::Camera) -> bool {
+    cam.settled < 1.0
+        || matches!(
+            phase,
+            motion::MotionPhase::PreRoll { .. } | motion::MotionPhase::FadingOut { .. }
+        )
 }
 
 /// Owns the fullscreen back buffer and the GDI objects reused every frame.
@@ -412,9 +436,8 @@ impl Fullscreen {
         self.size = (0, 0);
     }
 
-    /// Paint one frame. Returns whether any motion is still in flight (camera
-    /// travel or word cross-fade), so the caller can keep the frame timer fast
-    /// until it settles.
+    /// Paint one frame. The returned phase is what the trace reports; the
+    /// in-flight flag keeps the frame timer fast until the motion settles.
     #[allow(clippy::too_many_arguments)]
     pub fn paint(
         &mut self,
@@ -422,16 +445,18 @@ impl Fullscreen {
         lyrics: Option<&Lyrics>,
         lyrics_key: u64,
         at_ms: u64,
+        is_playing: bool,
+        held_at_end: bool,
         reduced: bool,
         title: &str,
-    ) -> bool {
+    ) -> Painted {
         let mut rc: RECT = unsafe { std::mem::zeroed() };
         if unsafe { GetClientRect(hwnd, &mut rc) } == 0 {
-            return false;
+            return Painted::idle();
         }
         let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
         if w <= 0 || h <= 0 {
-            return false;
+            return Painted::idle();
         }
         self.ensure(w, h);
 
@@ -444,8 +469,7 @@ impl Fullscreen {
         unsafe { FillRect(self.dc, &full, self.bg) };
 
         let (cx, cy) = (w as f32 * 0.5, h as f32 * 0.5);
-        let mut travelling = false;
-        let mut crossfading = false;
+        let mut painted = Painted::idle();
         let mut message = None;
 
         if let Some(lyrics) = lyrics {
@@ -460,67 +484,78 @@ impl Fullscreen {
                     // moved out for the pass and put back after: a move, not an
                     // allocation.
                     let track = std::mem::take(&mut self.track.track);
-                    // Before the first line starts, hold on it dimly rather than
-                    // showing an empty screen through the intro.
-                    let (index, age, started) = match track.active(at_ms) {
-                        Some(active) => (active.index, active.age_ms, true),
-                        None => (0, 0, false),
+                    let phase = track.state(at_ms, is_playing, held_at_end);
+                    // Pre-roll drives the camera onto the upcoming unit;
+                    // everything else uses the adaptive ease (and the word
+                    // lookahead) of the selected unit.
+                    let cam = match phase {
+                        motion::MotionPhase::PreRoll { index, .. } => {
+                            track.preroll_camera(at_ms, index, reduced)
+                        }
+                        _ => track.camera_at(at_ms, reduced),
                     };
-                    // The active unit's own ease: short words snap, long lines
-                    // glide. The camera leads it on word timing; the reveal
-                    // does not.
-                    let ease = track.ease_ms_for_active(at_ms);
-                    // Reduced motion keeps the word fade but cuts the camera
-                    // travel: a cross-fade is the least motion that still says
-                    // "this is the next line".
-                    let cam = track.camera_at(at_ms, reduced);
-                    travelling = cam.settled < 1.0;
-                    // The cross-fade runs on `age` even when reduced motion has
-                    // pinned the camera: that reveal is the motion the timer
-                    // must stay fast for.
-                    crossfading = crossfade(started, age, ease);
+                    painted = Painted {
+                        phase,
+                        line: phase.index().and_then(|i| track.line(i)),
+                        in_flight: in_flight(phase, cam),
+                    };
 
                     let base = (h as f32 * 0.16).clamp(40.0, 320.0);
-                    // Depth: the neighbours on either side, faint.
-                    for n in index.saturating_sub(3)..=(index + 3).min(track.len() - 1) {
-                        if n == index || (index > 0 && n == index - 1) {
-                            continue;
+                    match phase {
+                        // Idle hides the text; the background stays.
+                        motion::MotionPhase::Idle => {}
+                        motion::MotionPhase::PreRoll { index, alpha } => {
+                            self.draw_unit(
+                                &track,
+                                lyrics,
+                                index,
+                                cam,
+                                cx,
+                                cy,
+                                base,
+                                w,
+                                alpha.max(0.02),
+                            );
                         }
-                        let alpha = if n == index + 1 { 0.10 } else { 0.06 };
-                        self.draw_unit(&track, lyrics, n, cam, cx, cy, base, w, alpha);
+                        motion::MotionPhase::Active { index, alpha }
+                        | motion::MotionPhase::FadingOut { index, alpha } => {
+                            // Depth: the neighbours on either side, faint.
+                            for n in index.saturating_sub(3)..=(index + 3).min(track.len() - 1) {
+                                if n == index || (index > 0 && n == index - 1) {
+                                    continue;
+                                }
+                                let alpha = if n == index + 1 { 0.10 } else { 0.06 };
+                                self.draw_unit(&track, lyrics, n, cam, cx, cy, base, w, alpha);
+                            }
+                            if index > 0 {
+                                self.draw_unit(
+                                    &track,
+                                    lyrics,
+                                    index - 1,
+                                    cam,
+                                    cx,
+                                    cy,
+                                    base,
+                                    w,
+                                    motion::previous_alpha(cam.settled),
+                                );
+                            }
+                            if cam.settled < 1.0 && !reduced && index > 0 {
+                                self.trail(index, cam, cx, cy);
+                            }
+                            self.draw_unit(
+                                &track,
+                                lyrics,
+                                index,
+                                cam,
+                                cx,
+                                cy,
+                                base,
+                                w,
+                                alpha.max(0.02),
+                            );
+                        }
                     }
-                    if index > 0 {
-                        self.draw_unit(
-                            &track,
-                            lyrics,
-                            index - 1,
-                            cam,
-                            cx,
-                            cy,
-                            base,
-                            w,
-                            motion::previous_alpha(cam.settled),
-                        );
-                    }
-                    if travelling && !reduced && index > 0 {
-                        self.trail(index, cam, cx, cy);
-                    }
-                    let reveal = if started {
-                        motion::reveal(age, ease)
-                    } else {
-                        0.22
-                    };
-                    self.draw_unit(
-                        &track,
-                        lyrics,
-                        index,
-                        cam,
-                        cx,
-                        cy,
-                        base,
-                        w,
-                        reveal.max(0.02),
-                    );
                     self.track.track = track;
                 }
             }
@@ -557,7 +592,7 @@ impl Fullscreen {
             // default paint handler does not run for nothing.
             ValidateRect(hwnd, ptr::null());
         }
-        travelling || crossfading
+        painted
     }
 
     /// Record one painted frame for the `[trace] fullscreen frame` line.
@@ -624,13 +659,40 @@ mod tests {
         assert_eq!(percentile(&samples, 1.0), 119.0);
     }
 
-    /// The in-flight predicate: the cross-fade lasts exactly the active
-    /// unit's ease, and nothing is in flight before the first unit starts.
+    /// The in-flight predicate: camera travel and the pre-roll / fade-out
+    /// cross-fades keep the 16 ms timer; a fully settled Active frame does not.
     #[test]
-    fn the_cross_fade_follows_the_active_ease() {
-        assert!(!crossfade(false, 0, 100.0), "nothing started yet");
-        assert!(crossfade(true, 0, 100.0));
-        assert!(crossfade(true, 99, 100.0));
-        assert!(!crossfade(true, 100, 100.0), "the reveal is complete");
+    fn in_flight_covers_travel_and_the_phase_cross_fades() {
+        let settled = motion::Camera {
+            x: 0.0,
+            y: 0.0,
+            settled: 1.0,
+        };
+        let moving = motion::Camera {
+            x: 0.0,
+            y: 0.0,
+            settled: 0.5,
+        };
+        let active = motion::MotionPhase::Active {
+            index: 1,
+            alpha: 1.0,
+        };
+        assert!(!in_flight(active, settled));
+        assert!(in_flight(active, moving), "camera travel is motion");
+        assert!(in_flight(
+            motion::MotionPhase::PreRoll {
+                index: 2,
+                alpha: 0.5
+            },
+            settled
+        ));
+        assert!(in_flight(
+            motion::MotionPhase::FadingOut {
+                index: 1,
+                alpha: 0.5
+            },
+            settled
+        ));
+        assert!(!in_flight(motion::MotionPhase::Idle, settled));
     }
 }
