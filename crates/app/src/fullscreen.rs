@@ -116,7 +116,11 @@ const FRAME_SAMPLES: usize = 120;
 
 /// Frame times of the last window, plus the process counters at its start.
 /// A fixed array: recording a frame never allocates.
-struct FrameRing {
+///
+/// Shared with the D3D render thread (`d3d.rs`), which feeds it Clear +
+/// Present durations while the GDI painter is bypassed. Only one of the two
+/// feeds it at a time, so the trace lines never duplicate.
+pub(crate) struct FrameRing {
     ms: [f32; FRAME_SAMPLES],
     /// Delivery interval between consecutive paints, same window.
     interval_ms: [f32; FRAME_SAMPLES],
@@ -126,7 +130,7 @@ struct FrameRing {
 }
 
 impl FrameRing {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             ms: [0.0; FRAME_SAMPLES],
             interval_ms: [0.0; FRAME_SAMPLES],
@@ -139,7 +143,7 @@ impl FrameRing {
     /// Record one painted frame. Every `FRAME_SAMPLES` frames, narrate the
     /// window: median and p99 frame time and delivery interval, CPU share and
     /// working set.
-    fn record(&mut self, elapsed: Duration) {
+    pub(crate) fn record(&mut self, elapsed: Duration) {
         let now = Instant::now();
         let cpu = crate::process_cpu_100ns();
         let (start, cpu_start) = *self.window.get_or_insert((now, cpu));
@@ -855,6 +859,13 @@ impl Fullscreen {
     /// Record one painted frame for the `[trace] fullscreen frame` line.
     pub fn record_frame(&mut self, elapsed: Duration) {
         self.frames.record(elapsed);
+    }
+
+    /// The beat detector's shared state, when the session is running. The
+    /// snapshot publisher reads it without consuming the GDI painter's
+    /// ripple cursor (each side keeps its own sequence).
+    pub fn beat_atoms(&self) -> Option<&crate::beat::BeatAtoms> {
+        self.beat.as_ref().map(|beat| beat.atoms())
     }
 
     /// Start loopback beat capture for this fullscreen session unless motion

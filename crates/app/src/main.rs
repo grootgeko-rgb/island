@@ -25,6 +25,7 @@ mod art;
 mod autostart;
 mod beat;
 mod build_info;
+mod d3d;
 mod fullscreen;
 mod json;
 mod lyrics;
@@ -279,6 +280,19 @@ fn tick_ms(
     }
 }
 
+/// Whether an open should try the D3D11 presenter: never under reduced motion
+/// (the solid backdrop is the whole frame), never after a failure, and never
+/// when the runtime escape hatch is set.
+fn want_d3d(reduced: bool, failed: bool, force_gdi: bool) -> bool {
+    !reduced && !failed && !force_gdi
+}
+
+/// `ISLAND_FORCE_GDI=1` forces the GDI painter, for the fallback smoke and for
+/// debugging a D3D regression without a code change.
+fn force_gdi() -> bool {
+    std::env::var_os("ISLAND_FORCE_GDI").is_some()
+}
+
 /// Stand-in for a real spectrum analyser: three bars drifting at different
 /// rates while playing, flat when not. Honest about what it is — the artwork
 /// slot and the lyric line are the things worth attention.
@@ -511,6 +525,19 @@ struct App {
     full: fullscreen::Fullscreen,
     /// The reduced-motion preference, read when fullscreen opens.
     full_reduced: bool,
+    /// The D3D11 background presenter, when it is running. `None` under
+    /// reduced motion, when GDI is forced, or after a D3D failure: in every
+    /// one of those cases `Fullscreen::paint` is the renderer.
+    d3d: Option<d3d::Session>,
+    /// Snapshot handoff to the render thread. The UI thread is its only
+    /// writer; the render thread only reads, and neither ever blocks.
+    d3d_snap: std::sync::Arc<d3d::SnapshotCell>,
+    /// A D3D failure is permanent for this process: retrying on the next open
+    /// would repeat the same failure and the same trace line.
+    d3d_failed: bool,
+    /// Onset cursor for the snapshot. The GDI painter keeps its own, so the
+    /// two never consume each other's onsets.
+    d3d_beat_seq: u32,
 
     expand: Animated,
     shown: Animated,
@@ -653,6 +680,10 @@ impl App {
                 fullscreen: false,
                 full: fullscreen::Fullscreen::new(),
                 full_reduced: false,
+                d3d: None,
+                d3d_snap: std::sync::Arc::new(d3d::SnapshotCell::new()),
+                d3d_failed: false,
+                d3d_beat_seq: 0,
                 expand: Animated::new(0.0),
                 shown: Animated::new(0.0),
                 open: opts.selftest,
@@ -907,6 +938,13 @@ impl App {
     // --- clock ------------------------------------------------------------
 
     fn arm_anim(&self) {
+        // In D3D fullscreen the render thread's Present is the cadence. Arming
+        // the 15 ms timer as well would only wake the UI thread to do nothing;
+        // the band is hidden for the whole session. Band and GDI-fallback
+        // cadences are untouched.
+        if self.fullscreen && self.d3d.is_some() {
+            return;
+        }
         unsafe { SetTimer(self.hwnd_island, TIMER_ANIM, FRAME_MS, None) };
     }
 
@@ -924,6 +962,11 @@ impl App {
         // Fullscreen owns the frame while it is open: the band is off the
         // compositor, and this loop is already the one running.
         if self.fullscreen {
+            if self.d3d.is_some() {
+                // The render thread presents and feeds the frame trace; the UI
+                // thread has nothing to paint and must not re-arm the timer.
+                return;
+            }
             if moving || !self.painted || self.dirty || self.presenting() {
                 self.dirty = false;
                 let paint_start = Instant::now();
@@ -1123,6 +1166,10 @@ impl App {
             || before.3 != self.clock.is_running()
             || (before.2 - self.snap.position_ms).abs() >= 1.0;
         self.dirty |= changed;
+        // The render thread may have died since the last poll; if so this
+        // hands the surface back to GDI. Then tell it where playback is.
+        self.check_d3d();
+        self.publish_snapshot(Instant::now());
     }
 
     /// Identity of the track, used to notice changes without comparing fields.
@@ -1634,6 +1681,10 @@ impl App {
                 trace("fullscreen: Esc hotkey unavailable; relying on focus");
             }
         }
+        // The present thread replaces the 15 ms timer for this session; when
+        // it cannot start, the GDI painter is the fallback.
+        self.start_d3d();
+        self.publish_snapshot(Instant::now());
         self.painted = false;
         self.last_tick = Instant::now();
         self.arm_anim();
@@ -1648,6 +1699,11 @@ impl App {
         trace("fullscreen close");
         // Esc promises the collapsed state, not whatever the card was before.
         self.open = false;
+        // Stop presenting before the window is hidden: the join is what
+        // releases the swapchain, views, device and context, and Present on a
+        // hidden window is the one path that could spin.
+        self.d3d = None;
+        self.d3d_beat_seq = 0;
         unsafe {
             UnregisterHotKey(self.hwnd_full, FULLSCREEN_HOTKEY_ID);
             ShowWindow(self.hwnd_full, SW_HIDE);
@@ -1665,7 +1721,70 @@ impl App {
         self.arm_anim();
     }
 
-    /// One fullscreen frame, driven by the same clock and offsets as the band.
+    /// Start the D3D11 present thread for this session, or leave `d3d` empty
+    /// so the GDI painter renders. A failure is traced once and is permanent
+    /// for the process.
+    fn start_d3d(&mut self) {
+        let force = force_gdi();
+        if !want_d3d(self.full_reduced, self.d3d_failed, force) {
+            if force {
+                trace("d3d11 disabled by ISLAND_FORCE_GDI; using GDI");
+            }
+            return;
+        }
+        match d3d::Session::start(self.hwnd_full, std::sync::Arc::clone(&self.d3d_snap)) {
+            Ok(session) => {
+                trace("d3d11 present thread started");
+                self.d3d = Some(session);
+            }
+            Err(err) => {
+                self.d3d_failed = true;
+                trace(&format!("d3d11 init failed: {err}; using GDI"));
+            }
+        }
+    }
+
+    /// Notice a render thread that died (Present or resize failure) and hand
+    /// the surface back to the GDI painter.
+    fn check_d3d(&mut self) {
+        if !self.d3d.as_ref().is_some_and(|session| !session.is_alive()) {
+            return;
+        }
+        trace("d3d11 render thread exited; using GDI");
+        self.d3d = None;
+        self.d3d_failed = true;
+        self.painted = false;
+        self.dirty = true;
+        self.arm_anim();
+    }
+
+    /// Publish what the render thread may need. Called when fullscreen opens
+    /// and on every playback poll; 3.3a's renderer consumes none of it yet,
+    /// so the 500 ms poll cadence is enough until 3.3b adds text.
+    fn publish_snapshot(&mut self, now: Instant) {
+        if self.d3d.is_none() {
+            return;
+        }
+        let position_ms = self.position_ms(now);
+        let at_ms = (position_ms + self.lyric_offset + self.track_offset).max(0.0) as u64;
+        let mut beat_seq = self.d3d_beat_seq;
+        let mut bass_energy = 0.0;
+        if let Some(atoms) = self.full.beat_atoms() {
+            if let Some((seq, _peak)) = atoms.take_onset(beat_seq) {
+                beat_seq = seq;
+            }
+            bass_energy = atoms.bass_energy();
+        }
+        self.d3d_beat_seq = beat_seq;
+        self.d3d_snap.store(d3d::Snapshot {
+            at_ms,
+            is_playing: self.clock.is_running(),
+            held_at_end: self.playback_log.held_at_end(),
+            track_gen: self.lyrics_generation,
+            beat_seq,
+            bass_energy,
+        });
+    }
     /// Returns whether any motion is still in flight.
     fn paint_full(&mut self, now: Instant) -> bool {
         let position_ms = self.position_ms(now);
@@ -2196,6 +2315,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let app = app_ptr(hwnd);
             if !app.is_null() {
                 tray::remove(hwnd, tray::TRAY_ID, (*app).tray_icon.take());
+                // Join the render thread while its window still exists (even
+                // if the quit did not come through Esc).
+                (*app).d3d = None;
             }
             PostQuitMessage(0);
             0
@@ -3394,6 +3516,17 @@ mod tests {
         assert_eq!(tick_ms(true, false, false, false, false, 1.0), None);
         // A window morph always wins.
         assert_eq!(tick_ms(true, false, false, true, true, 1.0), Some(FRAME_MS));
+    }
+
+    /// The D3D presenter is only tried when it can mean something: reduced
+    /// motion keeps the solid GDI backdrop, a past failure is permanent, and
+    /// `ISLAND_FORCE_GDI` is the runtime escape hatch.
+    #[test]
+    fn the_d3d_presenter_is_skipped_under_reduced_motion_failure_or_force() {
+        assert!(want_d3d(false, false, false));
+        assert!(!want_d3d(true, false, false), "reduced motion is GDI-only");
+        assert!(!want_d3d(false, true, false), "a failure is not retried");
+        assert!(!want_d3d(false, false, true), "forced GDI");
     }
 
     /// The M3 trace gate: a change is logged at once, a steady reading every
