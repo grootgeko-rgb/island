@@ -1,42 +1,76 @@
-//! D3D11 background presenter for the fullscreen surface (3.3a).
+//! D3D11 presenter and D2D/DWrite lyric surface for the fullscreen window (3.3).
 //!
-//! The GDI painter in `fullscreen.rs` stays the fallback: it runs under
-//! reduced motion, when `ISLAND_FORCE_GDI` is set, and whenever the D3D11
-//! device or swapchain cannot be created. When this module runs, it owns
-//! fullscreen presentation: a flip-discard swapchain bound to `hwnd_full`,
-//! cleared to the Mist dark and presented at vsync from its own thread.
+//! The GDI painter in `fullscreen.rs` stays the fallback: it runs under reduced
+//! motion, when `ISLAND_FORCE_GDI` is set, and whenever the D3D11 device or
+//! swapchain cannot be created. When this module runs, it owns fullscreen
+//! presentation: a flip-discard swapchain bound to `hwnd_full`, cleared to the
+//! Mist dark and presented at vsync from its own thread, with the lyric window
+//! and the light trail drawn through Direct2D on the same back buffer.
 //!
-//! 3.3a draws the background only: no D2D, no DWrite, no shader, no lyric text.
 //! The render thread never touches the GDI surface, the motion model or the
 //! player clock. What it needs from the UI thread crosses through
-//! [`SnapshotCell`], a seqlock that never blocks either side.
+//! [`SnapshotCell`] (Copy scalars, a seqlock) and [`DocumentCell`] (the lyric
+//! document and title, a mutex only taken when they change). Neither handoff
+//! blocks the UI thread: the seqlock never waits, and the document lock is
+//! uncontended except on the frame that reloads it.
+//!
+//! The background is the flat Mist dark in 3.3b; the liquid shader of 3.4
+//! replaces it.
 
 use std::ffi::c_void;
 use std::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use island_core::lrc::{Lyrics, TimingQuality};
+use island_core::motion::{self, MotionPhase};
+
+use windows::core::{Interface, PCWSTR};
 use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_OPEN,
+    D2D1_PIXEL_FORMAT,
+};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1CreateFactory, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1Image,
+    ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
+    D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1,
     D3D_FEATURE_LEVEL_11_0,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11RenderTargetView, ID3D11Texture2D,
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat,
+    IDWriteTextLayout, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL,
+    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_TEXT_METRICS,
+    DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory2, IDXGIAdapter, IDXGIFactory2, IDXGIOutput, IDXGISwapChain1,
-    DXGI_CREATE_FACTORY_FLAGS, DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
-    DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    CreateDXGIFactory2, IDXGIAdapter, IDXGIDevice, IDXGIFactory2, IDXGIOutput, IDXGISurface,
+    IDXGISwapChain1, DXGI_CREATE_FACTORY_FLAGS, DXGI_PRESENT, DXGI_SCALING_STRETCH,
+    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+use windows_numerics::Vector2;
 use windows_sys::Win32::Foundation::RECT;
 use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
+
+use crate::fullscreen::{
+    draw_order, fit_font_size, font_floor, trail_pen, trail_pen_alpha, trail_points,
+    wrap_two_lines, FrameRing, MAX_WIDTH_FRACTION, TRAIL_PENS, TRAIL_STEPS, TRAIL_WIDTH,
+};
 
 /// How long the UI thread waits for a new render thread to report init. The
 /// normal case is tens of milliseconds; this only bounds a stuck driver.
@@ -50,24 +84,46 @@ const JOIN_TIMEOUT: Duration = Duration::from_millis(500);
 /// spinning while the compositor has nothing to show.
 const DXGI_STATUS_OCCLUDED: u32 = 0x087A_0001;
 
+/// The text family ladder: the Windows 11 display face, then the one every
+/// supported Windows has. Same order as the GDI painter's `make_font`.
+const FONT_FAMILY: &str = "Segoe UI Variable Display";
+const FONT_FAMILY_FALLBACK: &str = "Segoe UI";
+
+/// Layouts are measured unconstrained: wrapping is decided by the 2.3 helpers,
+/// never by DWrite.
+const MEASURE_MAX: f32 = 1.0e6;
+
 // --- snapshot handoff ------------------------------------------------------
 
-/// Everything the render thread may need from the UI thread, in 3.3a and
-/// later: the effective lyric position, the transport state, the lyric
-/// document identity and the beat atoms.
+/// Everything the render thread needs from the UI thread as plain scalars.
 ///
-/// Plain data on purpose: a seqlock can only copy a `Copy` payload, and a
-/// snapshot with references or a `String` would need a lock.
+/// `Copy` on purpose: a seqlock can only copy a fixed payload, and a snapshot
+/// with references or a `String` would need a lock. The lyric document itself
+/// crosses through [`DocumentCell`], keyed by `doc_gen`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Snapshot {
+    /// False until the first publish: the renderer then presents the clear
+    /// colour only, so it never traces a fabricated t=0 frame.
+    pub valid: bool,
     /// Playback position in ms after the global and per-track offsets.
     pub at_ms: u64,
+    /// The clock's position in ms before the offsets, for the trace's `raw=`.
+    pub raw_ms: u64,
+    /// `at_ms` was sampled this many ms into the process; the reader advances
+    /// it by wall time while the clock runs.
+    pub published_ms: u64,
+    pub lyric_offset: f32,
+    pub track_offset: f32,
     pub is_playing: bool,
     pub held_at_end: bool,
     /// Lyrics generation: moves when the lyric document is replaced.
     pub track_gen: u64,
+    /// Document serial: moves whenever [`DocumentCell`] is replaced.
+    pub doc_gen: u64,
     /// Latest onset sequence and bass energy from the beat detector.
     pub beat_seq: u32,
+    /// Peak of the onset that advanced `beat_seq`, for the onset trace.
+    pub onset_peak: f32,
     pub bass_energy: f32,
 }
 
@@ -81,9 +137,15 @@ pub struct Snapshot {
 pub struct SnapshotCell {
     seq: AtomicU64,
     at_ms: AtomicU64,
+    raw_ms: AtomicU64,
+    published_ms: AtomicU64,
+    lyric_offset: AtomicU32,
+    track_offset: AtomicU32,
     flags: AtomicU32,
     track_gen: AtomicU64,
+    doc_gen: AtomicU64,
     beat_seq: AtomicU32,
+    onset_peak: AtomicU32,
     bass_energy: AtomicU32,
 }
 
@@ -95,9 +157,15 @@ impl SnapshotCell {
         Self {
             seq: AtomicU64::new(0),
             at_ms: AtomicU64::new(0),
+            raw_ms: AtomicU64::new(0),
+            published_ms: AtomicU64::new(0),
+            lyric_offset: AtomicU32::new(0),
+            track_offset: AtomicU32::new(0),
             flags: AtomicU32::new(0),
             track_gen: AtomicU64::new(0),
+            doc_gen: AtomicU64::new(0),
             beat_seq: AtomicU32::new(0),
+            onset_peak: AtomicU32::new(0),
             bass_energy: AtomicU32::new(0),
         }
     }
@@ -111,6 +179,13 @@ impl SnapshotCell {
         // odd sequence number that announces them.
         fence(Ordering::Release);
         self.at_ms.store(snap.at_ms, Ordering::Relaxed);
+        self.raw_ms.store(snap.raw_ms, Ordering::Relaxed);
+        self.published_ms
+            .store(snap.published_ms, Ordering::Relaxed);
+        self.lyric_offset
+            .store(snap.lyric_offset.to_bits(), Ordering::Relaxed);
+        self.track_offset
+            .store(snap.track_offset.to_bits(), Ordering::Relaxed);
         let mut flags = 0;
         if snap.is_playing {
             flags |= FLAG_PLAYING;
@@ -120,7 +195,10 @@ impl SnapshotCell {
         }
         self.flags.store(flags, Ordering::Relaxed);
         self.track_gen.store(snap.track_gen, Ordering::Relaxed);
+        self.doc_gen.store(snap.doc_gen, Ordering::Relaxed);
         self.beat_seq.store(snap.beat_seq, Ordering::Relaxed);
+        self.onset_peak
+            .store(snap.onset_peak.to_bits(), Ordering::Relaxed);
         self.bass_energy
             .store(snap.bass_energy.to_bits(), Ordering::Relaxed);
         self.seq.store(seq.wrapping_add(2), Ordering::Release);
@@ -138,18 +216,32 @@ impl SnapshotCell {
             // Keep the payload reads between the two sequence reads.
             fence(Ordering::Acquire);
             let at_ms = self.at_ms.load(Ordering::Relaxed);
+            let raw_ms = self.raw_ms.load(Ordering::Relaxed);
+            let published_ms = self.published_ms.load(Ordering::Relaxed);
+            let lyric_offset = f32::from_bits(self.lyric_offset.load(Ordering::Relaxed));
+            let track_offset = f32::from_bits(self.track_offset.load(Ordering::Relaxed));
             let flags = self.flags.load(Ordering::Relaxed);
             let track_gen = self.track_gen.load(Ordering::Relaxed);
+            let doc_gen = self.doc_gen.load(Ordering::Relaxed);
             let beat_seq = self.beat_seq.load(Ordering::Relaxed);
+            let onset_peak = f32::from_bits(self.onset_peak.load(Ordering::Relaxed));
             let bass_energy = f32::from_bits(self.bass_energy.load(Ordering::Relaxed));
             fence(Ordering::Acquire);
             if self.seq.load(Ordering::Relaxed) == before {
                 return Snapshot {
+                    // The zero sequence is the never-written state.
+                    valid: before != 0,
                     at_ms,
+                    raw_ms,
+                    published_ms,
+                    lyric_offset,
+                    track_offset,
                     is_playing: flags & FLAG_PLAYING != 0,
                     held_at_end: flags & FLAG_HELD_AT_END != 0,
                     track_gen,
+                    doc_gen,
                     beat_seq,
+                    onset_peak,
                     bass_energy,
                 };
             }
@@ -164,11 +256,78 @@ impl Default for SnapshotCell {
     }
 }
 
+// --- document handoff ------------------------------------------------------
+
+/// The non-Copy half of the handoff: the lyric document and the track title.
+///
+/// Replaced only when the document or the title changes (a few times per
+/// track), and read only when the snapshot's `doc_gen` moved. The render
+/// thread builds its own `motion::Track` from `lyrics`, exactly as the GDI
+/// painter's `TrackCache` does, so both paths animate the same plane.
+pub struct Document {
+    /// Serial matching the snapshot's `doc_gen`.
+    pub doc_gen: u64,
+    /// Lyrics generation at the time of the store, the track trace's `key=`.
+    pub track_gen: u64,
+    pub lyrics: Option<Arc<Lyrics>>,
+    pub title: String,
+}
+
+/// The latest [`Document`], behind a mutex that is only contended on change.
+#[derive(Default)]
+pub struct DocumentCell {
+    slot: Mutex<Option<Arc<Document>>>,
+}
+
+impl DocumentCell {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Replace the document. Called from the UI thread.
+    pub fn store(&self, doc: Document) {
+        let mut slot = self
+            .slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *slot = Some(Arc::new(doc));
+    }
+
+    /// Clone the current document, if any. Called from the render thread; the
+    /// lock is held for one `Arc` clone.
+    pub fn load(&self) -> Option<Arc<Document>> {
+        self.slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
+/// Advance a published position by the wall time since it was published.
+///
+/// The UI thread samples the position clock at the poll cadence (500 ms);
+/// between samples the clock's own estimate is linear at 1x, so the renderer
+/// reconstructs the same estimate instead of showing a half-second-stale
+/// frame. A paused or end-held clock does not advance, and a snapshot from
+/// the future (another thread's later sample) never moves backwards.
+fn advance_ms(
+    at_ms: u64,
+    published_ms: u64,
+    now_ms: u64,
+    is_playing: bool,
+    held_at_end: bool,
+) -> u64 {
+    if !is_playing || held_at_end {
+        return at_ms;
+    }
+    at_ms.saturating_add(now_ms.saturating_sub(published_ms))
+}
+
 // --- session ---------------------------------------------------------------
 
 /// The running render thread. Dropping it stops and joins the thread (bounded),
-/// which is also when the swapchain, views and device are released: they are
-/// locals of the thread.
+/// which is also when the swapchain, device and D2D objects are released: they
+/// are locals of the thread.
 pub struct Session {
     stop: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
@@ -177,9 +336,14 @@ pub struct Session {
 
 impl Session {
     /// Spawn the render thread and wait, bounded, until it has created the
-    /// device and swapchain. `Err` means "use the GDI painter": the thread has
-    /// already exited, or will exit without presenting.
-    pub fn start(hwnd: *mut c_void, snap: Arc<SnapshotCell>) -> Result<Self, String> {
+    /// device, swapchain and text stack. `Err` means "use the GDI painter":
+    /// the thread has already exited, or will exit without presenting.
+    pub fn start(
+        hwnd: *mut c_void,
+        snap: Arc<SnapshotCell>,
+        doc: Arc<DocumentCell>,
+        t_start: Instant,
+    ) -> Result<Self, String> {
         let stop = Arc::new(AtomicBool::new(false));
         let alive = Arc::new(AtomicBool::new(true));
         let (ready_tx, ready_rx) = mpsc::channel();
@@ -191,7 +355,17 @@ impl Session {
         let hwnd = hwnd as usize;
         let join = std::thread::Builder::new()
             .name("d3d11-present".into())
-            .spawn(move || render_thread(hwnd, snap, thread_stop, thread_alive, ready_tx))
+            .spawn(move || {
+                render_thread(
+                    hwnd,
+                    snap,
+                    doc,
+                    t_start,
+                    thread_stop,
+                    thread_alive,
+                    ready_tx,
+                )
+            })
             .map_err(|err| format!("spawn: {err}"))?;
         match ready_rx.recv_timeout(INIT_TIMEOUT) {
             Ok(Ok(())) => Ok(Self {
@@ -244,42 +418,91 @@ impl Drop for Session {
 
 // --- render thread ---------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn render_thread(
     hwnd: usize,
     snap: Arc<SnapshotCell>,
+    doc: Arc<DocumentCell>,
+    t_start: Instant,
     stop: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
     ready: mpsc::Sender<Result<(), String>>,
 ) {
+    // D2D and DWrite are COM; this thread is fresh, so MTA is uncontended.
+    let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    if com.is_err() {
+        let _ = ready.send(Err(format!("CoInitializeEx 0x{:08X}", com.0 as u32)));
+        alive.store(false, Ordering::Relaxed);
+        return;
+    }
     let hwnd = HWND(hwnd as *mut c_void);
     let mut presenter = match Presenter::new(hwnd) {
         Ok(presenter) => presenter,
         Err(err) => {
             let _ = ready.send(Err(err));
             alive.store(false, Ordering::Relaxed);
+            unsafe { CoUninitialize() };
             return;
         }
     };
     if ready.send(Ok(())).is_err() || stop.load(Ordering::Relaxed) {
         alive.store(false, Ordering::Relaxed);
+        unsafe { CoUninitialize() };
         return;
     }
-    presenter.run(&snap, &stop);
+    presenter.run(&snap, &doc, t_start, &stop);
     alive.store(false, Ordering::Relaxed);
+    unsafe { CoUninitialize() };
 }
 
-/// The D3D11 objects, all created and released on the render thread.
+/// Everything drawn on the render thread: the D3D11 device's swapchain, the
+/// D2D context bound to its current back buffer, and the DWrite text stack.
 struct Presenter {
     hwnd: HWND,
     swap: IDXGISwapChain1,
-    /// `None` only while a resize is between buffers, or after a failed one.
-    rtv: Option<ID3D11RenderTargetView>,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
+    d2d: ID2D1DeviceContext,
+    /// Kept for the trail's per-draw path geometries.
+    factory: ID2D1Factory1,
+    text: TextEngine,
+    /// One brush for every draw: colour and opacity are set per item, so there
+    /// is no per-draw allocation.
+    brush: ID2D1SolidColorBrush,
+    ink: D2D1_COLOR_F,
+    bitmap_props: D2D1_BITMAP_PROPERTIES1,
     size: (u32, u32),
-    /// The Mist dark, linear in the swapchain's sRGB-less UNORM space: a
-    /// solid colour for 3.3a, the reduced-motion backdrop of 2.6.
-    color: [f32; 4],
+    bg: D2D1_COLOR_F,
+    /// Ladder rung and wrap per track unit, valid for `fit_gen`/`fit_size`.
+    fits: Vec<Option<UnitFit>>,
+    fit_gen: u64,
+    fit_size: (u32, u32),
+    /// The last drawn frame, kept in a plain texture: an unchanged frame is a
+    /// `CopyResource` instead of another D2D pass.
+    last: Option<ID3D11Texture2D>,
+    last_size: (u32, u32),
+    /// Inputs of the frame in `last`; equal means it can be reused.
+    scene: Option<SceneKey>,
+}
+
+/// Everything that changes the drawn picture in 3.3b. The clock and the karaoke
+/// fill are deliberately absent: neither reaches the pixels here.
+#[derive(PartialEq)]
+struct SceneKey {
+    doc_gen: u64,
+    size: (u32, u32),
+    phase: MotionPhase,
+    cam: motion::Camera,
+    items: [(usize, f32); motion::VisibleWindow::MAX],
+    len: usize,
+    message: Option<&'static str>,
+}
+
+/// What the 2.3 ladder decided for one unit: the rung and, at the floor, the
+/// two-line split.
+struct UnitFit {
+    size: u32,
+    wrap: Option<(String, String)>,
 }
 
 impl Presenter {
@@ -290,46 +513,129 @@ impl Presenter {
         }
         let (device, context) = create_device()?;
         let swap = create_swapchain(hwnd, size, &device)?;
-        let rtv = back_buffer_view(&swap, &device)?;
+        let dxgi_device: IDXGIDevice =
+            device.cast().map_err(|err| format!("IDXGIDevice: {err}"))?;
+        let factory: ID2D1Factory1 =
+            unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }
+                .map_err(|err| format!("D2D1CreateFactory: {err}"))?;
+        let d2d_device: ID2D1Device = unsafe { factory.CreateDevice(&dxgi_device) }
+            .map_err(|err| format!("ID2D1Factory1::CreateDevice: {err}"))?;
+        let d2d: ID2D1DeviceContext =
+            unsafe { d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE) }
+                .map_err(|err| format!("CreateDeviceContext: {err}"))?;
+        // D2D draws in DIPs; 96 dpi makes one DIP one pixel, the unit the GDI
+        // painter and the 2.3 ladder already use.
+        unsafe { d2d.SetDpi(96.0, 96.0) };
+        // Grayscale, not ClearType: the GDI painter rasterises with
+        // ANTIALIASED_QUALITY, so this is the same text look (and a third of
+        // the per-glyph blending work).
+        unsafe {
+            d2d.SetTextAntialiasMode(
+                windows::Win32::Graphics::Direct2D::D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+            );
+        };
+        let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }
+            .map_err(|err| format!("DWriteCreateFactory: {err}"))?;
+        let text = TextEngine::new(dwrite)?;
         let base = crate::mist::BASE;
+        let bg = D2D1_COLOR_F {
+            r: base[0] as f32 / 255.0,
+            g: base[1] as f32 / 255.0,
+            b: base[2] as f32 / 255.0,
+            a: 1.0,
+        };
+        let ink = D2D1_COLOR_F {
+            r: 0xfa as f32 / 255.0,
+            g: 0xfa as f32 / 255.0,
+            b: 0xff as f32 / 255.0,
+            a: 1.0,
+        };
+        let brush = unsafe { d2d.CreateSolidColorBrush(&ink, None) }
+            .map_err(|err| format!("CreateSolidColorBrush: {err}"))?;
+        let bitmap_props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_IGNORE,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            ..Default::default()
+        };
         Ok(Self {
             hwnd,
             swap,
-            rtv: Some(rtv),
             device,
             context,
+            d2d,
+            factory,
+            text,
+            brush,
+            ink,
+            bitmap_props,
             size,
-            color: [
-                base[0] as f32 / 255.0,
-                base[1] as f32 / 255.0,
-                base[2] as f32 / 255.0,
-                1.0,
-            ],
+            bg,
+            fits: Vec::new(),
+            fit_gen: u64::MAX,
+            fit_size: (0, 0),
+            last: None,
+            last_size: (0, 0),
+            scene: None,
         })
     }
 
-    /// Clear and present until `stop`. Present(1, 0) is the whole cadence: it
-    /// blocks at vsync, so this loop is the 60 Hz clock the UI thread no
-    /// longer has to provide.
-    fn run(&mut self, snap: &SnapshotCell, stop: &AtomicBool) {
-        // The 2.0 frame ring, now fed by the render thread: frame time is
-        // Clear + Present, interval is present-to-present. The GDI fallback
-        // keeps its own ring on the UI thread; only one path runs at a time.
-        let mut frames = crate::fullscreen::FrameRing::new();
+    /// Present until `stop`. Present(1, 0) is the whole cadence: it blocks at
+    /// vsync, so this loop is the clock the UI thread no longer provides.
+    fn run(
+        &mut self,
+        snap: &SnapshotCell,
+        doc_cell: &DocumentCell,
+        t_start: Instant,
+        stop: &AtomicBool,
+    ) {
+        // The 2.0 frame ring, fed by the render thread: frame time is draw +
+        // Present, interval is present-to-present. The GDI fallback keeps its
+        // own ring on the UI thread; only one path runs at a time.
+        let mut frames = FrameRing::new();
+        let mut lyric_trace = crate::LyricTrace::default();
+        let mut last_beat = 0u32;
+        let mut doc = DocCache::default();
         while !stop.load(Ordering::Relaxed) {
             let start = Instant::now();
-            if let Err(err) = self.resize_if_needed() {
+            self.resize_if_needed();
+            let snap = snap.load();
+            if snap.valid {
+                let now_ms = t_start.elapsed().as_millis() as u64;
+                let at = advance_ms(
+                    snap.at_ms,
+                    snap.published_ms,
+                    now_ms,
+                    snap.is_playing,
+                    snap.held_at_end,
+                );
+                let raw = advance_ms(
+                    snap.raw_ms,
+                    snap.published_ms,
+                    now_ms,
+                    snap.is_playing,
+                    snap.held_at_end,
+                );
+                doc.update(doc_cell, &snap);
+                let t = t_start.elapsed().as_millis() as u64;
+                if let Err(err) =
+                    self.render(&snap, &doc, at, raw, t, &mut lyric_trace, &mut last_beat)
+                {
+                    crate::trace(&format!(
+                        "d3d11 renderer stopped: {err}; falling back to GDI"
+                    ));
+                    return;
+                }
+            } else if let Err(err) = self.render_empty() {
                 crate::trace(&format!(
                     "d3d11 renderer stopped: {err}; falling back to GDI"
                 ));
                 return;
             }
-            // 3.3a consumes nothing yet; 3.3b will read the lyric fields here.
-            let _snapshot = snap.load();
-            let Some(rtv) = &self.rtv else {
-                return;
-            };
-            unsafe { self.context.ClearRenderTargetView(rtv, &self.color) };
             let hr = unsafe { self.swap.Present(1, DXGI_PRESENT(0)) };
             if hr.is_err() {
                 crate::trace(&format!(
@@ -345,17 +651,439 @@ impl Presenter {
         }
     }
 
+    /// The current back buffer. Flip-model buffers are addressed by index 0
+    /// every frame; the reference is released before Present.
+    fn back_buffer(&self) -> Result<ID3D11Texture2D, String> {
+        unsafe { self.swap.GetBuffer(0) }.map_err(|err| format!("GetBuffer: {err}"))
+    }
+
+    /// Draw the scene into `buffer` through D2D: the only path that pays for
+    /// `BeginDraw`/`EndDraw` and text shaping.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_scene(
+        &mut self,
+        buffer: &ID3D11Texture2D,
+        doc: &DocCache,
+        phase: MotionPhase,
+        cam: motion::Camera,
+        window: motion::VisibleWindow,
+        message: Option<&'static str>,
+        cx: f32,
+        cy: f32,
+        w: i32,
+        h: i32,
+    ) -> Result<(), String> {
+        let surface: IDXGISurface = buffer
+            .cast()
+            .map_err(|err| format!("IDXGISurface: {err}"))?;
+        let bitmap = unsafe {
+            self.d2d
+                .CreateBitmapFromDxgiSurface(&surface, Some(&self.bitmap_props))
+        }
+        .map_err(|err| format!("CreateBitmapFromDxgiSurface: {err}"))?;
+        unsafe { self.d2d.SetTarget(&bitmap) };
+        unsafe { self.d2d.BeginDraw() };
+        unsafe { self.d2d.Clear(Some(&self.bg)) };
+
+        // The trail is the camera's move, under the arriving word: same
+        // Active/FadingOut gate as 2.1. Reduced motion never reaches this
+        // renderer (want_d3d is false for it).
+        if matches!(
+            phase,
+            MotionPhase::Active { .. } | MotionPhase::FadingOut { .. }
+        ) && cam.settled < 1.0
+        {
+            if let Some(index) = phase.index() {
+                if index > 0 {
+                    self.trail(doc, index, cam, cx, cy);
+                }
+            }
+        }
+        // At most four units, faintest first, so the centre is painted last
+        // and stays crisp.
+        for &(index, alpha) in draw_order(window.items())[..window.len()].iter() {
+            self.draw_unit(doc, index, cam, cx, cy, w, h, alpha);
+        }
+        if let Some(message) = message {
+            let px = (h as f32 / 24.0).clamp(18.0, 40.0);
+            self.draw_text(message, cx, cy, px, 400, 0.45, true);
+        }
+        // No chrome on the window; name the track and the way out.
+        let chrome = (h / 60).clamp(12, 36) as f32;
+        let y = h as f32 - 30.0;
+        let title = self.fit(&doc.title, chrome as i32, w as f32 - 220.0);
+        self.draw_text(&title, 32.0, y, chrome, 400, 0.32, false);
+        let tw = self.text.measure("Esc  close", chrome as i32, 400) as f32;
+        self.draw_text(
+            "Esc  close",
+            w as f32 - 32.0 - tw,
+            y,
+            chrome,
+            400,
+            0.32,
+            false,
+        );
+
+        let end = unsafe { self.d2d.EndDraw(None, None) };
+        unsafe { self.d2d.SetTarget(None::<&ID2D1Image>) };
+        drop(bitmap);
+        end.map_err(|err| format!("EndDraw: {err}"))
+    }
+
+    /// Keep a copy of the frame just drawn, so unchanged frames can restore it
+    /// instead of re-running D2D (whose `EndDraw` flush is the expensive part).
+    fn capture(&mut self, buffer: &ID3D11Texture2D) -> Result<(), String> {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { buffer.GetDesc(&mut desc) };
+        if self.last.is_none() || self.last_size != (desc.Width, desc.Height) {
+            desc.Usage = D3D11_USAGE_DEFAULT;
+            desc.BindFlags = 0;
+            desc.CPUAccessFlags = 0;
+            desc.MiscFlags = 0;
+            let mut texture: Option<ID3D11Texture2D> = None;
+            unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut texture)) }
+                .map_err(|err| format!("CreateTexture2D: {err}"))?;
+            self.last = texture;
+            self.last_size = (desc.Width, desc.Height);
+        }
+        if let Some(last) = &self.last {
+            unsafe { self.context.CopyResource(last, buffer) };
+        }
+        Ok(())
+    }
+
+    /// Put the last drawn frame back on the back buffer. A flip-discard
+    /// swapchain hands out a different buffer each Present, so an unchanged
+    /// frame still has to be written somewhere before it is presented.
+    fn restore(&self, buffer: &ID3D11Texture2D) -> Result<(), String> {
+        let last = self.last.as_ref().ok_or("no cached frame")?;
+        unsafe { self.context.CopyResource(buffer, last) };
+        Ok(())
+    }
+
+    /// The no-snapshot frame: just the clear colour, never a fabricated lyric.
+    fn render_empty(&mut self) -> Result<(), String> {
+        self.scene = None;
+        let buffer = self.back_buffer()?;
+        let surface: IDXGISurface = buffer
+            .cast()
+            .map_err(|err| format!("IDXGISurface: {err}"))?;
+        let bitmap = unsafe {
+            self.d2d
+                .CreateBitmapFromDxgiSurface(&surface, Some(&self.bitmap_props))
+        }
+        .map_err(|err| format!("CreateBitmapFromDxgiSurface: {err}"))?;
+        unsafe { self.d2d.SetTarget(&bitmap) };
+        unsafe { self.d2d.BeginDraw() };
+        unsafe { self.d2d.Clear(Some(&self.bg)) };
+        let end = unsafe { self.d2d.EndDraw(None, None) };
+        unsafe { self.d2d.SetTarget(None::<&ID2D1Image>) };
+        drop(bitmap);
+        end.map_err(|err| format!("EndDraw: {err}"))
+    }
+
+    /// Draw one frame and emit its trace lines.
+    #[allow(clippy::too_many_arguments)]
+    fn render(
+        &mut self,
+        snap: &Snapshot,
+        doc: &DocCache,
+        at: u64,
+        raw: u64,
+        t: u64,
+        lyric_trace: &mut crate::LyricTrace,
+        last_beat: &mut u32,
+    ) -> Result<(), String> {
+        let (w, h) = (self.size.0 as i32, self.size.1 as i32);
+        let (cx, cy) = (w as f32 * 0.5, h as f32 * 0.5);
+
+        // The same decisions the GDI painter makes, from the same pure model.
+        let mut phase = MotionPhase::Idle;
+        let mut line = None;
+        let mut message = None;
+        let mut cam = motion::Camera {
+            x: 0.0,
+            y: 0.0,
+            settled: 1.0,
+        };
+        let mut window = motion::VisibleWindow::default();
+        if let Some(lyrics) = doc.lyrics.as_deref() {
+            if !lyrics.is_synced() {
+                message = Some(NO_TIMED);
+            } else if doc.track.is_empty() {
+                message = Some(NO_LYRICS);
+            } else {
+                phase = doc.track.state(at, snap.is_playing, snap.held_at_end);
+                // Pre-roll drives the camera onto the upcoming unit;
+                // everything else uses the adaptive ease of the selected unit.
+                cam = match phase {
+                    MotionPhase::PreRoll { index, .. } => {
+                        doc.track.preroll_camera(at, index, false)
+                    }
+                    _ => doc.track.camera_at(at, false),
+                };
+                line = phase.index().and_then(|i| doc.track.line(i));
+                window = doc.track.visible_words(at, phase, cam.settled);
+            }
+        } else {
+            message = Some(NO_LYRICS);
+        }
+
+        // A frame only changes when its drawn inputs do: the document, the
+        // surface, the phase, the camera and the text window (which carries
+        // the per-unit alphas). The clock and the karaoke fill are not drawn
+        // in 3.3b, so they do not invalidate it.
+        let mut items = [(0usize, 0.0f32); motion::VisibleWindow::MAX];
+        items[..window.len()].copy_from_slice(window.items());
+        let key = SceneKey {
+            doc_gen: doc.doc_gen,
+            size: self.size,
+            phase,
+            cam,
+            items,
+            len: window.len(),
+            message,
+        };
+        let buffer = self.back_buffer()?;
+        if self.scene.as_ref() == Some(&key) && self.last.is_some() {
+            self.restore(&buffer)?;
+        } else {
+            self.draw_scene(&buffer, doc, phase, cam, window, message, cx, cy, w, h)?;
+            self.capture(&buffer)?;
+            self.scene = Some(key);
+        }
+        drop(buffer);
+
+        // The lyric trace describes what was drawn, exactly like the GDI path.
+        let (sel, drawn, fill) = crate::lyric_trace_fields(phase, line, doc.lyrics.as_deref(), at);
+        if lyric_trace.due(sel, drawn, t) {
+            let text: String = match (phase, doc.lyrics.as_deref()) {
+                (MotionPhase::Idle, _) | (_, None) => String::new(),
+                (_, Some(l)) => doc.track.text(drawn, l).chars().take(40).collect(),
+            };
+            let next = doc
+                .lyrics
+                .as_ref()
+                .zip(line)
+                .and_then(|(l, i)| l.next_index(i));
+            crate::trace(&crate::lyric_trace_line(
+                t,
+                raw as f64,
+                at,
+                sel,
+                drawn,
+                fill,
+                next,
+                &text,
+                snap.lyric_offset as f64,
+                snap.track_offset as f64,
+            ));
+        }
+        // The snapshot carries every onset the UI thread has consumed: the
+        // sequence jumps once per line, and the peak is the one published with
+        // it. Several onsets between two polls collapse into the latest, which
+        // is what the sequence number is for.
+        if snap.beat_seq != *last_beat {
+            *last_beat = snap.beat_seq;
+            crate::trace(&format!(
+                "beat onset seq={} peak={:.3} energy={:.6}",
+                snap.beat_seq, snap.onset_peak, snap.bass_energy
+            ));
+        }
+        Ok(())
+    }
+
+    /// Draw one plane unit at its camera-relative position, through the same
+    /// ladder and wrap as the GDI painter.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_unit(
+        &mut self,
+        doc: &DocCache,
+        index: usize,
+        cam: motion::Camera,
+        cx: f32,
+        cy: f32,
+        screen_w: i32,
+        screen_h: i32,
+        alpha: f32,
+    ) {
+        let Some(lyrics) = doc.lyrics.as_deref() else {
+            return;
+        };
+        let (px, py) = doc.track.point(index);
+        let sx = cx + (px - cam.x);
+        let sy = cy + (py - cam.y);
+        // Cull before rasterising: the ribbon runs off screen within a verse.
+        if sx < -screen_w as f32 * 0.5 || sx > screen_w as f32 * 1.5 || sy < -cy || sy > cy * 3.0 {
+            return;
+        }
+        let text = doc.track.text(index, lyrics);
+        if text.is_empty() {
+            return;
+        }
+        // The ladder and the wrap are pure functions of the text, the screen
+        // and the session's max width, so they are computed once per unit and
+        // reused for every vsync the unit stays on screen. Rebuilding them
+        // per frame was the dominant CPU cost of the D2D port.
+        if self.fit_gen != doc.doc_gen || self.fit_size != self.size {
+            self.fits.clear();
+            self.fits.resize_with(doc.track.len(), || None);
+            self.fit_gen = doc.doc_gen;
+            self.fit_size = self.size;
+        }
+        if self.fits[index].is_none() {
+            let max_width = (screen_w as f32 * MAX_WIDTH_FRACTION) as i32;
+            let mut measure = |s: &str, px: i32| self.text.measure(s, px, 700);
+            let size = fit_font_size(text, max_width, screen_h, &mut measure);
+            // Only whole lines wrap, and only at the floor: a word that does
+            // not fit there is left to clip the margin rather than broken
+            // mid-word.
+            let wrap = if size == font_floor(screen_h)
+                && matches!(
+                    lyrics.timing,
+                    TimingQuality::LineSync | TimingQuality::Estimated
+                ) {
+                wrap_two_lines(text, max_width, size as i32, &mut measure)
+            } else {
+                None
+            };
+            self.fits[index] = Some(UnitFit { size, wrap });
+        }
+        let fit = self.fits[index].as_ref().expect("just filled");
+        let (size, wrap) = (fit.size, fit.wrap.clone());
+        match wrap {
+            Some((first, second)) => {
+                // The two line centres sit half a line above and below the
+                // unit centre, so the block stays centered on the plane point.
+                let half = size as f32 * 0.5;
+                self.draw_text(&first, sx, sy - half, size as f32, 700, alpha, true);
+                self.draw_text(&second, sx, sy + half, size as f32, 700, alpha, true);
+            }
+            None => self.draw_text(text, sx, sy, size as f32, 700, alpha, true),
+        }
+    }
+
+    /// The 2.1 light trail: the camera's own path from the previous point to
+    /// the current one, drawn as a fading comet tail under the arriving word.
+    /// The curve and the pen-per-segment rule are shared with the GDI painter,
+    /// so both renderers draw the same stroke.
+    ///
+    /// A path geometry cannot be rewritten once closed (D2DERR_WRONG_STATE),
+    /// so each alpha bucket builds its geometry per draw. The trail only draws
+    /// while the camera travels, a few hundred ms per unit.
+    fn trail(&mut self, doc: &DocCache, index: usize, cam: motion::Camera, cx: f32, cy: f32) {
+        let (pax, pay) = doc.track.point(index - 1);
+        let (pbx, pby) = doc.track.point(index);
+        let points = trail_points(
+            (cx + pax - cam.x, cy + pay - cam.y),
+            (cx + pbx - cam.x, cy + pby - cam.y),
+        );
+        for step in 0..TRAIL_PENS {
+            let Ok(geometry) = (unsafe { self.factory.CreatePathGeometry() }) else {
+                continue;
+            };
+            let Ok(sink) = (unsafe { geometry.Open() }) else {
+                continue;
+            };
+            let mut started = false;
+            for k in 1..=TRAIL_STEPS {
+                if trail_pen(k) != step {
+                    continue;
+                }
+                if !started {
+                    let p = points[k - 1];
+                    unsafe {
+                        sink.BeginFigure(Vector2 { X: p.0, Y: p.1 }, D2D1_FIGURE_BEGIN_HOLLOW)
+                    };
+                    started = true;
+                }
+                let p = points[k];
+                unsafe { sink.AddLine(Vector2 { X: p.0, Y: p.1 }) };
+            }
+            if !started {
+                continue;
+            }
+            unsafe {
+                sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                let _ = sink.Close();
+                self.brush.SetColor(&self.ink);
+                self.brush.SetOpacity(trail_pen_alpha(step));
+                self.d2d.DrawGeometry(
+                    &geometry,
+                    &self.brush,
+                    TRAIL_WIDTH,
+                    None::<&ID2D1StrokeStyle>,
+                );
+            }
+        }
+    }
+
+    /// Draw one run. `x` is the anchor, `y` the vertical centre.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text(
+        &mut self,
+        text: &str,
+        x: f32,
+        y: f32,
+        px: f32,
+        weight: i32,
+        opacity: f32,
+        center: bool,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        let px = px.round().max(8.0) as i32;
+        let Some(layout) = self.text.layout(text, px, weight) else {
+            return;
+        };
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        unsafe {
+            let _ = layout.GetMetrics(&mut metrics);
+        };
+        let x = if center { x - metrics.width * 0.5 } else { x };
+        let y = y - metrics.height * 0.5;
+        unsafe {
+            self.brush.SetColor(&self.ink);
+            self.brush.SetOpacity(opacity);
+            self.d2d.DrawTextLayout(
+                Vector2 { X: x, Y: y },
+                &layout,
+                &self.brush,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+            );
+        }
+    }
+
+    /// Truncate `text` on an ellipsis so it cannot run into the Esc hint.
+    fn fit(&mut self, text: &str, px: i32, max_w: f32) -> String {
+        if self.text.measure(text, px, 400) as f32 <= max_w {
+            return text.to_string();
+        }
+        let mut out = String::new();
+        for ch in text.chars() {
+            let mut probe = out.clone();
+            probe.push(ch);
+            probe.push('…');
+            if self.text.measure(&probe, px, 400) as f32 > max_w {
+                break;
+            }
+            out.push(ch);
+        }
+        out.push('…');
+        out
+    }
+
     /// Follow the window's client size. A resize only happens on a display
-    /// change while fullscreen; ResizeBuffers requires the back-buffer view to
-    /// be released first.
-    fn resize_if_needed(&mut self) -> Result<(), String> {
+    /// change while fullscreen; no target is bound between frames, so the
+    /// buffers have no reference from this thread when they are resized.
+    fn resize_if_needed(&mut self) {
         let Some(size) = client_size(self.hwnd) else {
-            return Ok(());
+            return;
         };
         if size == self.size || size.0 == 0 || size.1 == 0 {
-            return Ok(());
+            return;
         }
-        let old = self.rtv.take();
         match unsafe {
             self.swap.ResizeBuffers(
                 0,
@@ -365,24 +1093,219 @@ impl Presenter {
                 DXGI_SWAP_CHAIN_FLAG(0),
             )
         } {
-            Ok(()) => {
-                self.size = size;
-                self.rtv = Some(back_buffer_view(&self.swap, &self.device)?);
-                Ok(())
-            }
-            Err(err) => {
-                // The buffers are unchanged, so the old view is still valid:
-                // keep presenting at the old size rather than going black.
-                self.rtv = old;
-                crate::trace(&format!(
-                    "d3d11 resize to {}x{} failed: {err}; keeping {}x{}",
-                    size.0, size.1, self.size.0, self.size.1
-                ));
-                Ok(())
-            }
+            Ok(()) => self.size = size,
+            Err(err) => crate::trace(&format!(
+                "d3d11 resize to {}x{} failed: {err}; keeping {}x{}",
+                size.0, size.1, self.size.0, self.size.1
+            )),
         }
     }
 }
+
+const NO_TIMED: &str = "No timed lyrics for this track";
+const NO_LYRICS: &str = "No lyrics for this track";
+
+// --- text ------------------------------------------------------------------
+
+struct TextSlot {
+    px: i32,
+    weight: i32,
+    format: IDWriteTextFormat,
+}
+
+/// Recently shaped layouts. The visible window repeats for many vsyncs, and
+/// re-shaping it every frame was most of the D2D port's CPU cost.
+struct LayoutSlot {
+    text: String,
+    px: i32,
+    weight: i32,
+    layout: IDWriteTextLayout,
+}
+
+const LAYOUT_CACHE: usize = 24;
+
+/// DWrite text: formats cached per (size, weight), layouts in a small ring.
+struct TextEngine {
+    factory: IDWriteFactory,
+    family: Vec<u16>,
+    locale: Vec<u16>,
+    formats: Vec<TextSlot>,
+    layouts: Vec<LayoutSlot>,
+    layout_next: usize,
+}
+
+impl TextEngine {
+    fn new(factory: IDWriteFactory) -> Result<Self, String> {
+        let locale = wide("en-us");
+        for name in [FONT_FAMILY, FONT_FAMILY_FALLBACK] {
+            let family = wide(name);
+            let format = unsafe {
+                factory.CreateTextFormat(
+                    PCWSTR::from_raw(family.as_ptr()),
+                    None::<&IDWriteFontCollection>,
+                    DWRITE_FONT_WEIGHT(400),
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    12.0,
+                    PCWSTR::from_raw(locale.as_ptr()),
+                )
+            };
+            if let Ok(format) = format {
+                return Ok(Self {
+                    factory,
+                    family,
+                    locale,
+                    formats: vec![TextSlot {
+                        px: 12,
+                        weight: 400,
+                        format,
+                    }],
+                    layouts: Vec::new(),
+                    layout_next: 0,
+                });
+            }
+        }
+        Err("CreateTextFormat: no usable UI font".into())
+    }
+
+    fn format(&mut self, px: i32, weight: i32) -> Result<IDWriteTextFormat, String> {
+        if let Some(slot) = self
+            .formats
+            .iter()
+            .find(|slot| slot.px == px && slot.weight == weight)
+        {
+            return Ok(slot.format.clone());
+        }
+        let format = unsafe {
+            self.factory.CreateTextFormat(
+                PCWSTR::from_raw(self.family.as_ptr()),
+                None::<&IDWriteFontCollection>,
+                DWRITE_FONT_WEIGHT(weight),
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                px as f32,
+                PCWSTR::from_raw(self.locale.as_ptr()),
+            )
+        }
+        .map_err(|err| format!("CreateTextFormat({px}, {weight}): {err}"))?;
+        unsafe {
+            let _ = format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        }
+        self.formats.push(TextSlot {
+            px,
+            weight,
+            format: format.clone(),
+        });
+        Ok(format)
+    }
+
+    fn layout(&mut self, text: &str, px: i32, weight: i32) -> Option<IDWriteTextLayout> {
+        if let Some(slot) = self
+            .layouts
+            .iter()
+            .find(|slot| slot.px == px && slot.weight == weight && slot.text == text)
+        {
+            return Some(slot.layout.clone());
+        }
+        let format = self.format(px, weight).ok()?;
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let layout = unsafe {
+            self.factory
+                .CreateTextLayout(&wide, &format, MEASURE_MAX, MEASURE_MAX)
+        }
+        .ok()?;
+        // The 2.3 wrap decides line breaks; a layout never wraps on its own.
+        unsafe {
+            let _ = layout.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        };
+        let slot = LayoutSlot {
+            text: text.to_string(),
+            px,
+            weight,
+            layout: layout.clone(),
+        };
+        if self.layouts.len() < LAYOUT_CACHE {
+            self.layouts.push(slot);
+        } else {
+            self.layouts[self.layout_next] = slot;
+            self.layout_next = (self.layout_next + 1) % LAYOUT_CACHE;
+        }
+        Some(layout)
+    }
+
+    /// Width of `text` at `px`, rounded up so a borderline run is never
+    /// reported as fitting when it overflows by a fraction.
+    fn measure(&mut self, text: &str, px: i32, weight: i32) -> i32 {
+        let Some(layout) = self.layout(text, px, weight) else {
+            return 0;
+        };
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        if unsafe { layout.GetMetrics(&mut metrics) }.is_err() {
+            return 0;
+        }
+        metrics.width.ceil() as i32
+    }
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+// --- document cache --------------------------------------------------------
+
+/// The render thread's copy of the lyric plane: rebuilt only when the UI
+/// thread publishes a new document, exactly like the GDI painter's
+/// `TrackCache`, but owned by this thread.
+#[derive(Default)]
+struct DocCache {
+    doc_gen: u64,
+    track_gen: u64,
+    title: String,
+    lyrics: Option<Arc<Lyrics>>,
+    track: motion::Track,
+}
+
+impl DocCache {
+    fn update(&mut self, cell: &DocumentCell, snap: &Snapshot) {
+        if snap.doc_gen == self.doc_gen {
+            return;
+        }
+        let Some(doc) = cell.load() else {
+            return;
+        };
+        // The snapshot is stored after the document, so a mismatch only means
+        // a newer document is already in the cell: take it on the next frame.
+        if doc.doc_gen != snap.doc_gen {
+            return;
+        }
+        self.doc_gen = doc.doc_gen;
+        self.track_gen = doc.track_gen;
+        self.title = doc.title.clone();
+        self.lyrics = doc.lyrics.clone();
+        self.track = match self.lyrics.as_deref() {
+            Some(lyrics) if lyrics.is_synced() => motion::Track::from_lyrics_with_synth(
+                lyrics,
+                crate::fullscreen::word_synth_enabled(),
+            ),
+            _ => motion::Track::default(),
+        };
+        // The GDI TrackCache's line, from the same inputs. Only one of the two
+        // renderers runs at a time, so it is never duplicated.
+        if self.lyrics.as_deref().is_some_and(|l| l.is_synced())
+            && std::env::var_os("ISLAND_TRACE").is_some()
+        {
+            crate::trace(&format!(
+                "fullscreen track key={} units={} word_timed={} synth={}",
+                self.track_gen,
+                self.track.len(),
+                self.track.is_word_timed(),
+                self.track.is_synthesized()
+            ));
+        }
+    }
+}
+
+// --- device ----------------------------------------------------------------
 
 fn create_device() -> Result<(ID3D11Device, ID3D11DeviceContext), String> {
     let levels = [
@@ -425,7 +1348,7 @@ fn create_swapchain(
     let desc = DXGI_SWAP_CHAIN_DESC1 {
         Width: size.0,
         Height: size.1,
-        // BGRA: the format D2D text will want in 3.3b, so no conversion later.
+        // BGRA: the format D2D draws text into without a conversion.
         Format: DXGI_FORMAT_B8G8R8A8_UNORM,
         Stereo: windows::core::BOOL(0),
         SampleDesc: DXGI_SAMPLE_DESC {
@@ -441,18 +1364,6 @@ fn create_swapchain(
     };
     unsafe { factory.CreateSwapChainForHwnd(device, hwnd, &desc, None, None::<&IDXGIOutput>) }
         .map_err(|err| format!("CreateSwapChainForHwnd: {err}"))
-}
-
-fn back_buffer_view(
-    swap: &IDXGISwapChain1,
-    device: &ID3D11Device,
-) -> Result<ID3D11RenderTargetView, String> {
-    let buffer: ID3D11Texture2D =
-        unsafe { swap.GetBuffer(0) }.map_err(|err| format!("GetBuffer: {err}"))?;
-    let mut view: Option<ID3D11RenderTargetView> = None;
-    unsafe { device.CreateRenderTargetView(&buffer, None, Some(&mut view)) }
-        .map_err(|err| format!("CreateRenderTargetView: {err}"))?;
-    view.ok_or_else(|| "CreateRenderTargetView: no view".to_string())
 }
 
 fn client_size(hwnd: HWND) -> Option<(u32, u32)> {
@@ -472,11 +1383,18 @@ mod tests {
 
     fn sample(i: u64) -> Snapshot {
         Snapshot {
+            valid: i != 0,
             at_ms: i,
+            raw_ms: i * 2,
+            published_ms: i * 3,
+            lyric_offset: i as f32,
+            track_offset: -(i as f32),
             is_playing: i % 2 == 0,
             held_at_end: i % 4 < 2,
             track_gen: i,
+            doc_gen: i * 5,
             beat_seq: i as u32,
+            onset_peak: i as f32,
             bass_energy: i as f32,
         }
     }
@@ -520,8 +1438,15 @@ mod tests {
                 // The initial value, not a written sample.
                 continue;
             }
+            assert!(snap.valid);
             assert_eq!(snap.at_ms, snap.track_gen, "fields from different writes");
+            assert_eq!(snap.raw_ms, snap.at_ms * 2);
+            assert_eq!(snap.published_ms, snap.at_ms * 3);
+            assert_eq!(snap.doc_gen, snap.at_ms * 5);
+            assert_eq!(snap.lyric_offset, snap.at_ms as f32);
+            assert_eq!(snap.track_offset, -(snap.at_ms as f32));
             assert_eq!(snap.beat_seq, snap.at_ms as u32);
+            assert_eq!(snap.onset_peak, snap.at_ms as f32);
             assert_eq!(snap.bass_energy, snap.at_ms as f32);
             assert_eq!(snap.is_playing, snap.at_ms % 2 == 0);
             assert_eq!(snap.held_at_end, snap.at_ms % 4 < 2);
@@ -532,5 +1457,97 @@ mod tests {
         }
         writer.join().unwrap();
         assert!(reads > 0);
+    }
+
+    /// The renderer reconstructs the clock's linear estimate between polls,
+    /// and freezes it when the clock is not advancing.
+    #[test]
+    fn a_published_position_advances_only_while_the_clock_runs() {
+        assert_eq!(advance_ms(1_000, 500, 800, true, false), 1_300);
+        assert_eq!(advance_ms(1_000, 500, 800, false, false), 1_000, "paused");
+        assert_eq!(advance_ms(1_000, 500, 800, true, true), 1_000, "held end");
+        // A snapshot published after "now" (another thread's later sample)
+        // never moves the position backwards.
+        assert_eq!(advance_ms(1_000, 900, 800, true, false), 1_000);
+    }
+
+    /// The non-Copy handoff: the latest document is always the one loaded,
+    /// and a reader on another thread sees a complete document.
+    #[test]
+    fn the_document_cell_hands_the_latest_document_across_threads() {
+        let cell = Arc::new(DocumentCell::new());
+        assert!(cell.load().is_none());
+        cell.store(Document {
+            doc_gen: 1,
+            track_gen: 2,
+            lyrics: None,
+            title: "first".into(),
+        });
+        let read = cell.load().expect("a document");
+        assert_eq!((read.doc_gen, read.track_gen), (1, 2));
+        assert_eq!(read.title, "first");
+
+        let reader_cell = Arc::clone(&cell);
+        let reader = std::thread::spawn(move || reader_cell.load().expect("a document"));
+        cell.store(Document {
+            doc_gen: 3,
+            track_gen: 4,
+            lyrics: None,
+            title: "second".into(),
+        });
+        let doc = reader.join().unwrap();
+        // Either whole document, never a mix of the two.
+        assert!(
+            (doc.doc_gen == 1 && doc.title == "first")
+                || (doc.doc_gen == 3 && doc.title == "second"),
+            "{:?}",
+            (doc.doc_gen, doc.title.as_str())
+        );
+    }
+
+    /// The DWrite measurement is a real text measurement: wider at a bigger
+    /// size, and the 2.3 ladder picks a rung where the text actually fits.
+    #[test]
+    fn dwrite_measures_and_the_ladder_picks_a_fitting_rung() {
+        let dwrite: IDWriteFactory =
+            unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }.expect("DWrite");
+        let mut text = TextEngine::new(dwrite).expect("text engine");
+        let big = text.measure("evening", 190, 700);
+        let small = text.measure("evening", 48, 700);
+        assert!(small > 0, "DWrite measured nothing");
+        assert!(big > small, "bigger type must be wider: {big} vs {small}");
+
+        let max = 500;
+        let mut measure = |s: &str, px: i32| text.measure(s, px, 700);
+        let size = fit_font_size("evening", max, 1080, &mut measure);
+        assert!(
+            (48..190).contains(&size),
+            "500 px cannot hold 190 px type, 48 can: got {size}"
+        );
+        assert!(text.measure("evening", size as i32, 700) <= max);
+    }
+
+    /// The wrap port keeps 2.3's contract through DWrite: every word is kept,
+    /// both lines fit, and no single word is split.
+    #[test]
+    fn dwrite_wraps_a_long_line_without_losing_words() {
+        let dwrite: IDWriteFactory =
+            unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }.expect("DWrite");
+        let mut text = TextEngine::new(dwrite).expect("text engine");
+        let line = "one two three four five six seven eight nine ten";
+        let (first, second) = {
+            let mut measure = |s: &str, px: i32| text.measure(s, px, 700);
+            wrap_two_lines(line, 700, 48, &mut measure)
+        }
+        .expect("700 px cannot hold the line at 48");
+        assert_eq!(format!("{first} {second}"), line, "no word is lost");
+        assert!(text.measure(&first, 48, 700) <= 700);
+        assert!(text.measure(&second, 48, 700) <= 700);
+        let mut measure = |s: &str, px: i32| text.measure(s, px, 700);
+        assert_eq!(
+            wrap_two_lines("UNFORGETTABLE", 10, 48, &mut measure),
+            None,
+            "a single word is never split"
+        );
     }
 }

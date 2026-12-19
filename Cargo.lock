@@ -9,6 +9,7 @@ dependencies = [
  "island-core",
  "windows",
  "windows-future",
+ "windows-numerics",
  "windows-sys",
 ]
 

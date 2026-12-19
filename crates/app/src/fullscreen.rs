@@ -88,7 +88,7 @@ struct TrackCache {
 }
 
 /// Whether LineSync/Estimated word synthesis is enabled (`ISLAND_WORD_SYNTH=0` disables it).
-fn word_synth_enabled() -> bool {
+pub(crate) fn word_synth_enabled() -> bool {
     std::env::var("ISLAND_WORD_SYNTH").map_or(true, |v| v != "0")
 }
 
@@ -205,7 +205,7 @@ const LADDER_FLOOR_1080: u32 = 48;
 const LADDER_FLOOR_MIN: u32 = 24;
 
 /// Share of the screen width lyric text may use before it steps down a rung.
-const MAX_WIDTH_FRACTION: f32 = 0.72;
+pub(crate) const MAX_WIDTH_FRACTION: f32 = 0.72;
 
 /// One design size scaled to this screen height. The back buffer is the
 /// window's client rect, which the fullscreen window sizes to the screen.
@@ -214,7 +214,7 @@ fn scaled(size: u32, screen_h: i32) -> u32 {
 }
 
 /// The smallest rung at this screen height: 48 px at 1080p, never below 24.
-fn font_floor(screen_h: i32) -> u32 {
+pub(crate) fn font_floor(screen_h: i32) -> u32 {
     scaled(LADDER_FLOOR_1080, screen_h).max(LADDER_FLOOR_MIN)
 }
 
@@ -228,7 +228,7 @@ fn ladder_size(screen_h: i32, down: u32) -> u32 {
 
 /// The largest ladder size at which `text` fits `max_width`, or the floor when
 /// none does. Pure: `measure` stands in for GDI text extents.
-fn fit_font_size(
+pub(crate) fn fit_font_size(
     text: &str,
     max_width: i32,
     screen_h: i32,
@@ -249,7 +249,7 @@ fn fit_font_size(
 /// `font_size`, choosing the word boundary that minimises the wider line.
 /// `None` when it already fits, or when there is no boundary to split at (a
 /// single word is never character-split).
-fn wrap_two_lines(
+pub(crate) fn wrap_two_lines(
     text: &str,
     max_width: i32,
     font_size: i32,
@@ -278,7 +278,7 @@ fn wrap_two_lines(
 /// Painter's order for the visible window: faintest first, stable on ties, so
 /// the centre unit lands on top and stays crisp. At most four items, so a
 /// fixed array and an insertion sort, no allocation.
-fn draw_order(items: &[(usize, f32)]) -> [(usize, f32); motion::VisibleWindow::MAX] {
+pub(crate) fn draw_order(items: &[(usize, f32)]) -> [(usize, f32); motion::VisibleWindow::MAX] {
     let mut order = [(0, 0.0); motion::VisibleWindow::MAX];
     order[..items.len()].copy_from_slice(items);
     for k in 1..items.len() {
@@ -289,6 +289,58 @@ fn draw_order(items: &[(usize, f32)]) -> [(usize, f32); motion::VisibleWindow::M
         }
     }
     order
+}
+
+// --- light trail -----------------------------------------------------------
+
+/// Trail pens, brightest first. The GDI painter and the D2D renderer share the
+/// count so the alpha buckets match.
+pub(crate) const TRAIL_PENS: usize = 6;
+/// Stroke width of every trail segment, in device pixels.
+pub(crate) const TRAIL_WIDTH: f32 = 3.0;
+/// Samples along the trail curve: 18 segments, as 2.1 drew them.
+pub(crate) const TRAIL_STEPS: usize = 18;
+/// Sideways bow of the trail, in px: enough that it reads as a stroke rather
+/// than a ruler between the two points.
+const TRAIL_BOW: f32 = 70.0;
+
+/// The trail curve: a quadratic bezier from the previous unit to the current
+/// one, bowed perpendicular to the move, sampled at [`TRAIL_STEPS`] points.
+///
+/// Pure, so the GDI pens and the D2D path provably draw the same stroke and
+/// the geometry is testable without a window.
+pub(crate) fn trail_points(from: (f32, f32), to: (f32, f32)) -> [(f32, f32); TRAIL_STEPS + 1] {
+    let (x0, y0) = from;
+    let (x1, y1) = to;
+    let (dx, dy) = (x1 - x0, y1 - y0);
+    let len = (dx * dx + dy * dy).sqrt().max(1.0);
+    let (mx, my) = (
+        (x0 + x1) * 0.5 - dy / len * TRAIL_BOW,
+        (y0 + y1) * 0.5 + dx / len * TRAIL_BOW,
+    );
+    let mut points = [(0.0, 0.0); TRAIL_STEPS + 1];
+    points[0] = (x0, y0);
+    for (k, point) in points.iter_mut().enumerate().skip(1) {
+        let t = k as f32 / TRAIL_STEPS as f32;
+        let it = 1.0 - t;
+        *point = (
+            it * it * x0 + 2.0 * it * t * mx + t * t * x1,
+            it * it * y0 + 2.0 * it * t * my + t * t * y1,
+        );
+    }
+    points
+}
+
+/// Pen index for the segment ending at sample `step`: brightest at the head,
+/// fading into the tail.
+pub(crate) fn trail_pen(step: usize) -> usize {
+    let t = step as f32 / TRAIL_STEPS as f32;
+    ((1.0 - t) * (TRAIL_PENS - 1) as f32) as usize
+}
+
+/// Opacity of pen `step`, brightest first: 0.60, 0.51, 0.42, 0.33, 0.23, 0.14.
+pub(crate) fn trail_pen_alpha(step: usize) -> f32 {
+    0.55 * (1.0 - step as f32 / TRAIL_PENS as f32) + 0.05
 }
 
 /// What one fullscreen frame showed: the phase drives the lyric trace, the
@@ -434,11 +486,8 @@ impl Fullscreen {
                 crate::mist::BASE[1],
                 crate::mist::BASE[2],
             )));
-            let pens = (0..6)
-                .map(|step| {
-                    let alpha = 0.55 * (1.0 - step as f32 / 6.0) + 0.05;
-                    CreatePen(PS_SOLID, 3, shade(alpha))
-                })
+            let pens = (0..TRAIL_PENS)
+                .map(|step| CreatePen(PS_SOLID, TRAIL_WIDTH as i32, shade(trail_pen_alpha(step))))
                 .collect();
             Self {
                 dc,
@@ -613,30 +662,18 @@ impl Fullscreen {
     ) {
         let (pax, pay) = track.point(index - 1);
         let (pbx, pby) = track.point(index);
-        let (x0, y0) = (cx + pax - cam.x, cy + pay - cam.y);
-        let (x1, y1) = (cx + pbx - cam.x, cy + pby - cam.y);
-        let (dx, dy) = (x1 - x0, y1 - y0);
-        let len = (dx * dx + dy * dy).sqrt().max(1.0);
-        // Bow the path sideways so it reads as a stroke, not a ruler.
-        let (mx, my) = (
-            (x0 + x1) * 0.5 - dy / len * 70.0,
-            (y0 + y1) * 0.5 + dx / len * 70.0,
+        let points = trail_points(
+            (cx + pax - cam.x, cy + pay - cam.y),
+            (cx + pbx - cam.x, cy + pby - cam.y),
         );
-        let mut last = (x0, y0);
-        const STEPS: usize = 18;
-        for k in 1..=STEPS {
-            let t = k as f32 / STEPS as f32;
-            let it = 1.0 - t;
-            let x = it * it * x0 + 2.0 * it * t * mx + t * t * x1;
-            let y = it * it * y0 + 2.0 * it * t * my + t * t * y1;
-            // Brightest at the head, fading into the tail.
-            let pen = self.pens[((1.0 - t) * (self.pens.len() - 1) as f32) as usize];
+        for (k, point) in points.iter().enumerate().skip(1) {
+            let pen = self.pens[trail_pen(k)];
+            let last = points[k - 1];
             unsafe {
                 SelectObject(self.dc, pen);
                 MoveToEx(self.dc, last.0 as i32, last.1 as i32, ptr::null_mut());
-                LineTo(self.dc, x as i32, y as i32);
+                LineTo(self.dc, point.0 as i32, point.1 as i32);
             }
-            last = (x, y);
         }
     }
 
@@ -1089,5 +1126,47 @@ mod tests {
         // Stable on ties: equal alphas keep their index order.
         let ties = [(1, 0.5), (2, 0.5)];
         assert_eq!(&draw_order(&ties)[..ties.len()], &[(1, 0.5), (2, 0.5)]);
+    }
+
+    /// The trail is the camera's own path: it starts on the previous unit,
+    /// ends on the current one and bows sideways instead of cutting a ruler.
+    #[test]
+    fn the_trail_runs_from_the_previous_point_to_the_current_one() {
+        let points = trail_points((100.0, 50.0), (400.0, 50.0));
+        assert_eq!(points[0], (100.0, 50.0));
+        assert_eq!(points[TRAIL_STEPS], (400.0, 50.0));
+        // A pure function: the same move always gives the same stroke.
+        assert_eq!(points, trail_points((100.0, 50.0), (400.0, 50.0)));
+        // The horizontal move stays monotonic in x...
+        for pair in points.windows(2) {
+            assert!(pair[1].0 >= pair[0].0);
+        }
+        // ...while the sampled midpoint bows off the straight line, by half
+        // the bow at t = 0.5 (the quadratic weights sum to 1).
+        let mid = points[TRAIL_STEPS / 2];
+        assert!((mid.0 - 250.0).abs() < 1.0, "midpoint x: {mid:?}");
+        assert!(mid.1 > 50.0 + 30.0, "expected a sideways bow, got {mid:?}");
+        // A zero-length move still yields a finite curve (len is floored).
+        let still = trail_points((10.0, 10.0), (10.0, 10.0));
+        assert!(still.iter().all(|p| p.0.is_finite() && p.1.is_finite()));
+    }
+
+    /// The alpha buckets are the 2.1 pens: brightest at the head, fading into
+    /// the tail, and never brighter again along the stroke.
+    #[test]
+    fn the_trail_fades_from_the_head_to_the_tail() {
+        for k in 2..=TRAIL_STEPS {
+            assert!(
+                trail_pen(k) <= trail_pen(k - 1),
+                "pen went backwards at {k}"
+            );
+        }
+        assert_eq!(trail_pen(TRAIL_STEPS), 0, "the head is the brightest pen");
+        // 18 samples never reach t = 0, so the very last pen is unused: the
+        // first segment already sits at pen 4, exactly as the GDI loop did.
+        assert_eq!(trail_pen(1), 4);
+        assert!((trail_pen_alpha(0) - 0.6).abs() < 1e-6);
+        assert!(trail_pen_alpha(0) > trail_pen_alpha(TRAIL_PENS - 1));
+        assert!(trail_pen_alpha(TRAIL_PENS - 1) > 0.0);
     }
 }

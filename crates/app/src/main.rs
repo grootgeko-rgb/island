@@ -357,14 +357,14 @@ fn lyric_at(lyrics: &island_core::lrc::Lyrics, at_ms: u64) -> Option<LyricLine> 
 /// The M3 `[trace] lyric` gate, shared by the band and the fullscreen surface:
 /// one line per selection change, then a 250 ms heartbeat while it stays put.
 #[derive(Default)]
-struct LyricTrace {
+pub(crate) struct LyricTrace {
     last: Option<(usize, usize)>,
     last_ms: u64,
 }
 
 impl LyricTrace {
     /// Whether this reading should be traced, remembering it when it is.
-    fn due(&mut self, sel: usize, drawn: usize, t: u64) -> bool {
+    pub(crate) fn due(&mut self, sel: usize, drawn: usize, t: u64) -> bool {
         if self.last != Some((sel, drawn)) || t.saturating_sub(self.last_ms) >= 250 {
             self.last = Some((sel, drawn));
             self.last_ms = t;
@@ -374,9 +374,58 @@ impl LyricTrace {
         }
     }
 
-    fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         self.last = None;
     }
+}
+
+/// The `sel`, `drawn` and `fill` a phase reports, shared by the band, the GDI
+/// fullscreen painter and the D3D render thread.
+///
+/// `sel` is the state machine's selected unit and `drawn` the unit whose text
+/// is laid out. They agree while a unit is active or fading; during pre-roll
+/// the upcoming unit is drawn while the selection is still the previous one,
+/// and while idle nothing is drawn (`drawn = 0`).
+pub(crate) fn lyric_trace_fields(
+    phase: island_core::motion::MotionPhase,
+    line: Option<usize>,
+    lyrics: Option<&island_core::lrc::Lyrics>,
+    at_ms: u64,
+) -> (usize, usize, f32) {
+    use island_core::motion::MotionPhase;
+    match phase {
+        MotionPhase::Idle => (0, 0, 0.0),
+        MotionPhase::PreRoll { index, alpha } => (index.saturating_sub(1), index, alpha),
+        MotionPhase::Active { index, .. } => {
+            // The karaoke sweep is the interesting number while active; the
+            // phase alpha is always 1.
+            let fill = lyrics.zip(line).map_or(1.0, |(l, i)| l.fill(i, at_ms));
+            (index, index, fill)
+        }
+        MotionPhase::FadingOut { index, alpha } => (index, index, alpha),
+    }
+}
+
+/// One `[trace] lyric` line, the M3 format byte for byte. The gate lives in
+/// `LyricTrace`; this is only the shape, so both emitters (UI thread in GDI
+/// mode, render thread in D3D mode) produce identical lines.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn lyric_trace_line(
+    t: u64,
+    position_ms: f64,
+    at_ms: u64,
+    sel: usize,
+    drawn: usize,
+    fill: f32,
+    next: Option<usize>,
+    text: &str,
+    lyric_offset: f64,
+    track_offset: f64,
+) -> String {
+    format!(
+        "lyric t={t} raw={position_ms:.0} g={lyric_offset:.0} r={track_offset:.0} eff={at_ms} sel={sel} drawn={drawn} fill={fill:.3} next={} text={text:?}",
+        next.map_or_else(|| "-".to_string(), |i| i.to_string()),
+    )
 }
 
 /// Placeholder lyric pair until the Spotify + LRCLIB pipeline exists.
@@ -532,6 +581,16 @@ struct App {
     /// Snapshot handoff to the render thread. The UI thread is its only
     /// writer; the render thread only reads, and neither ever blocks.
     d3d_snap: std::sync::Arc<d3d::SnapshotCell>,
+    /// The lyric document and title for the render thread, replaced only when
+    /// they change. Separate from the seqlock because a `Lyrics` is not Copy.
+    d3d_doc: std::sync::Arc<d3d::DocumentCell>,
+    /// Serial of the document last stored, and the identity it was stored for.
+    /// The serial travels in the snapshot; the identity is how a change is
+    /// noticed without cloning the document on every poll.
+    d3d_doc_gen: u64,
+    d3d_doc_key: Option<(u64, bool, String)>,
+    /// `self.lyrics` changed since the last publish.
+    d3d_doc_dirty: bool,
     /// A D3D failure is permanent for this process: retrying on the next open
     /// would repeat the same failure and the same trace line.
     d3d_failed: bool,
@@ -682,6 +741,10 @@ impl App {
                 full_reduced: false,
                 d3d: None,
                 d3d_snap: std::sync::Arc::new(d3d::SnapshotCell::new()),
+                d3d_doc: std::sync::Arc::new(d3d::DocumentCell::new()),
+                d3d_doc_gen: 0,
+                d3d_doc_key: None,
+                d3d_doc_dirty: true,
                 d3d_failed: false,
                 d3d_beat_seq: 0,
                 expand: Animated::new(0.0),
@@ -1201,6 +1264,7 @@ impl App {
         if let Some(sidecar) = self.sidecar.as_ref() {
             if self.lyrics.is_none() {
                 self.lyrics = Some(sidecar.clone());
+                self.d3d_doc_dirty = true;
                 self.dirty = true;
             }
             return;
@@ -1237,6 +1301,7 @@ impl App {
                 q.generation = self.lyrics_generation;
                 self.lyrics_pending = q.tag.clone();
                 self.lyrics = None;
+                self.d3d_doc_dirty = true;
                 self.dirty = true;
                 // If the worker is gone the request never answers, which only
                 // costs the lyric band, never the frame.
@@ -1247,6 +1312,7 @@ impl App {
                 self.lyrics_key.clear();
                 self.lyrics_pending.clear();
                 self.lyrics = None;
+                self.d3d_doc_dirty = true;
                 self.dirty = true;
             }
             _ => {}
@@ -1260,6 +1326,7 @@ impl App {
             self.lyrics_key = fetched.tag;
             self.lyrics = fetched.lyrics;
             self.lyrics_pending.clear();
+            self.d3d_doc_dirty = true;
             self.dirty = true;
             if fetched.outcome == lyrics::Outcome::Failed {
                 trace("lyrics lookup failed; the track was not marked as having none");
@@ -1523,6 +1590,7 @@ impl App {
                 self.lyrics_key.clear();
                 self.lyrics_pending.clear();
                 self.lyrics = None;
+                self.d3d_doc_dirty = true;
                 self.lyrics_refresh = true;
                 self.lyrics_generation += 1;
                 self.dirty = true;
@@ -1636,6 +1704,9 @@ impl App {
         // must not start the bar drifting away from the point that was clicked.
         self.clock.jump(ms, completed_at, running);
         self.snap.position_ms = ms;
+        // The render thread extrapolates from the published position: a seek
+        // moves the clock by seconds, so it must be republished at once.
+        self.publish_snapshot(Instant::now());
         // Painting follows the springs. Nothing is moving when the card is open
         // and settled, so a seek has to arm the frame loop itself or the bar
         // moves in the clock and nowhere on screen.
@@ -1732,7 +1803,12 @@ impl App {
             }
             return;
         }
-        match d3d::Session::start(self.hwnd_full, std::sync::Arc::clone(&self.d3d_snap)) {
+        match d3d::Session::start(
+            self.hwnd_full,
+            std::sync::Arc::clone(&self.d3d_snap),
+            std::sync::Arc::clone(&self.d3d_doc),
+            self.t_start,
+        ) {
             Ok(session) => {
                 trace("d3d11 present thread started");
                 self.d3d = Some(session);
@@ -1758,30 +1834,66 @@ impl App {
         self.arm_anim();
     }
 
-    /// Publish what the render thread may need. Called when fullscreen opens
-    /// and on every playback poll; 3.3a's renderer consumes none of it yet,
-    /// so the 500 ms poll cadence is enough until 3.3b adds text.
+    /// Publish what the render thread needs. Called when fullscreen opens,
+    /// after a seek, and on every playback poll; between polls the render
+    /// thread advances the published position by wall time, so the lyric
+    /// stays on the clock's own linear estimate instead of lagging half a
+    /// second behind it.
     fn publish_snapshot(&mut self, now: Instant) {
         if self.d3d.is_none() {
             return;
         }
+        // The document is the non-Copy half: store it first, only on change,
+        // then the scalar snapshot that names it by serial. A reader that sees
+        // a new serial always finds the matching document already there.
+        let title = self
+            .snap
+            .track
+            .as_ref()
+            .map_or("", |t| t.title.as_str())
+            .to_string();
+        let key = (self.lyrics_generation, self.lyrics.is_some(), title.clone());
+        if self.d3d_doc_dirty || self.d3d_doc_key.as_ref() != Some(&key) {
+            self.d3d_doc_dirty = false;
+            self.d3d_doc_key = Some(key);
+            self.d3d_doc_gen += 1;
+            self.d3d_doc.store(d3d::Document {
+                doc_gen: self.d3d_doc_gen,
+                track_gen: self.lyrics_generation,
+                lyrics: self.lyrics.clone().map(std::sync::Arc::new),
+                title,
+            });
+        }
         let position_ms = self.position_ms(now);
         let at_ms = (position_ms + self.lyric_offset + self.track_offset).max(0.0) as u64;
         let mut beat_seq = self.d3d_beat_seq;
+        let mut onset_peak = 0.0;
         let mut bass_energy = 0.0;
         if let Some(atoms) = self.full.beat_atoms() {
-            if let Some((seq, _peak)) = atoms.take_onset(beat_seq) {
+            if let Some((seq, peak)) = atoms.take_onset(beat_seq) {
                 beat_seq = seq;
+                onset_peak = peak;
             }
             bass_energy = atoms.bass_energy();
         }
         self.d3d_beat_seq = beat_seq;
         self.d3d_snap.store(d3d::Snapshot {
+            // `store` writes the payload; a published snapshot is by
+            // definition valid and the reader derives that from the sequence.
+            valid: true,
             at_ms,
+            // The trace prints `raw` with no decimals: round, as the f64
+            // format does, instead of truncating.
+            raw_ms: position_ms.max(0.0).round() as u64,
+            published_ms: self.t_start.elapsed().as_millis() as u64,
+            lyric_offset: self.lyric_offset as f32,
+            track_offset: self.track_offset as f32,
             is_playing: self.clock.is_running(),
             held_at_end: self.playback_log.held_at_end(),
             track_gen: self.lyrics_generation,
+            doc_gen: self.d3d_doc_gen,
             beat_seq,
+            onset_peak,
             bass_energy,
         });
     }
@@ -1819,6 +1931,7 @@ impl App {
     /// text was laid out. They agree while a unit is active or fading; during
     /// pre-roll the upcoming unit is drawn while the selection is still the
     /// previous one, and while idle nothing is drawn (`drawn = 0`).
+    #[allow(clippy::too_many_arguments)]
     fn trace_fullscreen_lyric(
         &mut self,
         position_ms: f64,
@@ -1831,21 +1944,7 @@ impl App {
             return;
         }
         let t = self.t_start.elapsed().as_millis() as u64;
-        let (sel, drawn, fill) = match phase {
-            MotionPhase::Idle => (0, 0, 0.0),
-            MotionPhase::PreRoll { index, alpha } => (index.saturating_sub(1), index, alpha),
-            MotionPhase::Active { index, .. } => {
-                // The karaoke sweep is the interesting number while active;
-                // the phase alpha is always 1.
-                let fill = self
-                    .lyrics
-                    .as_ref()
-                    .zip(line)
-                    .map_or(1.0, |(l, i)| l.fill(i, at_ms));
-                (index, index, fill)
-            }
-            MotionPhase::FadingOut { index, alpha } => (index, index, alpha),
-        };
+        let (sel, drawn, fill) = lyric_trace_fields(phase, line, self.lyrics.as_ref(), at_ms);
         if !self.lyric_trace.due(sel, drawn, t) {
             return;
         }
@@ -1875,11 +1974,17 @@ impl App {
         next: Option<usize>,
         text: &str,
     ) {
-        trace(&format!(
-            "lyric t={t} raw={position_ms:.0} g={:.0} r={:.0} eff={at_ms} sel={sel} drawn={drawn} fill={fill:.3} next={} text={text:?}",
+        trace(&lyric_trace_line(
+            t,
+            position_ms,
+            at_ms,
+            sel,
+            drawn,
+            fill,
+            next,
+            text,
             self.lyric_offset,
             self.track_offset,
-            next.map_or_else(|| "-".to_string(), |i| i.to_string()),
         ));
     }
 
@@ -3540,6 +3645,48 @@ mod tests {
         assert!(gate.due(4, 4, 1_300), "a line change is never held back");
         gate.reset();
         assert!(gate.due(4, 4, 1_310), "a reset forgets the last reading");
+    }
+
+    /// The render thread and the UI thread trace the same reading for the same
+    /// position: the fields come from one shared pure function, and the line
+    /// is the M3 format byte for byte.
+    #[test]
+    fn the_render_thread_traces_the_same_fields_as_the_ui_path() {
+        use island_core::motion::{MotionPhase, Track};
+        let lyrics =
+            island_core::lrc::Lyrics::parse_lrc("[00:01.00]one two three\n[00:05.00]next line\n")
+                .unwrap();
+        let track = Track::from_lyrics(&lyrics);
+        let at = 1_500;
+        let phase = track.state(at, true, false);
+        let line = phase.index().and_then(|i| track.line(i));
+        let (sel, drawn, fill) = lyric_trace_fields(phase, line, Some(&lyrics), at);
+        match phase {
+            MotionPhase::Active { index, .. } => {
+                assert_eq!((sel, drawn), (index, index));
+                assert!((fill - lyrics.fill(line.unwrap(), at)).abs() < 1e-6);
+                assert_eq!(track.text(drawn, &lyrics), "one");
+            }
+            other => panic!("expected an active unit, got {other:?}"),
+        }
+        let text = track.text(drawn, &lyrics);
+        let out = lyric_trace_line(
+            1_000,
+            1_500.0,
+            at,
+            sel,
+            drawn,
+            fill,
+            lyrics.next_index(line.unwrap()),
+            text,
+            0.0,
+            0.0,
+        );
+        assert!(
+            out.starts_with("lyric t=1000 raw=1500 g=0 r=0 eff=1500 sel=0 drawn=0 fill="),
+            "{out}"
+        );
+        assert!(out.ends_with(" text=\"one\""), "{out}");
     }
 
     #[test]
