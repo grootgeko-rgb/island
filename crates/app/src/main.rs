@@ -2483,6 +2483,20 @@ enum AppSource {
     Demo(DemoSource),
 }
 
+/// Test-only fixture for the fullscreen renderer: with `ISLAND_DEMO_ADVANCE=1`
+/// the demo source's pinned position advances at 1x wall clock, reproducing
+/// the live-playback regime (position moving every vsync) without a browser.
+/// It changes only what the demo source reports, never `PositionClock`'s
+/// decision rules: the clock sees an ordinary source whose position streams.
+fn demo_advance_position(position_ms: f64) -> f64 {
+    use std::sync::OnceLock;
+    static START: OnceLock<Option<Instant>> = OnceLock::new();
+    match START.get_or_init(|| std::env::var_os("ISLAND_DEMO_ADVANCE").map(|_| Instant::now())) {
+        Some(start) => position_ms + start.elapsed().as_secs_f64() * 1000.0,
+        None => position_ms,
+    }
+}
+
 impl AppSource {
     fn new(demo: bool) -> Self {
         if demo {
@@ -2500,7 +2514,8 @@ impl AppSource {
             }
             Self::Live(source) => (source.snapshot(), None),
             Self::Demo(source) => {
-                let snapshot = source.snapshot();
+                let mut snapshot = source.snapshot();
+                snapshot.position_ms = demo_advance_position(snapshot.position_ms);
                 let observation = capture.then(|| Observation::from_snapshot(&snapshot));
                 (snapshot, observation)
             }

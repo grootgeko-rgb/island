@@ -483,10 +483,17 @@ struct Presenter {
     last_size: (u32, u32),
     /// Inputs of the frame in `last`; equal means it can be reused.
     scene: Option<SceneKey>,
+    /// When `last` was drawn, for the redraw cap.
+    last_draw: Option<Instant>,
 }
 
 /// Everything that changes the drawn picture in 3.3b. The clock and the karaoke
 /// fill are deliberately absent: neither reaches the pixels here.
+///
+/// The continuous inputs are quantized before they enter the key (see
+/// [`q_phase`] and [`q_cam`]): the cache only has to distinguish pictures the
+/// eye can tell apart, and live playback moves the camera a few pixels per
+/// vsync.
 #[derive(PartialEq)]
 struct SceneKey {
     doc_gen: u64,
@@ -496,6 +503,60 @@ struct SceneKey {
     items: [(usize, f32); motion::VisibleWindow::MAX],
     len: usize,
     message: Option<&'static str>,
+    /// Whether the light trail is drawn. It is gated on the exact camera
+    /// settle, not the quantized one, so it must be part of the key: otherwise
+    /// a frame drawn with the trail could be reused after it should be gone.
+    trail: bool,
+}
+
+/// Opacity steps for the scene-cache key: 1/32 is far below the ~1 % an eye
+/// resolves on a fading glyph, and collapses a whole cross-fade into a few
+/// dozen drawings.
+const SCENE_ALPHA_STEPS: f32 = 32.0;
+/// The phase's own alpha (the word reveal) moves fastest, so it gets a coarser
+/// 1/16 step; the half-step error is still below 4 % opacity.
+const SCENE_PHASE_ALPHA_STEPS: f32 = 16.0;
+/// While something is animating continuously (camera travel, a reveal or a
+/// fade), redraw at most this often. Those are the only frames whose picture
+/// changes every vsync, and capping the redraw rate at ~72 Hz halves the D2D
+/// flush cost without touching the trajectory: a skipped frame restores the
+/// previous drawing, it does not move the camera. On a 60 Hz display the cap is
+/// below one vsync, so it changes nothing there.
+const ANIM_REDRAW_GAP: Duration = Duration::from_millis(13);
+
+fn q_alpha(alpha: f32, steps: f32) -> f32 {
+    (alpha.clamp(0.0, 1.0) * steps).round() / steps
+}
+
+/// The phase with its alpha rounded; indices stay exact, so a unit change is
+/// always a new picture.
+fn q_phase(phase: MotionPhase) -> MotionPhase {
+    let alpha = |a: f32| q_alpha(a, SCENE_PHASE_ALPHA_STEPS);
+    match phase {
+        MotionPhase::Idle => MotionPhase::Idle,
+        MotionPhase::PreRoll { index, alpha: a } => MotionPhase::PreRoll {
+            index,
+            alpha: alpha(a),
+        },
+        MotionPhase::Active { index, alpha: a } => MotionPhase::Active {
+            index,
+            alpha: alpha(a),
+        },
+        MotionPhase::FadingOut { index, alpha: a } => MotionPhase::FadingOut {
+            index,
+            alpha: alpha(a),
+        },
+    }
+}
+
+/// The camera rounded to whole device pixels (a sub-pixel shift of huge text
+/// is the only thing it could change) with its settle progress in 1/32 steps.
+fn q_cam(cam: motion::Camera) -> motion::Camera {
+    motion::Camera {
+        x: cam.x.round(),
+        y: cam.y.round(),
+        settled: q_alpha(cam.settled, SCENE_ALPHA_STEPS),
+    }
 }
 
 /// What the 2.3 ladder decided for one unit: the rung and, at the floor, the
@@ -581,6 +642,7 @@ impl Presenter {
             last: None,
             last_size: (0, 0),
             scene: None,
+            last_draw: None,
         })
     }
 
@@ -622,13 +684,15 @@ impl Presenter {
                 );
                 doc.update(doc_cell, &snap);
                 let t = t_start.elapsed().as_millis() as u64;
-                if let Err(err) =
-                    self.render(&snap, &doc, at, raw, t, &mut lyric_trace, &mut last_beat)
-                {
-                    crate::trace(&format!(
-                        "d3d11 renderer stopped: {err}; falling back to GDI"
-                    ));
-                    return;
+                match self.render(&snap, &doc, at, raw, t, &mut lyric_trace, &mut last_beat) {
+                    Ok(true) => frames.hit(),
+                    Ok(false) => frames.miss(),
+                    Err(err) => {
+                        crate::trace(&format!(
+                            "d3d11 renderer stopped: {err}; falling back to GDI"
+                        ));
+                        return;
+                    }
                 }
             } else if let Err(err) = self.render_empty() {
                 crate::trace(&format!(
@@ -782,7 +846,8 @@ impl Presenter {
         end.map_err(|err| format!("EndDraw: {err}"))
     }
 
-    /// Draw one frame and emit its trace lines.
+    /// Draw one frame and emit its trace lines. Returns whether the previous
+    /// drawing was reused: a scene-cache hit or a redraw-cap skip.
     #[allow(clippy::too_many_arguments)]
     fn render(
         &mut self,
@@ -793,7 +858,7 @@ impl Presenter {
         t: u64,
         lyric_trace: &mut crate::LyricTrace,
         last_beat: &mut u32,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let (w, h) = (self.size.0 as i32, self.size.1 as i32);
         let (cx, cy) = (w as f32 * 0.5, h as f32 * 0.5);
 
@@ -829,28 +894,52 @@ impl Presenter {
             message = Some(NO_LYRICS);
         }
 
-        // A frame only changes when its drawn inputs do: the document, the
-        // surface, the phase, the camera and the text window (which carries
-        // the per-unit alphas). The clock and the karaoke fill are not drawn
-        // in 3.3b, so they do not invalidate it.
+        // A frame only changes when its drawn inputs do, quantized to what the
+        // eye can resolve: the document, the surface, the phase, the camera and
+        // the text window (which carries the per-unit alphas). The clock and the
+        // karaoke fill are not drawn in 3.3b, so they do not invalidate it.
         let mut items = [(0usize, 0.0f32); motion::VisibleWindow::MAX];
-        items[..window.len()].copy_from_slice(window.items());
+        for (slot, &(index, alpha)) in items.iter_mut().zip(window.items()) {
+            *slot = (index, q_alpha(alpha, SCENE_ALPHA_STEPS));
+        }
+        let trail = matches!(
+            phase,
+            MotionPhase::Active { .. } | MotionPhase::FadingOut { .. }
+        ) && cam.settled < 1.0
+            && phase.index().is_some_and(|index| index > 0);
         let key = SceneKey {
             doc_gen: doc.doc_gen,
             size: self.size,
-            phase,
-            cam,
+            phase: q_phase(phase),
+            cam: q_cam(cam),
             items,
             len: window.len(),
             message,
+            trail,
         };
         let buffer = self.back_buffer()?;
-        if self.scene.as_ref() == Some(&key) && self.last.is_some() {
+        let cached = self.scene.as_ref() == Some(&key) && self.last.is_some();
+        // The redraw cap: a frame whose picture is mid-ease may reuse the
+        // previous drawing when it is younger than the gap. The next frame
+        // redraws with the exact position, so the trajectory never changes.
+        let animating = cam.settled < 1.0
+            || matches!(
+                phase,
+                MotionPhase::PreRoll { .. } | MotionPhase::FadingOut { .. }
+            );
+        let capped = !cached
+            && animating
+            && self
+                .last_draw
+                .is_some_and(|drawn| drawn.elapsed() < ANIM_REDRAW_GAP);
+        let hit = cached || capped;
+        if hit {
             self.restore(&buffer)?;
         } else {
             self.draw_scene(&buffer, doc, phase, cam, window, message, cx, cy, w, h)?;
             self.capture(&buffer)?;
             self.scene = Some(key);
+            self.last_draw = Some(Instant::now());
         }
         drop(buffer);
 
@@ -890,7 +979,7 @@ impl Presenter {
                 snap.beat_seq, snap.onset_peak, snap.bass_energy
             ));
         }
-        Ok(())
+        Ok(hit)
     }
 
     /// Draw one plane unit at its camera-relative position, through the same
@@ -1469,6 +1558,53 @@ mod tests {
         // A snapshot published after "now" (another thread's later sample)
         // never moves the position backwards.
         assert_eq!(advance_ms(1_000, 900, 800, true, false), 1_000);
+    }
+
+    /// The scene key rounds what the eye cannot resolve, so nearby frames
+    /// share one drawing, but it never merges two units or two pixel positions.
+    #[test]
+    fn the_scene_key_quantizes_without_merging_structure() {
+        // Opacities step in 1/32 (window) and 1/16 (phase).
+        assert_eq!(
+            q_alpha(0.50, SCENE_ALPHA_STEPS),
+            q_alpha(0.51, SCENE_ALPHA_STEPS)
+        );
+        assert_ne!(
+            q_alpha(0.50, SCENE_ALPHA_STEPS),
+            q_alpha(0.56, SCENE_ALPHA_STEPS)
+        );
+        // The camera rounds to whole pixels and keeps its settle bucket.
+        let a = q_cam(motion::Camera {
+            x: 100.2,
+            y: 50.4,
+            settled: 0.50,
+        });
+        let b = q_cam(motion::Camera {
+            x: 100.4,
+            y: 50.2,
+            settled: 0.51,
+        });
+        assert_eq!(a, b);
+        assert_ne!(
+            a,
+            q_cam(motion::Camera {
+                x: 101.2,
+                y: 50.4,
+                settled: 0.50,
+            })
+        );
+        // Two different units never share a key, even at the same alpha.
+        assert_ne!(
+            q_phase(MotionPhase::Active {
+                index: 3,
+                alpha: 0.5
+            }),
+            q_phase(MotionPhase::Active {
+                index: 4,
+                alpha: 0.5
+            })
+        );
+        assert_eq!(q_phase(MotionPhase::Idle), MotionPhase::Idle);
     }
 
     /// The non-Copy handoff: the latest document is always the one loaded,

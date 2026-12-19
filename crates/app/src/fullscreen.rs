@@ -127,6 +127,10 @@ pub(crate) struct FrameRing {
     next: usize,
     window: Option<(Instant, u64)>,
     last: Option<Instant>,
+    /// Scene cache outcomes in this window: a hit restores the last drawing
+    /// instead of running D2D again. The ratio is the `cache=` trace field.
+    hits: u32,
+    misses: u32,
 }
 
 impl FrameRing {
@@ -137,7 +141,19 @@ impl FrameRing {
             next: 0,
             window: None,
             last: None,
+            hits: 0,
+            misses: 0,
         }
+    }
+
+    /// One frame reused the last drawing.
+    pub(crate) fn hit(&mut self) {
+        self.hits += 1;
+    }
+
+    /// One frame had to be drawn.
+    pub(crate) fn miss(&mut self) {
+        self.misses += 1;
     }
 
     /// Record one painted frame. Every `FRAME_SAMPLES` frames, narrate the
@@ -166,19 +182,28 @@ impl FrameRing {
             let wall = now.duration_since(start).as_secs_f64().max(1e-9);
             let cpu_pct = cpu.saturating_sub(cpu_start) as f64 / (wall * 1e7) * 100.0;
             let ws_mb = crate::process_memory().0 as f64 / 1_048_576.0;
+            let total = self.hits + self.misses;
+            let cache = if total == 0 {
+                0.0
+            } else {
+                self.hits as f64 / total as f64
+            };
             crate::trace(&format!(
-                "fullscreen frame p50={:.2} p99={:.2} cpu={:.1} ws={:.1}",
+                "fullscreen frame p50={:.2} p99={:.2} cpu={:.1} ws={:.1} cache={:.2}",
                 percentile(&sorted, 0.50),
                 percentile(&sorted, 0.99),
                 cpu_pct,
-                ws_mb
+                ws_mb,
+                cache
             ));
-            // A second line keeps the 2.0 frame line byte-identical.
+            // The interval is its own line: delivery cadence, not draw cost.
             crate::trace(&format!(
                 "fullscreen interval p50={:.2} p99={:.2}",
                 percentile(&sorted_interval, 0.50),
                 percentile(&sorted_interval, 0.99)
             ));
+            self.hits = 0;
+            self.misses = 0;
         }
         self.window = Some((now, cpu));
     }
