@@ -23,6 +23,7 @@
 
 mod art;
 mod autostart;
+mod beat;
 mod build_info;
 mod fullscreen;
 mod json;
@@ -1616,6 +1617,7 @@ impl App {
         }
         self.fullscreen = true;
         self.full_reduced = fullscreen::reduced_motion();
+        self.full.start_beat(self.full_reduced);
         trace("fullscreen open");
         unsafe {
             ShowWindow(self.hwnd_island, SW_HIDE);

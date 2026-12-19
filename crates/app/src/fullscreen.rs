@@ -308,6 +308,11 @@ pub struct Fullscreen {
     track: TrackCache,
     /// The last 120 frame times, for the trace line.
     frames: FrameRing,
+    /// Loopback beat capture, present only while fullscreen is open with
+    /// motion enabled. Dropped with the back buffer.
+    beat: Option<crate::beat::BeatDetector>,
+    /// Last onset sequence the render path consumed.
+    beat_seq: u32,
 }
 
 impl Fullscreen {
@@ -335,6 +340,8 @@ impl Fullscreen {
                 bg,
                 track: TrackCache::default(),
                 frames: FrameRing::new(),
+                beat: None,
+                beat_seq: 0,
             }
         }
     }
@@ -532,6 +539,10 @@ impl Fullscreen {
     /// transient, and an 8 MB DIB parked for the rest of the process would be a
     /// footprint regression for a feature that is not even on screen.
     pub fn release(&mut self) {
+        // The capture thread belongs to the open session: Drop signals it and
+        // joins with a bounded wait before the atomics go away.
+        self.beat = None;
+        self.beat_seq = 0;
         if !self.bitmap.is_null() {
             unsafe {
                 SelectObject(self.dc, self.prev);
@@ -654,6 +665,19 @@ impl Fullscreen {
             false,
         );
 
+        // The onset cursor advances even though 2.5 draws nothing from it:
+        // 2.6 reads the same atomics, and the additive trace line is the only
+        // way to see a beat without touching the user's player.
+        if let Some(beat) = &self.beat {
+            if let Some((seq, peak)) = beat.atoms().take_onset(self.beat_seq) {
+                self.beat_seq = seq;
+                let energy = beat.atoms().bass_energy();
+                crate::trace(&format!(
+                    "beat onset seq={seq} peak={peak:.3} energy={energy:.6}"
+                ));
+            }
+        }
+
         unsafe {
             let window = GetDC(hwnd);
             BitBlt(window, 0, 0, w, h, self.dc, 0, 0, SRCCOPY);
@@ -668,6 +692,16 @@ impl Fullscreen {
     /// Record one painted frame for the `[trace] fullscreen frame` line.
     pub fn record_frame(&mut self, elapsed: Duration) {
         self.frames.record(elapsed);
+    }
+
+    /// Start loopback beat capture for this fullscreen session unless motion
+    /// is reduced (plan invariant). Idempotent: a second open keeps the
+    /// running detector.
+    pub fn start_beat(&mut self, reduced: bool) {
+        if reduced || self.beat.is_some() {
+            return;
+        }
+        self.beat = Some(crate::beat::BeatDetector::start());
     }
 }
 
