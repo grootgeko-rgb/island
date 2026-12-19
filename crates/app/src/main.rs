@@ -90,7 +90,10 @@ const TIMER_WATCH: usize = 4;
 const TIMER_POLL: usize = 5;
 /// How often to ask Windows what is playing, while the island is on screen.
 const POLL_MS: u32 = 500;
-const FRAME_MS: u32 = 16;
+/// The fullscreen animation tick: one 15.625 ms system tick (~64 Hz). A 16 ms
+/// request rounds up to two ticks (~32 Hz delivery), which no paint speed can
+/// fix; 15 ms lands on the first tick.
+const FRAME_MS: u32 = 15;
 /// While the island is on screen and playing, keep presenting. Nothing is
 /// animating once the card settles, so without this the picture is a still
 /// image: the bar, the karaoke fill and the level meter all froze. 10 Hz is
@@ -3362,19 +3365,21 @@ mod tests {
         );
     }
 
-    /// Fullscreen is a motion surface: it keeps the 60 Hz tick while it
+    /// Fullscreen is a motion surface: it keeps the frame tick while it
     /// presents, whatever the camera has settled to. Reduced motion is the one
     /// exception, and only once its word cross-fade is over.
     #[test]
-    fn fullscreen_presents_at_60_hz_until_reduced_motion_settles() {
-        // Playing with the camera settled: still 60 Hz.
+    fn fullscreen_presents_at_the_frame_tick_until_reduced_motion_settles() {
+        // The tick is one system tick: 16 ms would round up to two.
+        assert_eq!(FRAME_MS, 15);
+        // Playing with the camera settled: still the frame tick.
         assert_eq!(
             tick_ms(true, true, false, false, false, 1.0),
             Some(FRAME_MS)
         );
-        // Travelling: 60 Hz.
+        // Travelling: the frame tick.
         assert_eq!(tick_ms(true, true, true, false, false, 1.0), Some(FRAME_MS));
-        // Reduced motion, cross-fade in flight: 60 Hz.
+        // Reduced motion, cross-fade in flight: the frame tick.
         assert_eq!(tick_ms(true, true, true, false, true, 1.0), Some(FRAME_MS));
         // Reduced motion, settled: the band's tick.
         assert_eq!(
