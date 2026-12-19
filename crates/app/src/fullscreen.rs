@@ -673,6 +673,11 @@ impl Fullscreen {
         self.size = (0, 0);
     }
 
+    /// Text of the unit at `index` in the cached plane, for trace output.
+    pub fn track_text<'a>(&self, index: usize, lyrics: &'a Lyrics) -> &'a str {
+        self.track.track.text(index, lyrics)
+    }
+
     /// Paint one frame. The returned phase is what the trace reports; the
     /// in-flight flag keeps the frame timer fast until the motion settles.
     #[allow(clippy::too_many_arguments)]
@@ -905,6 +910,20 @@ mod tests {
         cache.ensure(8, &b);
         assert_eq!(cache.builds, 2, "a new key is a new document");
         assert_eq!(cache.track.len(), 1);
+    }
+
+    #[test]
+    fn synthesized_trace_text_is_the_unit_word_not_the_parent_line() {
+        let mut cache = TrackCache::default();
+        let l = doc("[00:01.00]we let the evening say the rest\n");
+        cache.ensure(42, &l);
+        assert!(!cache.track.is_word_timed());
+        assert!(cache.track.is_synthesized());
+        let sel = cache.track.active(1_000).unwrap().index;
+        assert_eq!(sel, 0);
+        assert_eq!(cache.track.text(sel, &l), "we");
+        assert_ne!(cache.track.text(sel, &l), l.lines[0].text);
+        assert_eq!(cache.track.text(3, &l), "evening");
     }
 
     #[test]

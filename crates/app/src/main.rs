@@ -1730,15 +1730,10 @@ impl App {
         if !self.lyric_trace.due(sel, drawn, t) {
             return;
         }
-        let text: String = self
-            .lyrics
-            .as_ref()
-            .zip(line)
-            .map_or_else(String::new, |(l, i)| {
-                l.lines
-                    .get(i)
-                    .map_or_else(String::new, |line| line.text.chars().take(40).collect())
-            });
+        let text: String = match (phase, self.lyrics.as_ref()) {
+            (MotionPhase::Idle, _) | (_, None) => String::new(),
+            (_, Some(l)) => self.full.track_text(drawn, l).chars().take(40).collect(),
+        };
         let next = self
             .lyrics
             .as_ref()
