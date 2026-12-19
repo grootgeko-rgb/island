@@ -211,36 +211,90 @@ fn state_of(status: GlobalSystemMediaTransportControlsSessionPlaybackStatus) -> 
 /// Which session a reading came from.
 ///
 /// WinRT offers no session identifier on the handle, so this is assembled from
-/// what the handle does expose — and all three are already read for the
-/// reading itself, so naming a session costs no extra round trip into another
-/// process:
+/// what the handle does expose — and both are already read for the reading
+/// itself, so naming a session costs no extra round trip into another process:
 ///
-/// * the app it belongs to,
-/// * when the player last published its timeline,
-/// * the recording's own identity (title, artist, album, length).
+/// * the app it belongs to (`session`),
+/// * the recording's own identity: title, artist, album, length (`attempt`).
 ///
-/// The published timestamp is the important part for `session`: a reconnect, a
-/// reopened tab or a restarted player all begin with a freshly published
-/// timeline, whereas the same session merely answering again reports the one it
-/// already published. Two sessions that agree on every part are
-/// indistinguishable to SMTC, and to the clock they are the same session.
+/// `LastUpdatedTime` is deliberately *not* part of `session`: browsers publish
+/// a fresh timeline timestamp repeatedly during the same track, so including it
+/// caused every such poll to look like a brand-new session (`SessionChanged`)
+/// and reset the clock's anchor.
 ///
 /// `attempt` is narrower on purpose. It is the recording alone, so a new track
 /// or the same one started again is a new attempt — but nothing about a restart
 /// that keeps the same names *and* length is visible here, and such a restart
 /// will be judged by position like any other reading.
-fn session_id(app: &str, published_ms: Option<f64>, track: Option<&Track>) -> Option<SessionId> {
+fn session_id(app: &str, track: Option<&Track>) -> Option<SessionId> {
     if app.is_empty() {
         return None;
     }
     let track = track?;
     Some(SessionId {
-        session: format!("{app}|{}", published_ms.map_or(0.0, |ms| ms.round())),
+        session: app.to_string(),
         attempt: format!(
             "{}|{}|{}|{:.0}",
             track.title, track.artist, track.album, track.duration_ms
         ),
     })
+}
+
+/// Maximum staleness allowed for extrapolating a Playing SMTC timeline sample.
+const MAX_EXTRAPOLATION_AGE_MS: f64 = 5_000.0;
+
+/// Guard threshold for detecting epoch mismatches (e.g. 1601 FILETIME vs 1970 Unix).
+/// Real clock skew is seconds or minutes; a 1601/1970 mismatch is ~11.6 trillion ms.
+const EPOCH_MISMATCH_MS: f64 = 1_000_000_000_000.0;
+
+/// Current wall-clock time in Unix epoch milliseconds (1970-01-01).
+fn utc_now_ms() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64() * 1000.0)
+}
+
+/// Returns true if both timestamps appear to share the Unix epoch.
+fn same_unix_epoch(now_unix_ms: f64, last_updated_ms: f64) -> bool {
+    now_unix_ms.is_finite()
+        && last_updated_ms.is_finite()
+        && now_unix_ms > 0.0
+        && last_updated_ms > 0.0
+        && (now_unix_ms - last_updated_ms).abs() < EPOCH_MISMATCH_MS
+}
+
+/// Extrapolate a raw SMTC timeline position forward by the age of its
+/// `LastUpdatedTime` when playing.
+///
+/// Leaves `raw_pos_ms` untouched when not `Playing`, when `playback_rate` is
+/// missing/non-positive, when `last_updated_ms` is missing/zero, when the
+/// epochs do not match, or when the sample is stale (`age >= 5000 ms`).
+/// Negative age (small clock skew) clamps to `0.0`.
+fn extrapolate_position_ms(
+    raw_pos_ms: f64,
+    state: PlaybackState,
+    last_updated_ms: Option<f64>,
+    playback_rate: Option<f64>,
+    now_unix_ms: f64,
+) -> f64 {
+    if state != PlaybackState::Playing {
+        return raw_pos_ms;
+    }
+    let Some(rate) = playback_rate.filter(|r| r.is_finite() && *r > 0.0) else {
+        return raw_pos_ms;
+    };
+    let Some(updated_ms) = last_updated_ms.filter(|t| t.is_finite() && *t > 0.0) else {
+        return raw_pos_ms;
+    };
+    if !same_unix_epoch(now_unix_ms, updated_ms) {
+        return raw_pos_ms;
+    }
+    let raw_age = now_unix_ms - updated_ms;
+    if raw_age >= MAX_EXTRAPOLATION_AGE_MS {
+        return raw_pos_ms;
+    }
+    let age_ms = raw_age.clamp(0.0, MAX_EXTRAPOLATION_AGE_MS);
+    raw_pos_ms + age_ms * rate
 }
 
 /// FILETIME is 100 ns ticks since 1601-01-01; `LastUpdatedTime` hands one out.
@@ -310,6 +364,13 @@ impl SmtcSource {
         // evidence, not freshness: an old timestamp does not imply a stale
         // position, and a new one does not prove playback restarted.
         let published = last_updated(timeline.as_ref());
+        let playback_rate = info
+            .as_ref()
+            .and_then(|i| i.PlaybackRate().ok())
+            .and_then(|rate| rate.Value().ok())
+            .filter(|rate| rate.is_finite());
+        let extrapolated_position_ms =
+            extrapolate_position_ms(position_ms, state, published, playback_rate, utc_now_ms());
 
         let mut fetched = None;
         let (title, artist, album) = match session
@@ -395,22 +456,18 @@ impl SmtcSource {
                     .map_or(f64::NAN, |d| d.Duration as f64 / 10_000.0),
                 end_time_ms: end.unwrap_or(f64::NAN),
                 last_updated_ms: published,
-                playback_rate: info
-                    .as_ref()
-                    .and_then(|i| i.PlaybackRate().ok())
-                    .and_then(|rate| rate.Value().ok())
-                    .filter(|rate| rate.is_finite()),
+                playback_rate,
                 title,
                 artist,
                 album,
             }
         });
         // Named before `track` and `source` move into the snapshot below.
-        let identity = session_id(&source, published, track.as_ref());
+        let identity = session_id(&source, track.as_ref());
         self.last = Snapshot {
             track,
             state,
-            position_ms,
+            position_ms: extrapolated_position_ms,
             // SMTC has no "the position is live" guarantee: a browser publishes
             // its timeline only when something happens. Claiming otherwise is
             // exactly the bug that froze the bar, so the island keeps its own
@@ -530,5 +587,226 @@ mod tests {
             })
         };
         assert!(track.is_none());
+    }
+
+    #[test]
+    fn extrapolation_fresh_advances_by_age_times_rate() {
+        let now = 1_797_678_827_025.7;
+        let updated = now - 234.0;
+        let out = extrapolate_position_ms(
+            30_000.0,
+            PlaybackState::Playing,
+            Some(updated),
+            Some(1.0),
+            now,
+        );
+        assert!((out - 30_234.0).abs() < 1e-6, "got {out}");
+
+        let faster = extrapolate_position_ms(
+            30_000.0,
+            PlaybackState::Playing,
+            Some(updated),
+            Some(1.5),
+            now,
+        );
+        assert!((faster - 30_351.0).abs() < 1e-6, "got {faster}");
+    }
+
+    #[test]
+    fn extrapolation_stale_is_disabled() {
+        let now = 1_797_678_832_000.0;
+        let exact = now - MAX_EXTRAPOLATION_AGE_MS;
+        let older = now - 60_000.0;
+        assert_eq!(
+            extrapolate_position_ms(
+                30_000.0,
+                PlaybackState::Playing,
+                Some(exact),
+                Some(1.0),
+                now
+            ),
+            30_000.0
+        );
+        assert_eq!(
+            extrapolate_position_ms(
+                30_000.0,
+                PlaybackState::Playing,
+                Some(older),
+                Some(1.0),
+                now
+            ),
+            30_000.0
+        );
+    }
+
+    #[test]
+    fn extrapolation_paused_is_disabled() {
+        let now = 1_797_678_827_025.7;
+        let updated = now - 234.0;
+        assert_eq!(
+            extrapolate_position_ms(
+                30_000.0,
+                PlaybackState::Paused,
+                Some(updated),
+                Some(1.0),
+                now
+            ),
+            30_000.0
+        );
+    }
+
+    #[test]
+    fn extrapolation_negative_skew_clamps_to_zero() {
+        let now = 1_797_678_827_000.0;
+        let future = now + 150.0;
+        assert_eq!(
+            extrapolate_position_ms(
+                30_000.0,
+                PlaybackState::Playing,
+                Some(future),
+                Some(1.0),
+                now
+            ),
+            30_000.0
+        );
+    }
+
+    #[test]
+    fn extrapolation_epoch_mismatch_guard_disables_extrapolation() {
+        let now_unix_ms = 1_797_678_827_000.0;
+        // Raw 1601 FILETIME in ms (~11.6 trillion ms larger than 1970 Unix ms).
+        let raw_filetime_ms = now_unix_ms + 11_644_473_600_000.0;
+        assert!(!same_unix_epoch(now_unix_ms, raw_filetime_ms));
+        assert_eq!(
+            extrapolate_position_ms(
+                30_000.0,
+                PlaybackState::Playing,
+                Some(raw_filetime_ms),
+                Some(1.0),
+                now_unix_ms
+            ),
+            30_000.0
+        );
+    }
+
+    #[test]
+    fn extrapolation_missing_or_zero_inputs_are_disabled() {
+        let now = 1_797_678_827_000.0;
+        let updated = now - 200.0;
+        assert_eq!(
+            extrapolate_position_ms(30_000.0, PlaybackState::Playing, None, Some(1.0), now),
+            30_000.0
+        );
+        assert_eq!(
+            extrapolate_position_ms(30_000.0, PlaybackState::Playing, Some(0.0), Some(1.0), now),
+            30_000.0
+        );
+        assert_eq!(
+            extrapolate_position_ms(30_000.0, PlaybackState::Playing, Some(updated), None, now),
+            30_000.0
+        );
+        assert_eq!(
+            extrapolate_position_ms(
+                30_000.0,
+                PlaybackState::Playing,
+                Some(updated),
+                Some(0.0),
+                now
+            ),
+            30_000.0
+        );
+    }
+
+    #[test]
+    fn replay_chrome_trace_pair_produces_single_session_change_and_monotonic_est() {
+        use island_core::playback::{Decision, PositionClock};
+        use std::time::{Duration, Instant};
+
+        let track = Track {
+            title: "Sample Track".into(),
+            artist: "Sample Artist".into(),
+            album: "Sample Album".into(),
+            duration_ms: 210_000.0,
+            has_art: false,
+        };
+        let app = "chrome.exe";
+        let base = Instant::now();
+        let mut clock = PositionClock::new(base);
+
+        // Seed a prior session so the first trace sample legitimately triggers SessionChanged.
+        let prior = Snapshot {
+            track: Some(track.clone()),
+            state: PlaybackState::Playing,
+            position_ms: 20_000.0,
+            position_streams: false,
+            source: "Spotify.exe".into(),
+            session: session_id("Spotify.exe", Some(&track)),
+            updated_ms: Some(1_797_678_800_000.0),
+        };
+        assert_eq!(clock.anchor_explained(&prior, base), Decision::First);
+
+        // Replay fixture from live Chrome/SMTC trace:
+        // t=11337.847 status="Playing" position_ms=30643.771 last_updated_ms=1797678826791.7
+        // t=11833.645 status="Playing" position_ms=30698.147 last_updated_ms=1797678827053.3
+        let t1_mono_ms = 11_337.847;
+        let t2_mono_ms = 11_833.645;
+        let dt_ms = t2_mono_ms - t1_mono_ms; // 495.798 ms
+        let t1 = base + Duration::from_secs_f64(t1_mono_ms / 1000.0);
+        let t2 = base + Duration::from_secs_f64(t2_mono_ms / 1000.0);
+
+        let updated1 = 1_797_678_826_791.7;
+        let updated2 = 1_797_678_827_053.3;
+        let now1_unix_ms = updated1 + 200.0;
+        let now2_unix_ms = now1_unix_ms + dt_ms;
+
+        let pos1 = extrapolate_position_ms(
+            30_643.771,
+            PlaybackState::Playing,
+            Some(updated1),
+            Some(1.0),
+            now1_unix_ms,
+        );
+        let snap1 = Snapshot {
+            track: Some(track.clone()),
+            state: PlaybackState::Playing,
+            position_ms: pos1,
+            position_streams: false,
+            source: app.into(),
+            session: session_id(app, Some(&track)),
+            updated_ms: Some(updated1),
+        };
+        let d1 = clock.anchor_explained(&snap1, t1);
+        let est1 = clock.position_ms(t1);
+        let fill1 = est1 / track.duration_ms;
+
+        let pos2 = extrapolate_position_ms(
+            30_698.147,
+            PlaybackState::Playing,
+            Some(updated2),
+            Some(1.0),
+            now2_unix_ms,
+        );
+        let snap2 = Snapshot {
+            track: Some(track.clone()),
+            state: PlaybackState::Playing,
+            position_ms: pos2,
+            position_streams: false,
+            source: app.into(),
+            session: session_id(app, Some(&track)),
+            updated_ms: Some(updated2),
+        };
+        let d2 = clock.anchor_explained(&snap2, t2);
+        let est2 = clock.position_ms(t2);
+        let fill2 = est2 / track.duration_ms;
+
+        let session_changes = [d1, d2]
+            .into_iter()
+            .filter(|d| *d == Decision::SessionChanged)
+            .count();
+        assert_eq!(session_changes, 1, "decisions were [{d1:?}, {d2:?}]");
+        assert_eq!(d1, Decision::SessionChanged);
+        assert_ne!(d2, Decision::SessionChanged);
+        assert!(est2 >= est1, "est_ms moved backward: {est1} -> {est2}");
+        assert!(fill2 >= fill1, "fill moved backward: {fill1} -> {fill2}");
     }
 }
