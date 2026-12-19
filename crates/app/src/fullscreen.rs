@@ -14,7 +14,7 @@
 //! is opaque: GDI text has no per-draw alpha, but over a known background a
 //! shade is exactly the same thing.
 
-use island_core::lrc::Lyrics;
+use island_core::lrc::{Lyrics, TimingQuality};
 use island_core::motion;
 use std::ffi::c_void;
 use std::ptr;
@@ -165,6 +165,85 @@ fn percentile(sorted: &[f32; FRAME_SAMPLES], p: f64) -> f32 {
     } else {
         sorted[lo] + (sorted[hi] - sorted[lo]) * (rank - lo as f64) as f32
     }
+}
+
+/// Font ladder, defined at 1080p and scaled by screen height: the largest unit
+/// is 190 px, the floor 48 px, in 12 px steps.
+const LADDER_TOP_1080: u32 = 190;
+const LADDER_STEP_1080: u32 = 12;
+const LADDER_FLOOR_1080: u32 = 48;
+/// The floor never drops below this, however small the screen.
+const LADDER_FLOOR_MIN: u32 = 24;
+
+/// Share of the screen width lyric text may use before it steps down a rung.
+const MAX_WIDTH_FRACTION: f32 = 0.72;
+
+/// One design size scaled to this screen height. The back buffer is the
+/// window's client rect, which the fullscreen window sizes to the screen.
+fn scaled(size: u32, screen_h: i32) -> u32 {
+    (size as f32 * screen_h.max(1) as f32 / 1080.0).round() as u32
+}
+
+/// The smallest rung at this screen height: 48 px at 1080p, never below 24.
+fn font_floor(screen_h: i32) -> u32 {
+    scaled(LADDER_FLOOR_1080, screen_h).max(LADDER_FLOOR_MIN)
+}
+
+/// The `down`-th rung of the ladder, largest first, clamped to the floor.
+fn ladder_size(screen_h: i32, down: u32) -> u32 {
+    let floor = font_floor(screen_h);
+    let top = scaled(LADDER_TOP_1080, screen_h).max(floor);
+    let step = scaled(LADDER_STEP_1080, screen_h).max(1);
+    top.saturating_sub(down.saturating_mul(step)).max(floor)
+}
+
+/// The largest ladder size at which `text` fits `max_width`, or the floor when
+/// none does. Pure: `measure` stands in for GDI text extents.
+fn fit_font_size(
+    text: &str,
+    max_width: i32,
+    screen_h: i32,
+    measure: &mut dyn FnMut(&str, i32) -> i32,
+) -> u32 {
+    let floor = font_floor(screen_h);
+    let mut down = 0;
+    loop {
+        let px = ladder_size(screen_h, down);
+        if px == floor || measure(text, px as i32) <= max_width {
+            return px;
+        }
+        down += 1;
+    }
+}
+
+/// Split `text` into at most two lines when it cannot fit `max_width` at
+/// `font_size`, choosing the word boundary that minimises the wider line.
+/// `None` when it already fits, or when there is no boundary to split at (a
+/// single word is never character-split).
+fn wrap_two_lines(
+    text: &str,
+    max_width: i32,
+    font_size: i32,
+    measure: &mut dyn FnMut(&str, i32) -> i32,
+) -> Option<(String, String)> {
+    if measure(text, font_size) <= max_width {
+        return None;
+    }
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if words.len() < 2 {
+        return None;
+    }
+    let mut best: Option<(usize, i32)> = None;
+    for split in 1..words.len() {
+        let left = words[..split].join(" ");
+        let right = words[split..].join(" ");
+        let widest = measure(&left, font_size).max(measure(&right, font_size));
+        if best.is_none_or(|(_, w)| widest < w) {
+            best = Some((split, widest));
+        }
+    }
+    let (split, _) = best?;
+    Some((words[..split].join(" "), words[split..].join(" ")))
 }
 
 /// What one fullscreen frame showed: the phase drives the lyric trace, the
@@ -322,6 +401,11 @@ impl Fullscreen {
     }
 
     /// Draw one plane unit at its camera-relative position.
+    ///
+    /// The size comes from the font ladder: the largest rung at which the
+    /// whole unit fits the 0.72 safe width, with no horizontal-only
+    /// compression, so glyphs keep their aspect ratio. A multi-word line may
+    /// wrap to two centered lines once even the floor cannot fit it.
     #[allow(clippy::too_many_arguments)]
     fn draw_unit(
         &mut self,
@@ -331,8 +415,8 @@ impl Fullscreen {
         cam: motion::Camera,
         cx: f32,
         cy: f32,
-        base_px: f32,
         screen_w: i32,
+        screen_h: i32,
         alpha: f32,
     ) {
         let (px, py) = motion::plane_point(index);
@@ -346,24 +430,30 @@ impl Fullscreen {
         if text.is_empty() {
             return;
         }
-        // Shrink an oversized word rather than clipping it. Measured at the
-        // nominal size, then scaled: the same rule the band uses for lyrics.
-        let (tw, _) = self.measure(text, base_px.round() as i32, 700);
-        let limit = screen_w as f32 * 0.8;
-        let scale = if tw as f32 > limit {
-            limit / tw as f32
+        let max_width = (screen_w as f32 * MAX_WIDTH_FRACTION) as i32;
+        let mut measure = |s: &str, px: i32| self.measure(s, px, 700).0;
+        let size = fit_font_size(text, max_width, screen_h, &mut measure);
+        // Only whole lines wrap, and only at the floor: a word that does not
+        // fit there is left to clip the margin rather than broken mid-word.
+        let wrap = if size == font_floor(screen_h)
+            && matches!(
+                lyrics.timing,
+                TimingQuality::LineSync | TimingQuality::Estimated
+            ) {
+            wrap_two_lines(text, max_width, size as i32, &mut measure)
         } else {
-            1.0
+            None
         };
-        self.draw(
-            text,
-            sx,
-            sy,
-            (base_px * scale).max(18.0),
-            700,
-            shade(alpha),
-            true,
-        );
+        match wrap {
+            Some((first, second)) => {
+                // The two line centres sit half a line above and below the
+                // unit centre, so the block stays centered on the plane point.
+                let half = size as f32 * 0.5;
+                self.draw(&first, sx, sy - half, size as f32, 700, shade(alpha), true);
+                self.draw(&second, sx, sy + half, size as f32, 700, shade(alpha), true);
+            }
+            None => self.draw(text, sx, sy, size as f32, 700, shade(alpha), true),
+        }
     }
 
     /// The light trail: the camera's own path from the previous point to the
@@ -500,7 +590,6 @@ impl Fullscreen {
                         in_flight: in_flight(phase, cam),
                     };
 
-                    let base = (h as f32 * 0.16).clamp(40.0, 320.0);
                     match phase {
                         // Idle hides the text; the background stays.
                         motion::MotionPhase::Idle => {}
@@ -512,8 +601,8 @@ impl Fullscreen {
                                 cam,
                                 cx,
                                 cy,
-                                base,
                                 w,
+                                h,
                                 alpha.max(0.02),
                             );
                         }
@@ -525,7 +614,7 @@ impl Fullscreen {
                                     continue;
                                 }
                                 let alpha = if n == index + 1 { 0.10 } else { 0.06 };
-                                self.draw_unit(&track, lyrics, n, cam, cx, cy, base, w, alpha);
+                                self.draw_unit(&track, lyrics, n, cam, cx, cy, w, h, alpha);
                             }
                             if index > 0 {
                                 self.draw_unit(
@@ -535,8 +624,8 @@ impl Fullscreen {
                                     cam,
                                     cx,
                                     cy,
-                                    base,
                                     w,
+                                    h,
                                     motion::previous_alpha(cam.settled),
                                 );
                             }
@@ -550,8 +639,8 @@ impl Fullscreen {
                                 cam,
                                 cx,
                                 cy,
-                                base,
                                 w,
+                                h,
                                 alpha.max(0.02),
                             );
                         }
@@ -694,5 +783,92 @@ mod tests {
             settled
         ));
         assert!(!in_flight(motion::MotionPhase::Idle, settled));
+    }
+
+    /// Half the font size per character: a stand-in for GDI text extents.
+    fn half_px(text: &str, px: i32) -> i32 {
+        text.chars().count() as i32 * px / 2
+    }
+
+    #[test]
+    fn a_short_word_takes_the_largest_rung() {
+        let mut m = |t: &str, px: i32| half_px(t, px);
+        assert_eq!(fit_font_size("go", 1_000, 1080, &mut m), 190);
+        // Nothing to measure is never a reason to shrink.
+        assert_eq!(fit_font_size("", 1_000, 1080, &mut m), 190);
+    }
+
+    #[test]
+    fn an_oversized_word_steps_down_one_rung_at_a_time() {
+        // 10 chars: 950 px at 190, 890 at the next rung, 178.
+        let mut m = |t: &str, px: i32| half_px(t, px);
+        assert_eq!(fit_font_size("abcdefghij", 900, 1080, &mut m), 178);
+    }
+
+    #[test]
+    fn a_word_too_wide_at_the_floor_returns_the_floor_without_compressing() {
+        // UNFORGETTABLE: 13 chars, 312 px at 48 > 300. The floor is returned
+        // and the draw path uses it unchanged: no horizontal-only squeeze.
+        let mut m = |t: &str, px: i32| half_px(t, px);
+        assert_eq!(fit_font_size("UNFORGETTABLE", 300, 1080, &mut m), 48);
+        assert_eq!(ladder_size(1080, 99), 48, "the ladder ends at the floor");
+    }
+
+    #[test]
+    fn the_ladder_scales_with_screen_height_and_clamps_the_floor() {
+        // The floor: 48 px at 1080p, scaled up and down...
+        assert_eq!(font_floor(1080), 48);
+        assert_eq!(font_floor(1440), 64);
+        assert_eq!(font_floor(768), 34);
+        // ...but never below 24 px.
+        assert_eq!(font_floor(400), 24);
+        // The rungs scale too: the top and one step down.
+        assert_eq!(ladder_size(1080, 0), 190);
+        assert_eq!(ladder_size(1080, 1), 178);
+        assert_eq!(ladder_size(1440, 0), 253);
+        assert_eq!(ladder_size(1440, 1), 237);
+        assert_eq!(ladder_size(768, 0), 135);
+        // The step scales too (12 * 768/1080 rounds to 9), so the second rung
+        // is top - step = 126, not the rounded 178 * scale = 127.
+        assert_eq!(ladder_size(768, 1), 126);
+    }
+
+    #[test]
+    fn a_short_line_does_not_wrap() {
+        let mut m = |t: &str, px: i32| half_px(t, px);
+        assert_eq!(wrap_two_lines("hello", 1_000, 48, &mut m), None);
+    }
+
+    #[test]
+    fn a_long_line_wraps_balanced() {
+        let text = "one two three four five six seven eight nine ten";
+        let (max, px) = (1_000, 48);
+        let mut m = |t: &str, px: i32| half_px(t, px);
+        let (a, b) = wrap_two_lines(text, max, px, &mut m).expect("two lines");
+        assert_eq!(format!("{a} {b}"), text, "no word is lost");
+        assert!(m(&a, px) <= max && m(&b, px) <= max, "both lines fit");
+        // Balanced: no other boundary gives a narrower wider line.
+        let widest = m(&a, px).max(m(&b, px));
+        let words: Vec<&str> = text.split_whitespace().collect();
+        for split in 1..words.len() {
+            let l = words[..split].join(" ");
+            let r = words[split..].join(" ");
+            assert!(m(&l, px).max(m(&r, px)) >= widest);
+        }
+    }
+
+    #[test]
+    fn a_single_long_word_is_never_split() {
+        // The documented edge: it clips the margin instead of breaking.
+        let mut m = |t: &str, px: i32| half_px(t, px);
+        assert_eq!(wrap_two_lines("UNFORGETTABLE", 10, 48, &mut m), None);
+    }
+
+    #[test]
+    fn a_line_exactly_at_the_boundary_fits() {
+        // "abc de" is 6 chars: 144 px at 48.
+        let mut m = |t: &str, px: i32| half_px(t, px);
+        assert_eq!(wrap_two_lines("abc de", 144, 48, &mut m), None);
+        assert!(wrap_two_lines("abc de", 143, 48, &mut m).is_some());
     }
 }
