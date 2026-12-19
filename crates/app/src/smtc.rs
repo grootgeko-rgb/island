@@ -809,4 +809,56 @@ mod tests {
         assert!(est2 >= est1, "est_ms moved backward: {est1} -> {est2}");
         assert!(fill2 >= fill1, "fill moved backward: {fill1} -> {fill2}");
     }
+
+    #[test]
+    fn same_app_different_track_resets_via_track_changed() {
+        use island_core::playback::{Decision, PositionClock};
+        use std::time::{Duration, Instant};
+
+        let app = "chrome.exe";
+        let base = Instant::now();
+        let mut clock = PositionClock::new(base);
+
+        let track_a = Track {
+            title: "First Song".into(),
+            artist: "Artist A".into(),
+            album: "Album A".into(),
+            duration_ms: 200_000.0,
+            has_art: false,
+        };
+        let track_b = Track {
+            title: "Second Song".into(),
+            artist: "Artist B".into(),
+            album: "Album B".into(),
+            duration_ms: 180_000.0,
+            has_art: false,
+        };
+
+        let snap_a = Snapshot {
+            track: Some(track_a.clone()),
+            state: PlaybackState::Playing,
+            position_ms: 95_000.0,
+            position_streams: false,
+            source: app.into(),
+            session: session_id(app, Some(&track_a)),
+            updated_ms: Some(1_797_678_800_000.0),
+        };
+        assert_eq!(clock.anchor_explained(&snap_a, base), Decision::First);
+
+        let t2 = base + Duration::from_millis(500);
+        let snap_b = Snapshot {
+            track: Some(track_b.clone()),
+            state: PlaybackState::Playing,
+            position_ms: 1_200.0,
+            position_streams: false,
+            source: app.into(),
+            session: session_id(app, Some(&track_b)),
+            updated_ms: Some(1_797_678_800_500.0),
+        };
+        // PositionClock compares `session` only for SessionChanged; for the same
+        // app switching to a different track, `other_track` fires TrackChanged,
+        // which calls `self.start(...)` and resets the anchor to the new track.
+        assert_eq!(clock.anchor_explained(&snap_b, t2), Decision::TrackChanged);
+        assert!((clock.position_ms(t2) - 1_200.0).abs() < 1e-6);
+    }
 }

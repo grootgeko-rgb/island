@@ -87,19 +87,25 @@ struct TrackCache {
     builds: u32,
 }
 
+/// Whether LineSync/Estimated word synthesis is enabled (`ISLAND_WORD_SYNTH=0` disables it).
+fn word_synth_enabled() -> bool {
+    std::env::var("ISLAND_WORD_SYNTH").map_or(true, |v| v != "0")
+}
+
 impl TrackCache {
     fn ensure(&mut self, key: u64, lyrics: &Lyrics) {
         if self.key == Some(key) {
             return;
         }
         self.key = Some(key);
-        self.track = motion::Track::from_lyrics(lyrics);
+        self.track = motion::Track::from_lyrics_with_synth(lyrics, word_synth_enabled());
         self.builds += 1;
         if std::env::var_os("ISLAND_TRACE").is_some() {
             crate::trace(&format!(
-                "fullscreen track key={key} units={} word_timed={}",
+                "fullscreen track key={key} units={} word_timed={} synth={}",
                 self.track.len(),
-                self.track.is_word_timed()
+                self.track.is_word_timed(),
+                self.track.is_synthesized()
             ));
         }
     }
@@ -889,7 +895,10 @@ mod tests {
         let a = doc("[00:01.00]one two\n[00:03.00]three\n");
         cache.ensure(7, &a);
         assert_eq!(cache.builds, 1);
-        assert_eq!(cache.track.len(), 2);
+        // LineSync synthesizes words by default: "one", "two", "three".
+        assert_eq!(cache.track.len(), 3);
+        assert!(!cache.track.is_word_timed());
+        assert!(cache.track.is_synthesized());
         cache.ensure(7, &a);
         assert_eq!(cache.builds, 1, "the same key must hit the cache");
         let b = doc("[00:05.00]other\n");

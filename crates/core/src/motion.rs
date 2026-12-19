@@ -289,7 +289,8 @@ impl VisibleWindow {
     }
 }
 
-/// One plane unit: a word when the document has word timings, otherwise a line.
+/// One plane unit: a word when the document has word timings (or synthesized
+/// words for LineSync/Estimated), otherwise a line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Unit {
     start_ms: u64,
@@ -299,22 +300,126 @@ struct Unit {
     duration_ms: u64,
     line: usize,
     word: Option<usize>,
+    /// Byte range inside `lyrics.lines[line].text` for synthesized word units.
+    synth_range: Option<(usize, usize)>,
+}
+
+/// Per-word fallback timing coefficients when a LineSync/Estimated line has no
+/// published `end_ms`.
+const SYNTH_MS_PER_WORD: u64 = 420;
+const SYNTH_BASE_MS: u64 = 350;
+
+/// Additional syllable weight added when a word carries a pause punctuation mark
+/// (`,`, `;`, or em-dash `—`).
+const SYNTH_PUNCT_HOLD: f64 = 0.35;
+
+/// Weight multiplier for short English function words (connectors).
+const SYNTH_CONNECTOR_FACTOR: f64 = 0.65;
+
+/// Short 1-2 character English connector words that receive reduced weight.
+const SHORT_CONNECTORS: &[&str] = &[
+    "a", "i", "of", "to", "in", "on", "at", "by", "as", "an", "or", "is", "it", "be", "we", "me",
+    "my", "no", "so", "up", "if", "do", "go",
+];
+
+fn is_vowel(c: char) -> bool {
+    matches!(c.to_ascii_lowercase(), 'a' | 'e' | 'i' | 'o' | 'u' | 'y')
+}
+
+/// Estimate syllable count as contiguous ASCII vowel clusters (minimum 1).
+/// Works for English and romanized Indian/international lyrics (e.g. `KALYANI`).
+pub fn syllable_estimate(word: &str) -> u32 {
+    let mut clusters = 0u32;
+    let mut in_vowel = false;
+    for ch in word.chars() {
+        if !ch.is_alphabetic() {
+            continue;
+        }
+        let v = is_vowel(ch);
+        if v && !in_vowel {
+            clusters += 1;
+        }
+        in_vowel = v;
+    }
+    clusters.max(1)
+}
+
+/// Compute the proportional timing weight for one word in a synthesized line.
+pub fn word_synth_weight(word: &str) -> f64 {
+    let mut weight = f64::from(syllable_estimate(word));
+    let cleaned: String = word
+        .chars()
+        .filter(|c| c.is_alphabetic())
+        .flat_map(char::to_lowercase)
+        .collect();
+    if SHORT_CONNECTORS.contains(&cleaned.as_str()) {
+        weight *= SYNTH_CONNECTOR_FACTOR;
+    }
+    if word.contains(',') || word.contains(';') || word.contains('—') {
+        weight += SYNTH_PUNCT_HOLD;
+    }
+    weight.max(0.01)
+}
+
+/// Split a line into non-whitespace byte ranges `(start, end)`.
+fn split_word_ranges(text: &str) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut start: Option<usize> = None;
+    for (idx, ch) in text.char_indices() {
+        if ch.is_whitespace() {
+            if let Some(s) = start.take() {
+                ranges.push((s, idx));
+            }
+        } else if start.is_none() {
+            start = Some(idx);
+        }
+    }
+    if let Some(s) = start {
+        ranges.push((s, text.len()));
+    }
+    ranges
+}
+
+/// Compute the display end timestamp for a synthesized LineSync/Estimated line.
+pub fn synthesized_line_end_ms(
+    start_ms: u64,
+    line_end_ms: Option<u64>,
+    next_line_start_ms: Option<u64>,
+    word_count: usize,
+) -> u64 {
+    if let Some(end) = line_end_ms.filter(|end| *end > start_ms) {
+        return end;
+    }
+    let cap = (word_count as u64)
+        .saturating_mul(SYNTH_MS_PER_WORD)
+        .saturating_add(SYNTH_BASE_MS);
+    let span = match next_line_start_ms {
+        Some(next) if next > start_ms => (next - start_ms).min(cap),
+        _ => cap,
+    };
+    start_ms.saturating_add(span)
 }
 
 /// The lyrics flattened into the sequence of things the plane animates.
 ///
-/// Line-only documents give one unit per line. Word-timed documents give one
-/// unit per word; a line that carries no words (an instrumental marker, or a
-/// mixed document) still gets one unit, so the index sequence is total and a
-/// seek never lands in a hole.
+/// Line-only documents give one unit per line when synthesis is disabled, or
+/// syllable-weighted synthesized word units when synthesis is enabled (default).
+/// Word-timed documents give one unit per word; a line that carries no words
+/// (an instrumental marker, or a mixed document) is handled as a LineSync line,
+/// so the index sequence is total and a seek never lands in a hole.
 #[derive(Clone, Debug, Default)]
 pub struct Track {
     units: Vec<Unit>,
     word_timed: bool,
+    synthesized: bool,
 }
 
 impl Track {
     pub fn from_lyrics(lyrics: &Lyrics) -> Self {
+        Self::from_lyrics_with_synth(lyrics, true)
+    }
+
+    pub fn from_lyrics_with_synth(lyrics: &Lyrics, synth_enabled: bool) -> Self {
         // Plain text carries no positions: every line would sit at zero and the
         // plane would pin on the last one. Nothing to animate.
         if !lyrics.is_synced() {
@@ -322,6 +427,8 @@ impl Track {
         }
         let mut units = Vec::with_capacity(lyrics.lines.len());
         let mut word_timed = false;
+        let mut synthesized = false;
+        let mut is_synth_unit = Vec::with_capacity(lyrics.lines.len());
         for (line_index, line) in lyrics.lines.iter().enumerate() {
             let words = lyrics.words.get(line_index).map_or(&[][..], Vec::as_slice);
             if lyrics.timing == TimingQuality::WordSync && !words.is_empty() {
@@ -333,7 +440,66 @@ impl Track {
                         duration_ms: 0,
                         line: line_index,
                         word: Some(word_index),
+                        synth_range: None,
                     });
+                    is_synth_unit.push(false);
+                }
+            } else if synth_enabled {
+                let ranges = split_word_ranges(&line.text);
+                if ranges.is_empty() {
+                    units.push(Unit {
+                        start_ms: line.at_ms,
+                        end_ms: 0,
+                        duration_ms: 0,
+                        line: line_index,
+                        word: None,
+                        synth_range: None,
+                    });
+                    is_synth_unit.push(false);
+                } else {
+                    synthesized = true;
+                    let next_line_start = lyrics.lines.get(line_index + 1).map(|l| l.at_ms);
+                    let effective_end = synthesized_line_end_ms(
+                        line.at_ms,
+                        line.end_ms,
+                        next_line_start,
+                        ranges.len(),
+                    );
+                    let span_ms = effective_end.saturating_sub(line.at_ms);
+                    let weights: Vec<f64> = ranges
+                        .iter()
+                        .map(|&(s, e)| word_synth_weight(&line.text[s..e]))
+                        .collect();
+                    let total_weight: f64 = weights.iter().sum();
+                    let mut cum = 0.0;
+                    let mut prev_end = line.at_ms;
+                    for (k, (&range, &w)) in ranges.iter().zip(weights.iter()).enumerate() {
+                        let start_ms = if k == 0 {
+                            line.at_ms
+                        } else {
+                            let raw = line.at_ms
+                                + ((span_ms as f64) * (cum / total_weight)).round() as u64;
+                            raw.max(prev_end).min(effective_end)
+                        };
+                        cum += w;
+                        let end_ms = if k + 1 == ranges.len() {
+                            effective_end
+                        } else {
+                            let raw = line.at_ms
+                                + ((span_ms as f64) * (cum / total_weight)).round() as u64;
+                            raw.max(start_ms).min(effective_end)
+                        };
+                        prev_end = end_ms;
+                        units.push(Unit {
+                            start_ms,
+                            end_ms,
+                            duration_ms: 0,
+                            line: line_index,
+                            word: None,
+                            synth_range: Some(range),
+                        });
+                        is_synth_unit.push(true);
+                    }
                 }
             } else {
                 units.push(Unit {
@@ -342,13 +508,15 @@ impl Track {
                     duration_ms: 0,
                     line: line_index,
                     word: None,
+                    synth_range: None,
                 });
+                is_synth_unit.push(false);
             }
         }
         // Duration and end are properties of the sequence, not of one line, so
         // they are filled after the flattening: every unit lasts until the next
         // starts, and stops when its line or its cap says so.
-        let fallback_ms = if lyrics.timing == TimingQuality::WordSync {
+        let fallback_ms = if lyrics.timing == TimingQuality::WordSync || synthesized {
             WORD_FALLBACK_MS
         } else {
             LINE_FALLBACK_MS
@@ -357,18 +525,25 @@ impl Track {
             let start_ms = units[i].start_ms;
             let next = units.get(i + 1).map(|u| u.start_ms);
             units[i].duration_ms = unit_duration_ms(start_ms, next, fallback_ms);
-            let line = units[i].line;
-            let word = units[i].word;
-            let line_end = lyrics.lines.get(line).and_then(|l| l.end_ms);
-            let last_in_line = word.is_none_or(|w| {
-                lyrics
-                    .words
-                    .get(line)
-                    .is_none_or(|words| w + 1 >= words.len())
-            });
-            units[i].end_ms = unit_end_ms(start_ms, next, line_end, last_in_line, word.is_some());
+            if !is_synth_unit[i] {
+                let line = units[i].line;
+                let word = units[i].word;
+                let line_end = lyrics.lines.get(line).and_then(|l| l.end_ms);
+                let last_in_line = word.is_none_or(|w| {
+                    lyrics
+                        .words
+                        .get(line)
+                        .is_none_or(|words| w + 1 >= words.len())
+                });
+                units[i].end_ms =
+                    unit_end_ms(start_ms, next, line_end, last_in_line, word.is_some());
+            }
         }
-        Self { units, word_timed }
+        Self {
+            units,
+            word_timed,
+            synthesized,
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -379,9 +554,14 @@ impl Track {
         self.units.is_empty()
     }
 
-    /// Whether the plane is animating words rather than whole lines.
+    /// Whether the plane is animating words from genuine word timestamps.
     pub fn is_word_timed(&self) -> bool {
         self.word_timed
+    }
+
+    /// Whether the track contains syllable-weighted synthesized word units.
+    pub fn is_synthesized(&self) -> bool {
+        self.synthesized
     }
 
     /// The last unit whose start has passed. `None` before the first unit,
@@ -410,7 +590,7 @@ impl Track {
     /// The ease window for unit `index`, from its own duration.
     pub fn ease_ms(&self, index: usize) -> f32 {
         self.units.get(index).map_or(LINE_FALLBACK_MS as f32, |u| {
-            ease_ms(u.duration_ms, self.word_timed)
+            ease_ms(u.duration_ms, self.word_timed || self.synthesized)
         })
     }
 
@@ -445,7 +625,7 @@ impl Track {
     /// lookahead, clamped to the track's span so it can never select past the
     /// last unit or run backwards.
     fn camera_pos(&self, at_ms: u64) -> u64 {
-        if !self.word_timed {
+        if !(self.word_timed || self.synthesized) {
             return at_ms;
         }
         let end = self.units.last().map_or(at_ms, |u| u.start_ms);
@@ -606,13 +786,18 @@ impl Track {
         let Some(unit) = self.units.get(index) else {
             return "";
         };
-        match unit.word {
-            Some(w) => lyrics
+        match (unit.word, unit.synth_range) {
+            (Some(w), _) => lyrics
                 .words
                 .get(unit.line)
                 .and_then(|ws| ws.get(w))
                 .map_or("", |word| word.text.trim()),
-            None => lyrics
+            (None, Some((s, e))) => lyrics
+                .lines
+                .get(unit.line)
+                .and_then(|line| line.text.get(s..e))
+                .unwrap_or(""),
+            (None, None) => lyrics
                 .lines
                 .get(unit.line)
                 .map_or("", |line| line.text.as_str()),
@@ -768,7 +953,7 @@ mod tests {
                 end_ms: None,
             },
         );
-        let t = Track::from_lyrics(&l);
+        let t = Track::from_lyrics_with_synth(&l, false);
         assert_eq!(t.units[0].duration_ms, LINE_FALLBACK_MS);
         assert_eq!(t.units[1].duration_ms, 4_000);
         assert_eq!(t.units[2].duration_ms, LINE_FALLBACK_MS);
@@ -830,9 +1015,9 @@ mod tests {
             t.camera_at(last + 5_000, false),
             camera(t.len() - 1, 5_000, t.ease_ms(t.len() - 1))
         );
-        // LineSync has no lookahead.
+        // Unsynthesized LineSync has no lookahead.
         let l = Lyrics::parse_lrc("[00:01.00]a\n[00:05.00]b\n[00:09.00]c\n").unwrap();
-        let lt = Track::from_lyrics(&l);
+        let lt = Track::from_lyrics_with_synth(&l, false);
         assert_eq!(lt.camera_at(8_990, false), camera(1, 3_990, lt.ease_ms(1)));
     }
 
@@ -951,15 +1136,15 @@ mod tests {
         let t = Track::from_lyrics(&w);
         // The next unit is 1300 ms away, so the cap wins.
         assert_eq!(t.end_ms(1), 1_500 + 1_200);
-        // Line: the same rule with the 4000 ms cap.
+        // Unsynthesized Line: the same rule with the 4000 ms cap.
         let l = Lyrics::parse_lrc("[00:01.00]a\n[00:05.00]b\n[00:09.00]c\n").unwrap();
-        let t = Track::from_lyrics(&l);
+        let t = Track::from_lyrics_with_synth(&l, false);
         assert_eq!(t.end_ms(0), 5_000, "the next line is inside the cap");
         assert_eq!(t.end_ms(2), 9_000 + 4_000, "no next line: the cap");
         // A published end wins over the guess.
         let mut l = l;
         l.lines[0].end_ms = Some(4_000);
-        let t = Track::from_lyrics(&l);
+        let t = Track::from_lyrics_with_synth(&l, false);
         assert_eq!(t.end_ms(0), 4_000);
     }
 
@@ -1027,8 +1212,8 @@ mod tests {
         let l = word_doc();
         let t = Track::from_lyrics(&l);
         assert!(t.is_word_timed());
-        // three words + the two lines that carry no words
-        assert_eq!(t.len(), 5);
+        // three genuine words + two synthesized words ("next", "line") + one ("third")
+        assert_eq!(t.len(), 6);
         assert_eq!(t.text(0, &l), "one");
         assert_eq!(t.text(1, &l), "two");
         assert_eq!(t.active(2_000).unwrap().index, 0);
@@ -1041,8 +1226,15 @@ mod tests {
             })
         );
         assert_eq!(t.active(5_000).unwrap().index, 2);
-        assert_eq!(t.text(3, &l), "next line");
-        assert_eq!(t.active(9_500).unwrap().index, 3);
+        assert_eq!(t.text(3, &l), "next");
+        assert_eq!(t.text(4, &l), "line");
+        assert_eq!(t.text(5, &l), "third");
+        assert_eq!(t.active(9_000).unwrap().index, 3);
+        // With synthesis disabled, the exact 6407e54 line-unit fallback remains.
+        let off = Track::from_lyrics_with_synth(&l, false);
+        assert_eq!(off.len(), 5);
+        assert_eq!(off.text(3, &l), "next line");
+        assert_eq!(off.active(9_500).unwrap().index, 3);
     }
 
     #[test]
@@ -1252,6 +1444,101 @@ mod tests {
                     assert!(w.items().iter().all(|&(_, a)| a >= 0.005));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn syllable_estimate_and_weights_cover_english_and_romanized_words() {
+        assert_eq!(syllable_estimate("KALYANI"), 3); // A, YA, I clusters (y as vowel)
+        assert_eq!(syllable_estimate("hello"), 2);
+        assert_eq!(syllable_estimate("the"), 1);
+        assert_eq!(syllable_estimate("a"), 1);
+        assert_eq!(syllable_estimate("extraordinary"), 5);
+        assert_eq!(syllable_estimate("rhythm"), 1);
+        assert_eq!(syllable_estimate("..."), 1);
+
+        assert!((word_synth_weight("a") - 0.65).abs() < 1e-6);
+        assert!((word_synth_weight("of") - 0.65).abs() < 1e-6);
+        assert!((word_synth_weight("the") - 1.0).abs() < 1e-6);
+        assert!((word_synth_weight("hello,") - 2.35).abs() < 1e-6);
+        assert!((word_synth_weight("wait—") - 1.35).abs() < 1e-6);
+    }
+
+    #[test]
+    fn linesync_synthesis_is_monotonic_honors_end_and_caps_long_gaps() {
+        let mut l = Lyrics::parse_lrc("[00:01.00]one two three\n[00:31.00]next\n").unwrap();
+        let t = Track::from_lyrics(&l);
+        assert!(!t.is_word_timed());
+        assert!(t.is_synthesized());
+        assert_eq!(t.len(), 4);
+
+        let expected_end = 1_000 + 3 * SYNTH_MS_PER_WORD + SYNTH_BASE_MS; // 30s gap capped
+        assert_eq!(t.end_ms(2), expected_end);
+        for k in 0..2 {
+            assert!(t.units[k].end_ms >= t.units[k].start_ms);
+            assert!(t.units[k + 1].start_ms >= t.units[k].end_ms);
+        }
+
+        // Published line.end_ms overrides the fallback cap.
+        l.lines[0].end_ms = Some(2_500);
+        let t_with_end = Track::from_lyrics(&l);
+        assert_eq!(t_with_end.end_ms(2), 2_500);
+    }
+
+    #[test]
+    fn wordsync_genuine_words_untouched_and_empty_words_synthesized() {
+        let w = word_doc();
+        let t = Track::from_lyrics(&w);
+        assert!(t.is_word_timed());
+        assert_eq!(t.start_ms(0), Some(1_000));
+        assert_eq!(t.start_ms(1), Some(3_000));
+        assert_eq!(t.start_ms(2), Some(5_000));
+
+        // WordSync with no word entries anywhere: word_timed=false, synthesized=true.
+        let mut empty_ws = Lyrics::parse_lrc("[00:01.00]one two\n").unwrap();
+        empty_ws.timing = TimingQuality::WordSync;
+        empty_ws.words = vec![Vec::new()];
+        let t_empty = Track::from_lyrics(&empty_ws);
+        assert!(!t_empty.is_word_timed());
+        assert!(t_empty.is_synthesized());
+        assert_eq!(t_empty.len(), 2);
+        assert_eq!(t_empty.text(0, &empty_ws), "one");
+        assert_eq!(t_empty.text(1, &empty_ws), "two");
+    }
+
+    #[test]
+    fn synthesized_units_use_word_adaptive_ease_and_kill_switch_restores_lines() {
+        let l = Lyrics::parse_lrc("[00:01.00]alpha beta gamma\n[00:04.00]delta\n").unwrap();
+        let t = Track::from_lyrics(&l);
+        assert!(t.is_synthesized());
+        assert!(!t.is_word_timed());
+        for i in 0..t.len() {
+            let expected = (t.units[i].duration_ms as f32 * 0.42).clamp(75.0, 240.0);
+            assert!((t.ease_ms(i) - expected).abs() < 1e-4);
+        }
+
+        // Kill switch disables synthesis and restores one unit per line.
+        let off = Track::from_lyrics_with_synth(&l, false);
+        assert!(!off.is_synthesized());
+        assert!(!off.is_word_timed());
+        assert_eq!(off.len(), 2);
+        assert_eq!(off.text(0, &l), "alpha beta gamma");
+    }
+
+    #[test]
+    fn kalyani_sample_splits_monotonically_with_non_negative_durations() {
+        let l = Lyrics::parse_lrc("[00:10.00]ka li ya ni\n[00:12.00]next\n").unwrap();
+        let t = Track::from_lyrics(&l);
+        assert_eq!(t.len(), 5);
+        assert_eq!(t.text(0, &l), "ka");
+        assert_eq!(t.text(1, &l), "li");
+        assert_eq!(t.text(2, &l), "ya");
+        assert_eq!(t.text(3, &l), "ni");
+        assert_eq!(t.start_ms(0), Some(10_000));
+        assert_eq!(t.end_ms(3), 12_000);
+        for k in 0..3 {
+            assert!(t.units[k].end_ms >= t.units[k].start_ms);
+            assert!(t.units[k + 1].start_ms >= t.units[k].end_ms);
         }
     }
 }
