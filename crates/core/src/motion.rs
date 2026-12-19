@@ -43,6 +43,10 @@ const PREROLL_MS: u64 = 250;
 /// to hold.
 const PAUSED_HOLD_MS: u64 = HOLD_AFTER_END_MS + FADE_OUT_MS;
 
+/// Longest gap between a unit's end and the next unit's start at which the
+/// next unit still reads as a neighbour instead of the next lyric.
+const NEIGHBOR_FADE_MS: u64 = 1_500;
+
 /// Units per row of the plane ribbon.
 pub const ROW_UNITS: usize = 4;
 /// Horizontal pitch between plane points, logical px.
@@ -241,6 +245,47 @@ impl MotionPhase {
             | Self::Active { alpha, .. }
             | Self::FadingOut { alpha, .. } => alpha,
         }
+    }
+}
+
+/// The units one frame draws, in ascending index order with the alpha each is
+/// painted at.
+///
+/// Fixed size on purpose: the window is rebuilt every frame at 60 Hz, so it
+/// must not allocate. Four is the most `Track::visible_words` can emit: two
+/// trailing units, the centre, and one leading unit.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct VisibleWindow {
+    items: [(usize, f32); Self::MAX],
+    len: usize,
+}
+
+impl VisibleWindow {
+    /// Capacity: the structural bound on drawn units per frame.
+    pub const MAX: usize = 4;
+
+    /// The drawn units, ascending by index.
+    pub fn items(&self) -> &[(usize, f32)] {
+        &self.items[..self.len]
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Add one unit unless it is invisible or the window is full. The bound is
+    /// structural: a caller can never overflow it. An alpha below 0.005 is
+    /// indistinguishable from the background, so it is not a drawn unit.
+    fn push(&mut self, index: usize, alpha: f32) {
+        if alpha < 0.005 || self.len == self.items.len() {
+            return;
+        }
+        self.items[self.len] = (index, alpha);
+        self.len += 1;
     }
 }
 
@@ -477,6 +522,70 @@ impl Track {
             }
             _ => MotionPhase::Idle,
         }
+    }
+
+    /// The units to draw at this phase, at most four, with the alpha each is
+    /// painted at. The phase comes from `state`: this decides what stays
+    /// visible around its centre, never re-derives the phase.
+    ///
+    /// `cam_settled` is `Camera::settled`. While the camera travels, the unit
+    /// it is leaving and the one before it remain as depth cues; once it
+    /// arrives they collapse to a single ghost. A leading unit is a neighbour
+    /// only within 1.5 s of the centre's end: beyond that it is the next
+    /// lyric, not the tail of this one. `at_ms` is part of the frame's inputs
+    /// but the window is a pure function of the phase and the camera.
+    pub fn visible_words(
+        &self,
+        _at_ms: u64,
+        phase: MotionPhase,
+        cam_settled: f32,
+    ) -> VisibleWindow {
+        let n = self.units.len();
+        let settled = cam_settled.clamp(0.0, 1.0);
+        let mut out = VisibleWindow::default();
+        let Some(center) = phase.index() else {
+            return out; // Idle: text hidden.
+        };
+        if center >= n {
+            return out;
+        }
+        // The unit after the centre, unless a bridge separates them.
+        let next = (center + 1 < n).then(|| {
+            let gap = self
+                .start_ms(center + 1)
+                .unwrap_or(u64::MAX)
+                .saturating_sub(self.end_ms(center));
+            if gap > NEIGHBOR_FADE_MS {
+                0.0
+            } else {
+                0.10
+            }
+        });
+        match phase {
+            MotionPhase::Idle => {}
+            MotionPhase::PreRoll { .. } => {
+                // Only the upcoming unit and its successor: the units before
+                // it already faded to Idle in the phase machine, and the
+                // pre-roll must not resurrect them.
+                out.push(center, phase.alpha());
+                if let Some(alpha) = next {
+                    out.push(center + 1, alpha);
+                }
+            }
+            MotionPhase::Active { .. } | MotionPhase::FadingOut { .. } => {
+                if center >= 2 {
+                    out.push(center - 2, 0.05 * (1.0 - settled));
+                }
+                if center >= 1 {
+                    out.push(center - 1, previous_alpha(settled));
+                }
+                out.push(center, phase.alpha());
+                if let Some(alpha) = next {
+                    out.push(center + 1, alpha);
+                }
+            }
+        }
+        out
     }
 
     /// Camera during pre-roll: travels from the previous point onto `index`
@@ -954,5 +1063,195 @@ mod tests {
         assert_eq!(t.active(0), None);
         assert_eq!(t.text(0, &Lyrics::default()), "");
         assert_eq!(t.start_ms(0), None);
+    }
+
+    /// Ten word units 500 ms apart: enough room on both sides of any centre.
+    fn ten_words() -> Track {
+        let mut l = Lyrics::parse_lrc("[00:01.00]a b c d e f g h i j\n").unwrap();
+        l.timing = TimingQuality::WordSync;
+        l.words = vec![(0..10)
+            .map(|k| Word {
+                at_ms: 1_000 + k as u64 * 500,
+                text: format!("w{k} "),
+            })
+            .collect()];
+        Track::from_lyrics(&l)
+    }
+
+    fn window(t: &Track, at: u64, phase: MotionPhase, settled: f32) -> Vec<(usize, f32)> {
+        t.visible_words(at, phase, settled).items().to_vec()
+    }
+
+    fn assert_window(actual: &[(usize, f32)], expected: &[(usize, f32)]) {
+        assert_eq!(
+            actual.len(),
+            expected.len(),
+            "got {actual:?}, want {expected:?}"
+        );
+        for (a, e) in actual.iter().zip(expected) {
+            assert_eq!(a.0, e.0, "got {actual:?}, want {expected:?}");
+            assert!(
+                (a.1 - e.1).abs() < 1e-4,
+                "got {actual:?}, want {expected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_window_trails_the_camera_and_keeps_one_leading_unit() {
+        let t = ten_words();
+        let active = MotionPhase::Active {
+            index: 5,
+            alpha: 1.0,
+        };
+        // Travelling: two trailing units as depth, one leading.
+        assert_window(
+            &window(&t, 3_500, active, 0.0),
+            &[(3, 0.05), (4, 0.71), (5, 1.0), (6, 0.10)],
+        );
+        // Arrived: the far trail is below 0.005 and is not emitted.
+        assert_window(
+            &window(&t, 3_500, active, 1.0),
+            &[(4, 0.13), (5, 1.0), (6, 0.10)],
+        );
+    }
+
+    #[test]
+    fn the_window_is_clamped_at_the_ends_of_the_track() {
+        let t = ten_words();
+        assert_window(
+            &window(
+                &t,
+                1_000,
+                MotionPhase::Active {
+                    index: 0,
+                    alpha: 1.0,
+                },
+                0.0,
+            ),
+            &[(0, 1.0), (1, 0.10)],
+        );
+        assert_window(
+            &window(
+                &t,
+                5_500,
+                MotionPhase::Active {
+                    index: 9,
+                    alpha: 1.0,
+                },
+                0.0,
+            ),
+            &[(7, 0.05), (8, 0.71), (9, 1.0)],
+        );
+    }
+
+    #[test]
+    fn idle_draws_nothing() {
+        let t = ten_words();
+        assert!(t.visible_words(0, MotionPhase::Idle, 0.0).is_empty());
+    }
+
+    #[test]
+    fn a_bridge_drops_the_leading_neighbour() {
+        let mut l = Lyrics::parse_lrc("[00:01.00]a b\n[00:06.00]c\n").unwrap();
+        l.timing = TimingQuality::WordSync;
+        l.words = vec![
+            vec![
+                Word {
+                    at_ms: 1_000,
+                    text: "a ".into(),
+                },
+                Word {
+                    at_ms: 1_500,
+                    text: "b".into(),
+                },
+            ],
+            vec![Word {
+                at_ms: 6_000,
+                text: "c".into(),
+            }],
+        ];
+        l.lines[0].end_ms = Some(2_000);
+        let t = Track::from_lyrics(&l);
+        let active = MotionPhase::Active {
+            index: 1,
+            alpha: 1.0,
+        };
+        // 6000 - 2000 = 4000 ms: the next line is not a neighbour.
+        assert_window(&window(&t, 1_500, active, 0.0), &[(0, 0.71), (1, 1.0)]);
+        // Exactly 1500 ms is the boundary and is still a neighbour.
+        l.lines[0].end_ms = Some(4_500);
+        let t = Track::from_lyrics(&l);
+        assert_window(
+            &window(&t, 1_500, active, 0.0),
+            &[(0, 0.71), (1, 1.0), (2, 0.10)],
+        );
+        // Pre-roll uses the same bridge rule for its successor.
+        let pre = MotionPhase::PreRoll {
+            index: 1,
+            alpha: 0.4,
+        };
+        l.lines[0].end_ms = Some(2_000);
+        let t = Track::from_lyrics(&l);
+        assert_window(&window(&t, 1_400, pre, 0.0), &[(1, 0.4)]);
+    }
+
+    #[test]
+    fn pre_roll_shows_only_the_upcoming_unit_and_its_successor() {
+        let t = ten_words();
+        let pre = MotionPhase::PreRoll {
+            index: 4,
+            alpha: 0.4,
+        };
+        // No j-1 / j-2: they already faded to Idle in the phase machine.
+        assert_window(&window(&t, 3_000, pre, 0.0), &[(4, 0.4), (5, 0.10)]);
+    }
+
+    #[test]
+    fn fading_out_keeps_the_centre_alpha_and_the_active_neighbours() {
+        let t = ten_words();
+        let fading = MotionPhase::FadingOut {
+            index: 5,
+            alpha: 0.5,
+        };
+        assert_window(
+            &window(&t, 3_700, fading, 0.0),
+            &[(3, 0.05), (4, 0.71), (5, 0.5), (6, 0.10)],
+        );
+    }
+
+    #[test]
+    fn the_window_is_bounded_and_ascending_for_every_phase() {
+        let t = ten_words();
+        let phases = |i: usize| {
+            [
+                MotionPhase::PreRoll {
+                    index: i,
+                    alpha: 0.5,
+                },
+                MotionPhase::Active {
+                    index: i,
+                    alpha: 1.0,
+                },
+                MotionPhase::FadingOut {
+                    index: i,
+                    alpha: 0.3,
+                },
+            ]
+        };
+        for i in 0..t.len() {
+            for settled in [0.0, 0.5, 1.0] {
+                for phase in phases(i) {
+                    let w = t.visible_words(0, phase, settled);
+                    assert!(w.len() <= VisibleWindow::MAX, "{phase:?} at {i}");
+                    assert!(
+                        w.items().windows(2).all(|pair| pair[0].0 < pair[1].0),
+                        "ascending: {:?}",
+                        w.items()
+                    );
+                    assert!(w.items().iter().all(|&(_, a)| a >= 0.005));
+                }
+            }
+        }
     }
 }

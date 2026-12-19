@@ -246,6 +246,22 @@ fn wrap_two_lines(
     Some((words[..split].join(" "), words[split..].join(" ")))
 }
 
+/// Painter's order for the visible window: faintest first, stable on ties, so
+/// the centre unit lands on top and stays crisp. At most four items, so a
+/// fixed array and an insertion sort, no allocation.
+fn draw_order(items: &[(usize, f32)]) -> [(usize, f32); motion::VisibleWindow::MAX] {
+    let mut order = [(0, 0.0); motion::VisibleWindow::MAX];
+    order[..items.len()].copy_from_slice(items);
+    for k in 1..items.len() {
+        let mut j = k;
+        while j > 0 && order[j].1 < order[j - 1].1 {
+            order.swap(j, j - 1);
+            j -= 1;
+        }
+    }
+    order
+}
+
 /// What one fullscreen frame showed: the phase drives the lyric trace, the
 /// line names its text, and the flag drives the frame timer.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -590,60 +606,25 @@ impl Fullscreen {
                         in_flight: in_flight(phase, cam),
                     };
 
-                    match phase {
-                        // Idle hides the text; the background stays.
-                        motion::MotionPhase::Idle => {}
-                        motion::MotionPhase::PreRoll { index, alpha } => {
-                            self.draw_unit(
-                                &track,
-                                lyrics,
-                                index,
-                                cam,
-                                cx,
-                                cy,
-                                w,
-                                h,
-                                alpha.max(0.02),
-                            );
-                        }
-                        motion::MotionPhase::Active { index, alpha }
-                        | motion::MotionPhase::FadingOut { index, alpha } => {
-                            // Depth: the neighbours on either side, faint.
-                            for n in index.saturating_sub(3)..=(index + 3).min(track.len() - 1) {
-                                if n == index || (index > 0 && n == index - 1) {
-                                    continue;
-                                }
-                                let alpha = if n == index + 1 { 0.10 } else { 0.06 };
-                                self.draw_unit(&track, lyrics, n, cam, cx, cy, w, h, alpha);
-                            }
+                    // The trail is the camera's move, under the arriving word.
+                    // Kept to Active/FadingOut exactly as 2.2 had it.
+                    if matches!(
+                        phase,
+                        motion::MotionPhase::Active { .. } | motion::MotionPhase::FadingOut { .. }
+                    ) && cam.settled < 1.0
+                        && !reduced
+                    {
+                        if let Some(index) = phase.index() {
                             if index > 0 {
-                                self.draw_unit(
-                                    &track,
-                                    lyrics,
-                                    index - 1,
-                                    cam,
-                                    cx,
-                                    cy,
-                                    w,
-                                    h,
-                                    motion::previous_alpha(cam.settled),
-                                );
-                            }
-                            if cam.settled < 1.0 && !reduced && index > 0 {
                                 self.trail(index, cam, cx, cy);
                             }
-                            self.draw_unit(
-                                &track,
-                                lyrics,
-                                index,
-                                cam,
-                                cx,
-                                cy,
-                                w,
-                                h,
-                                alpha.max(0.02),
-                            );
                         }
+                    }
+                    // At most four units, faintest first, so the centre is
+                    // painted last.
+                    let window = track.visible_words(at_ms, phase, cam.settled);
+                    for &(index, alpha) in draw_order(window.items())[..window.len()].iter() {
+                        self.draw_unit(&track, lyrics, index, cam, cx, cy, w, h, alpha);
                     }
                     self.track.track = track;
                 }
@@ -870,5 +851,17 @@ mod tests {
         let mut m = |t: &str, px: i32| half_px(t, px);
         assert_eq!(wrap_two_lines("abc de", 144, 48, &mut m), None);
         assert!(wrap_two_lines("abc de", 143, 48, &mut m).is_some());
+    }
+
+    #[test]
+    fn the_visible_window_is_painted_faintest_first() {
+        let items = [(3, 0.05), (4, 0.71), (5, 1.0), (6, 0.10)];
+        assert_eq!(
+            &draw_order(&items)[..items.len()],
+            &[(3, 0.05), (6, 0.10), (4, 0.71), (5, 1.0)]
+        );
+        // Stable on ties: equal alphas keep their index order.
+        let ties = [(1, 0.5), (2, 0.5)];
+        assert_eq!(&draw_order(&ties)[..ties.len()], &[(1, 0.5), (2, 0.5)]);
     }
 }
