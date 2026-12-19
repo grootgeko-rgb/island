@@ -28,6 +28,7 @@ mod build_info;
 mod fullscreen;
 mod json;
 mod lyrics;
+mod mist;
 mod net;
 mod record;
 mod render;
@@ -1963,8 +1964,10 @@ impl App {
     }
 }
 
-unsafe fn create_dib(dc: HDC, w: i32, h: i32) -> (HBITMAP, *mut u32) {
-    let bi = BITMAPINFO {
+/// The header of a 32-bpp top-down BGRA DIB. Shared by the back buffer and by
+/// the Mist surface, which also needs it for StretchDIBits.
+fn dib_info(w: i32, h: i32) -> BITMAPINFO {
+    BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
             biWidth: w,
@@ -1985,7 +1988,11 @@ unsafe fn create_dib(dc: HDC, w: i32, h: i32) -> (HBITMAP, *mut u32) {
             rgbRed: 0,
             rgbReserved: 0,
         }],
-    };
+    }
+}
+
+unsafe fn create_dib(dc: HDC, w: i32, h: i32) -> (HBITMAP, *mut u32) {
+    let bi = dib_info(w, h);
     let mut bits: *mut c_void = ptr::null_mut();
     let bitmap = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
     (bitmap, bits as *mut u32)

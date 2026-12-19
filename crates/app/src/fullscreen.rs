@@ -24,8 +24,8 @@ use windows_sys::Win32::Foundation::{COLORREF, HWND, RECT, SIZE};
 use windows_sys::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, FillRect,
     GetDC, GetStockObject, GetTextExtentPoint32W, LineTo, MoveToEx, ReleaseDC, SelectObject,
-    SetBkMode, SetTextColor, TextOutW, ValidateRect, BLACK_PEN, HBITMAP, HBRUSH, HDC, HFONT,
-    HGDIOBJ, HPEN, PS_SOLID, SRCCOPY, TRANSPARENT,
+    SetBkMode, SetTextColor, StretchDIBits, TextOutW, ValidateRect, BITMAPINFO, BLACK_PEN,
+    DIB_RGB_COLORS, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, HPEN, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetClientRect, SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION,
@@ -112,26 +112,37 @@ const FRAME_SAMPLES: usize = 120;
 /// A fixed array: recording a frame never allocates.
 struct FrameRing {
     ms: [f32; FRAME_SAMPLES],
+    /// Delivery interval between consecutive paints, same window.
+    interval_ms: [f32; FRAME_SAMPLES],
     next: usize,
     window: Option<(Instant, u64)>,
+    last: Option<Instant>,
 }
 
 impl FrameRing {
     fn new() -> Self {
         Self {
             ms: [0.0; FRAME_SAMPLES],
+            interval_ms: [0.0; FRAME_SAMPLES],
             next: 0,
             window: None,
+            last: None,
         }
     }
 
     /// Record one painted frame. Every `FRAME_SAMPLES` frames, narrate the
-    /// window: median and p99 frame time, CPU share and working set.
+    /// window: median and p99 frame time and delivery interval, CPU share and
+    /// working set.
     fn record(&mut self, elapsed: Duration) {
         let now = Instant::now();
         let cpu = crate::process_cpu_100ns();
         let (start, cpu_start) = *self.window.get_or_insert((now, cpu));
+        let interval = self
+            .last
+            .map_or(0.0, |prev| now.duration_since(prev).as_secs_f32() * 1000.0);
+        self.last = Some(now);
         self.ms[self.next] = elapsed.as_secs_f32() * 1000.0;
+        self.interval_ms[self.next] = interval;
         self.next = (self.next + 1) % FRAME_SAMPLES;
         if self.next != 0 {
             return;
@@ -140,6 +151,8 @@ impl FrameRing {
             // Sorting a copy keeps the ring intact and stays on the stack.
             let mut sorted = self.ms;
             sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let mut sorted_interval = self.interval_ms;
+            sorted_interval.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
             let wall = now.duration_since(start).as_secs_f64().max(1e-9);
             let cpu_pct = cpu.saturating_sub(cpu_start) as f64 / (wall * 1e7) * 100.0;
             let ws_mb = crate::process_memory().0 as f64 / 1_048_576.0;
@@ -149,6 +162,12 @@ impl FrameRing {
                 percentile(&sorted, 0.99),
                 cpu_pct,
                 ws_mb
+            ));
+            // A second line keeps the 2.0 frame line byte-identical.
+            crate::trace(&format!(
+                "fullscreen interval p50={:.2} p99={:.2}",
+                percentile(&sorted_interval, 0.50),
+                percentile(&sorted_interval, 0.99)
             ));
         }
         self.window = Some((now, cpu));
@@ -293,6 +312,70 @@ fn in_flight(phase: motion::MotionPhase, cam: motion::Camera) -> bool {
         )
 }
 
+/// The 240x135 Mist backdrop: one reusable DIB, its header (StretchDIBits
+/// needs it) and the software renderer. Freed with the back buffer.
+struct MistSurface {
+    bitmap: HBITMAP,
+    bits: *mut u8,
+    info: BITMAPINFO,
+    mist: crate::mist::Mist,
+}
+
+impl MistSurface {
+    fn new(dc: HDC) -> Option<Self> {
+        let (w, h) = (crate::mist::WIDTH as i32, crate::mist::HEIGHT as i32);
+        let (bitmap, bits) = unsafe { crate::create_dib(dc, w, h) };
+        if bitmap.is_null() || bits.is_null() {
+            if !bitmap.is_null() {
+                unsafe { DeleteObject(bitmap) };
+            }
+            return None;
+        }
+        Some(Self {
+            bitmap,
+            bits: bits as *mut u8,
+            info: crate::dib_info(w, h),
+            mist: crate::mist::Mist::new(
+                crate::mist::WIDTH,
+                crate::mist::HEIGHT,
+                crate::mist::SCALE,
+            ),
+        })
+    }
+
+    /// Render the small buffer, then stretch it over the whole back buffer.
+    /// `SRCCOPY` with the DC's default `COLORONCOLOR` stretch mode: nearest
+    /// pixel, no halftone averaging.
+    fn paint(&mut self, dc: HDC, w: i32, h: i32, drift: f32, ripple: Option<(f32, f32)>) -> bool {
+        let len = crate::mist::WIDTH * crate::mist::HEIGHT * 4;
+        let buf = unsafe { std::slice::from_raw_parts_mut(self.bits, len) };
+        self.mist.render(buf, drift, ripple);
+        unsafe {
+            StretchDIBits(
+                dc,
+                0,
+                0,
+                w,
+                h,
+                0,
+                0,
+                crate::mist::WIDTH as i32,
+                crate::mist::HEIGHT as i32,
+                self.bits as *const c_void,
+                &self.info,
+                DIB_RGB_COLORS,
+                SRCCOPY,
+            ) > 0
+        }
+    }
+}
+
+impl Drop for MistSurface {
+    fn drop(&mut self) {
+        unsafe { DeleteObject(self.bitmap) };
+    }
+}
+
 /// Owns the fullscreen back buffer and the GDI objects reused every frame.
 pub struct Fullscreen {
     dc: HDC,
@@ -313,6 +396,19 @@ pub struct Fullscreen {
     beat: Option<crate::beat::BeatDetector>,
     /// Last onset sequence the render path consumed.
     beat_seq: u32,
+    /// The Mist backdrop, allocated on the first animated frame and freed
+    /// with the back buffer.
+    mist: Option<MistSurface>,
+    /// Seconds since the last onset, and that onset's clamped peak.
+    ripple_age: f32,
+    ripple_amp: f32,
+    /// Plasma drift, advanced by wall time: background motion, never the
+    /// playback clock.
+    drift: f32,
+    /// When the previous fullscreen frame was painted, for the frame delta.
+    last_paint: Option<Instant>,
+    /// The flat backdrop for reduced motion: the Mist palette's dark end.
+    mist_bg: HBRUSH,
 }
 
 impl Fullscreen {
@@ -323,6 +419,11 @@ impl Fullscreen {
             let prev = SelectObject(dc, bitmap);
             SetBkMode(dc, TRANSPARENT as i32);
             let bg = CreateSolidBrush(solid(BG));
+            let mist_bg = CreateSolidBrush(solid((
+                crate::mist::BASE[0],
+                crate::mist::BASE[1],
+                crate::mist::BASE[2],
+            )));
             let pens = (0..6)
                 .map(|step| {
                     let alpha = 0.55 * (1.0 - step as f32 / 6.0) + 0.05;
@@ -342,6 +443,12 @@ impl Fullscreen {
                 frames: FrameRing::new(),
                 beat: None,
                 beat_seq: 0,
+                mist: None,
+                ripple_age: 0.0,
+                ripple_amp: 0.0,
+                drift: 0.0,
+                last_paint: None,
+                mist_bg,
             }
         }
     }
@@ -543,6 +650,13 @@ impl Fullscreen {
         // joins with a bounded wait before the atomics go away.
         self.beat = None;
         self.beat_seq = 0;
+        // The Mist surface is the other transient allocation: its DIB goes
+        // with the back buffer, and the next open starts from a clean phase.
+        self.mist = None;
+        self.ripple_age = 0.0;
+        self.ripple_amp = 0.0;
+        self.drift = 0.0;
+        self.last_paint = None;
         if !self.bitmap.is_null() {
             unsafe {
                 SelectObject(self.dc, self.prev);
@@ -567,6 +681,9 @@ impl Fullscreen {
         reduced: bool,
         title: &str,
     ) -> Painted {
+        let now = Instant::now();
+        let dt = crate::mist::paint_dt(self.last_paint, now);
+        self.last_paint = Some(now);
         let mut rc: RECT = unsafe { std::mem::zeroed() };
         if unsafe { GetClientRect(hwnd, &mut rc) } == 0 {
             return Painted::idle();
@@ -583,7 +700,13 @@ impl Fullscreen {
             right: w,
             bottom: h,
         };
-        unsafe { FillRect(self.dc, &full, self.bg) };
+        // The Mist backdrop covers every pixel when it runs; reduced motion
+        // gets the flat base instead, and a failed allocation falls back to
+        // the ordinary background.
+        if !(crate::mist::animated(reduced) && self.paint_mist(w, h, dt)) {
+            let brush = if reduced { self.mist_bg } else { self.bg };
+            unsafe { FillRect(self.dc, &full, brush) };
+        }
 
         let (cx, cy) = (w as f32 * 0.5, h as f32 * 0.5);
         let mut painted = Painted::idle();
@@ -665,19 +788,6 @@ impl Fullscreen {
             false,
         );
 
-        // The onset cursor advances even though 2.5 draws nothing from it:
-        // 2.6 reads the same atomics, and the additive trace line is the only
-        // way to see a beat without touching the user's player.
-        if let Some(beat) = &self.beat {
-            if let Some((seq, peak)) = beat.atoms().take_onset(self.beat_seq) {
-                self.beat_seq = seq;
-                let energy = beat.atoms().bass_energy();
-                crate::trace(&format!(
-                    "beat onset seq={seq} peak={peak:.3} energy={energy:.6}"
-                ));
-            }
-        }
-
         unsafe {
             let window = GetDC(hwnd);
             BitBlt(window, 0, 0, w, h, self.dc, 0, 0, SRCCOPY);
@@ -687,6 +797,41 @@ impl Fullscreen {
             ValidateRect(hwnd, ptr::null());
         }
         painted
+    }
+
+    /// Advance the backdrop state and draw the Mist plasma. Returns whether it
+    /// painted; the caller falls back to the flat background when it did not.
+    fn paint_mist(&mut self, w: i32, h: i32, dt: f32) -> bool {
+        // One onset cursor for the whole frame: the ripple and the trace line
+        // share it, so the line still fires exactly once per onset.
+        if let Some(beat) = &self.beat {
+            if let Some((seq, peak)) = beat.atoms().take_onset(self.beat_seq) {
+                self.beat_seq = seq;
+                self.ripple_age = 0.0;
+                self.ripple_amp = crate::mist::onset_amp(peak);
+                let energy = beat.atoms().bass_energy();
+                crate::trace(&format!(
+                    "beat onset seq={seq} peak={peak:.3} energy={energy:.6}"
+                ));
+            }
+        }
+        self.ripple_age += dt;
+        if self.ripple_age >= crate::mist::LIFE {
+            // Bounded: a finished ripple is exactly zero, not a tiny tail
+            // that runs forever.
+            self.ripple_age = crate::mist::LIFE;
+            self.ripple_amp = 0.0;
+        }
+        self.drift += dt * crate::mist::DRIFT_PER_SEC;
+        let phase = (self.ripple_age / crate::mist::LIFE).clamp(0.0, 1.0);
+        let ripple = (self.ripple_amp > 0.0).then_some((phase, self.ripple_amp));
+        if self.mist.is_none() {
+            self.mist = MistSurface::new(self.dc);
+        }
+        let Some(surface) = &mut self.mist else {
+            return false;
+        };
+        surface.paint(self.dc, w, h, self.drift, ripple)
     }
 
     /// Record one painted frame for the `[trace] fullscreen frame` line.
@@ -718,6 +863,7 @@ impl Drop for Fullscreen {
                 }
             }
             DeleteObject(self.bg);
+            DeleteObject(self.mist_bg);
             if !self.bitmap.is_null() {
                 SelectObject(self.dc, self.prev);
                 DeleteObject(self.bitmap);
