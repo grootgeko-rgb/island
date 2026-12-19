@@ -47,33 +47,31 @@ const PAUSED_HOLD_MS: u64 = HOLD_AFTER_END_MS + FADE_OUT_MS;
 /// next unit still reads as a neighbour instead of the next lyric.
 const NEIGHBOR_FADE_MS: u64 = 1_500;
 
-/// Units per row of the plane ribbon.
-pub const ROW_UNITS: usize = 4;
-/// Horizontal pitch between plane points, logical px.
-pub const UNIT_X: f32 = 460.0;
-/// Vertical pitch between ribbon rows, logical px.
-pub const UNIT_Y: f32 = 280.0;
-
-/// Deterministic plane position of lyric unit `index`.
+/// Forward editorial flow spacing constants (logical px).
 ///
-/// A boustrophedon ("ox-plough") ribbon: units run along a row, the next row
-/// runs back the other way, and so on. Consecutive units are always exactly one
-/// pitch apart, which keeps the camera travel between them short and legible.
-/// A straight track grows without bound in one direction over a long song; a
-/// spiral doubles back through the middle and makes adjacent words collide.
-/// Four units per row keeps a whole verse within a screen or two of the
-/// current point, so the low-alpha neighbours read as depth rather than noise.
-pub fn plane_point(index: usize) -> (f32, f32) {
-    let row = index / ROW_UNITS;
-    let col = index % ROW_UNITS;
-    // Odd rows run right-to-left, so index 4 follows index 3 rather than
-    // jumping back across the row.
-    let col = if row % 2 == 0 {
-        col
-    } else {
-        ROW_UNITS - 1 - col
-    };
-    (col as f32 * UNIT_X, row as f32 * UNIT_Y)
+/// Within a line, words step left → right by `[WORD_STEP_MIN, WORD_STEP_MAX]`
+/// scaled from character count. Each new line sweeps down and forward so the
+/// camera never reverses direction.
+const WORD_STEP_MIN: f32 = 360.0;
+const WORD_STEP_MAX: f32 = 520.0;
+const WORD_STEP_PER_CHAR: f32 = 10.0;
+const LINE_STEP_Y: f32 = 300.0;
+const LINE_SWEEP_X: f32 = 220.0;
+
+/// Stable SplitMix64-derived vertical jitter in `[-32.0, 31.0]` logical px.
+/// Deterministic across builds, platforms, and runs (no randomized Hasher seed).
+fn stable_jitter_y(idx: usize) -> f32 {
+    let mut x = (idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    (x % 64) as f32 - 32.0
+}
+
+/// Horizontal step for one word based on character count, clamped to `[360, 520]`.
+fn word_step_x(text: &str) -> f32 {
+    let chars = text.chars().count().min(16) as f32;
+    (WORD_STEP_MIN + chars * WORD_STEP_PER_CHAR).clamp(WORD_STEP_MIN, WORD_STEP_MAX)
 }
 
 /// Cubic ease-out: leaves quickly, settles into the point.
@@ -91,20 +89,20 @@ pub struct Camera {
     pub settled: f32,
 }
 
-/// Camera for a unit that started `age_ms` ago, over an `ease_ms` window.
+/// Camera interpolated from `prev` to `curr` over an `ease_ms` window.
 ///
-/// The first unit has no previous point, so it starts settled instead of
-/// sliding in from nowhere.
-pub fn camera(index: usize, age_ms: u64, ease_ms: f32) -> Camera {
-    let (cx, cy) = plane_point(index);
-    let (px, py) = if index == 0 {
-        (cx, cy)
-    } else {
-        plane_point(index - 1)
-    };
-    // The first unit has nowhere to travel from: start settled rather than
-    // fading in from a point that does not exist.
-    let e = if index == 0 {
+/// The first unit (`is_first`) has no previous point, so it starts settled
+/// instead of sliding in from nowhere.
+pub fn camera_between(
+    prev: (f32, f32),
+    curr: (f32, f32),
+    is_first: bool,
+    age_ms: u64,
+    ease_ms: f32,
+) -> Camera {
+    let (cx, cy) = curr;
+    let (px, py) = if is_first { curr } else { prev };
+    let e = if is_first {
         1.0
     } else {
         ease_out(age_ms as f32 / ease_ms.max(1.0))
@@ -291,7 +289,7 @@ impl VisibleWindow {
 
 /// One plane unit: a word when the document has word timings (or synthesized
 /// words for LineSync/Estimated), otherwise a line.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Unit {
     start_ms: u64,
     /// When the text stops being on screen.
@@ -302,6 +300,9 @@ struct Unit {
     word: Option<usize>,
     /// Byte range inside `lyrics.lines[line].text` for synthesized word units.
     synth_range: Option<(usize, usize)>,
+    /// Deterministic forward-editorial-flow plane coordinates (logical px).
+    x: f32,
+    y: f32,
 }
 
 /// Per-word fallback timing coefficients when a LineSync/Estimated line has no
@@ -441,6 +442,8 @@ impl Track {
                         line: line_index,
                         word: Some(word_index),
                         synth_range: None,
+                        x: 0.0,
+                        y: 0.0,
                     });
                     is_synth_unit.push(false);
                 }
@@ -454,6 +457,8 @@ impl Track {
                         line: line_index,
                         word: None,
                         synth_range: None,
+                        x: 0.0,
+                        y: 0.0,
                     });
                     is_synth_unit.push(false);
                 } else {
@@ -497,6 +502,8 @@ impl Track {
                             line: line_index,
                             word: None,
                             synth_range: Some(range),
+                            x: 0.0,
+                            y: 0.0,
                         });
                         is_synth_unit.push(true);
                     }
@@ -509,6 +516,8 @@ impl Track {
                     line: line_index,
                     word: None,
                     synth_range: None,
+                    x: 0.0,
+                    y: 0.0,
                 });
                 is_synth_unit.push(false);
             }
@@ -521,12 +530,43 @@ impl Track {
         } else {
             LINE_FALLBACK_MS
         };
+        let mut x = 0.0f32;
+        let mut base_y = 0.0f32;
+        let mut prev_line: Option<usize> = None;
         for i in 0..units.len() {
+            let line = units[i].line;
+            if let Some(pl) = prev_line {
+                if line != pl {
+                    base_y += LINE_STEP_Y;
+                    x += LINE_SWEEP_X;
+                } else {
+                    let prev_text = match (units[i - 1].word, units[i - 1].synth_range) {
+                        (Some(w), _) => lyrics
+                            .words
+                            .get(units[i - 1].line)
+                            .and_then(|ws| ws.get(w))
+                            .map_or("", |word| word.text.trim()),
+                        (None, Some((s, e))) => lyrics
+                            .lines
+                            .get(units[i - 1].line)
+                            .and_then(|l| l.text.get(s..e))
+                            .unwrap_or(""),
+                        (None, None) => lyrics
+                            .lines
+                            .get(units[i - 1].line)
+                            .map_or("", |l| l.text.as_str()),
+                    };
+                    x += word_step_x(prev_text);
+                }
+            }
+            units[i].x = x;
+            units[i].y = base_y + stable_jitter_y(i);
+            prev_line = Some(line);
+
             let start_ms = units[i].start_ms;
             let next = units.get(i + 1).map(|u| u.start_ms);
             units[i].duration_ms = unit_duration_ms(start_ms, next, fallback_ms);
             if !is_synth_unit[i] {
-                let line = units[i].line;
                 let word = units[i].word;
                 let line_end = lyrics.lines.get(line).and_then(|l| l.end_ms);
                 let last_in_line = word.is_none_or(|w| {
@@ -600,6 +640,11 @@ impl Track {
         self.ease_ms(self.active(pos_ms).map_or(0, |a| a.index))
     }
 
+    /// Deterministic plane coordinates of unit `index` (logical px).
+    pub fn point(&self, index: usize) -> (f32, f32) {
+        self.units.get(index).map_or((0.0, 0.0), |u| (u.x, u.y))
+    }
+
     /// Where the camera is at `at_ms`, with the WordSync lookahead applied.
     ///
     /// Selection, reveal and the lyric trace stay anchored at `at_ms`; only the
@@ -608,14 +653,18 @@ impl Track {
     pub fn camera_at(&self, at_ms: u64, reduced: bool) -> Camera {
         let index = self.active(at_ms).map_or(0, |a| a.index);
         if reduced {
-            let (x, y) = plane_point(index);
+            let (x, y) = self.point(index);
             return Camera { x, y, settled: 1.0 };
         }
         match self.active(self.camera_pos(at_ms)) {
-            Some(a) => camera(a.index, a.age_ms, self.ease_ms(a.index)),
+            Some(a) => {
+                let curr = self.point(a.index);
+                let prev = self.point(a.index.saturating_sub(1));
+                camera_between(prev, curr, a.index == 0, a.age_ms, self.ease_ms(a.index))
+            }
             None => {
                 // Before the first unit: hold on it, settled and dim.
-                let (x, y) = plane_point(0);
+                let (x, y) = self.point(0);
                 Camera { x, y, settled: 1.0 }
             }
         }
@@ -729,33 +778,31 @@ impl Track {
         if center >= n {
             return out;
         }
-        // The unit after the centre, unless a bridge separates them.
-        let next = (center + 1 < n).then(|| {
-            let gap = self
-                .start_ms(center + 1)
-                .unwrap_or(u64::MAX)
-                .saturating_sub(self.end_ms(center));
-            if gap > NEIGHBOR_FADE_MS {
-                0.0
-            } else {
-                0.10
-            }
-        });
+        // The unit after the centre, ONLY if it is on the same line and not
+        // separated by a bridge (> 1500 ms). No forward spoiler across a line break.
+        let next =
+            (center + 1 < n && self.units[center + 1].line == self.units[center].line).then(|| {
+                let gap = self
+                    .start_ms(center + 1)
+                    .unwrap_or(u64::MAX)
+                    .saturating_sub(self.end_ms(center));
+                if gap > NEIGHBOR_FADE_MS {
+                    0.0
+                } else {
+                    0.08
+                }
+            });
         match phase {
             MotionPhase::Idle => {}
             MotionPhase::PreRoll { .. } => {
-                // Only the upcoming unit and its successor: the units before
-                // it already faded to Idle in the phase machine, and the
-                // pre-roll must not resurrect them.
+                // Only the upcoming unit and its same-line successor.
                 out.push(center, phase.alpha());
                 if let Some(alpha) = next {
                     out.push(center + 1, alpha);
                 }
             }
             MotionPhase::Active { .. } | MotionPhase::FadingOut { .. } => {
-                if center >= 2 {
-                    out.push(center - 2, 0.05 * (1.0 - settled));
-                }
+                // i-2 and beyond dropped entirely.
                 if center >= 1 {
                     out.push(center - 1, previous_alpha(settled));
                 }
@@ -773,12 +820,20 @@ impl Track {
     /// without travel, while its text still fades in.
     pub fn preroll_camera(&self, at_ms: u64, index: usize, reduced: bool) -> Camera {
         if reduced {
-            let (x, y) = plane_point(index);
+            let (x, y) = self.point(index);
             return Camera { x, y, settled: 1.0 };
         }
         let start = self.start_ms(index).unwrap_or(at_ms);
         let from = start.saturating_sub(PREROLL_MS);
-        camera(index, at_ms.saturating_sub(from), PREROLL_MS as f32)
+        let curr = self.point(index);
+        let prev = self.point(index.saturating_sub(1));
+        camera_between(
+            prev,
+            curr,
+            index == 0,
+            at_ms.saturating_sub(from),
+            PREROLL_MS as f32,
+        )
     }
 
     /// The text of unit `index`, borrowed from the document it was built from.
@@ -837,27 +892,48 @@ mod tests {
     }
 
     #[test]
-    fn plane_is_a_serpentine_ribbon() {
-        assert_eq!(plane_point(0), (0.0, 0.0));
-        assert_eq!(plane_point(1), (UNIT_X, 0.0));
-        assert_eq!(plane_point(3), (3.0 * UNIT_X, 0.0));
-        // The next row runs back the other way.
-        assert_eq!(plane_point(4), (3.0 * UNIT_X, UNIT_Y));
-        assert_eq!(plane_point(5), (2.0 * UNIT_X, UNIT_Y));
-        assert_eq!(plane_point(8), (0.0, 2.0 * UNIT_Y));
+    fn forward_editorial_flow_moves_right_and_sweeps_down_on_new_line() {
+        let l = Lyrics::parse_lrc("[00:01.00]one two three\n[00:05.00]four five\n").unwrap();
+        let t = Track::from_lyrics(&l);
+        assert_eq!(t.len(), 5);
+        // Strictly left → right across every unit (never reverses).
+        for i in 0..t.len() - 1 {
+            let a = t.point(i);
+            let b = t.point(i + 1);
+            assert!(
+                b.0 > a.0,
+                "unit {} x ({}) must be > unit {i} x ({})",
+                i + 1,
+                b.0,
+                a.0
+            );
+            if t.line(i) == t.line(i + 1) {
+                let dx = b.0 - a.0;
+                assert!(
+                    (WORD_STEP_MIN..=WORD_STEP_MAX).contains(&dx),
+                    "in-line step {dx} outside [{WORD_STEP_MIN}, {WORD_STEP_MAX}]"
+                );
+            } else {
+                // New-line transition sweeps down and forward.
+                assert_eq!(b.0 - a.0, LINE_SWEEP_X);
+                assert!(
+                    b.1 - a.1 >= LINE_STEP_Y - 64.0,
+                    "new-line y drop too small: {} -> {}",
+                    a.1,
+                    b.1
+                );
+            }
+        }
     }
 
     #[test]
-    fn consecutive_units_are_always_one_pitch_apart() {
-        for i in 0..64 {
-            let a = plane_point(i);
-            let b = plane_point(i + 1);
-            let (dx, dy) = ((a.0 - b.0).abs(), (a.1 - b.1).abs());
-            assert!(
-                (dx - UNIT_X).abs() < 1e-3 && dy < 1e-3 || (dy - UNIT_Y).abs() < 1e-3 && dx < 1e-3,
-                "units {i} and {} jumped: {a:?} -> {b:?}",
-                i + 1
-            );
+    fn forward_editorial_flow_is_deterministic() {
+        let l = Lyrics::parse_lrc("[00:01.00]alpha beta gamma\n[00:04.00]delta epsilon\n").unwrap();
+        let a = Track::from_lyrics(&l);
+        let b = Track::from_lyrics(&l);
+        assert_eq!(a.len(), b.len());
+        for i in 0..a.len() {
+            assert_eq!(a.point(i), b.point(i));
         }
     }
 
@@ -877,33 +953,32 @@ mod tests {
     #[test]
     fn camera_starts_on_the_previous_point_and_arrives() {
         let ease = ease_ms(500, true);
-        let at_start = camera(3, 0, ease);
-        let (px, py) = plane_point(2);
-        assert!((at_start.x - px).abs() < 1e-3 && (at_start.y - py).abs() < 1e-3);
+        let prev = (400.0, 10.0);
+        let curr = (820.0, -12.0);
+        let at_start = camera_between(prev, curr, false, 0, ease);
+        assert!((at_start.x - prev.0).abs() < 1e-3 && (at_start.y - prev.1).abs() < 1e-3);
         assert_eq!(at_start.settled, 0.0);
 
-        let settled = camera(3, ease as u64, ease);
+        let settled = camera_between(prev, curr, false, ease as u64, ease);
         assert_eq!(
             settled,
             Camera {
-                x: plane_point(3).0,
-                y: plane_point(3).1,
+                x: curr.0,
+                y: curr.1,
                 settled: 1.0
             }
         );
 
-        let half = camera(3, (ease / 2.0) as u64, ease);
-        assert!(
-            half.x > px && half.x < plane_point(3).0,
-            "camera is between"
-        );
+        let half = camera_between(prev, curr, false, (ease / 2.0) as u64, ease);
+        assert!(half.x > prev.0 && half.x < curr.0, "camera is between");
         assert!(half.settled > 0.5, "ease-out is past half at half time");
     }
 
     #[test]
     fn the_first_unit_does_not_slide_in_from_nowhere() {
-        let c = camera(0, 0, 100.0);
-        assert_eq!((c.x, c.y), plane_point(0));
+        let curr = (0.0, -10.0);
+        let c = camera_between((999.0, 999.0), curr, true, 0, 100.0);
+        assert_eq!((c.x, c.y), curr);
         assert_eq!(c.settled, 1.0);
     }
 
@@ -994,10 +1069,10 @@ mod tests {
         assert_eq!(t.active(at).unwrap().index, 0);
         let reduced = t.camera_at(at, true);
         assert_eq!(reduced.settled, 1.0);
-        assert_eq!((reduced.x, reduced.y), plane_point(0));
+        assert_eq!((reduced.x, reduced.y), t.point(0));
         let normal = t.camera_at(at, false);
         assert!(normal.settled < 1.0);
-        assert_ne!((normal.x, normal.y), plane_point(0));
+        assert_ne!((normal.x, normal.y), t.point(0));
     }
 
     #[test]
@@ -1007,18 +1082,31 @@ mod tests {
         // Selection is still the first word...
         assert_eq!(t.active(at).unwrap().index, 0);
         // ...while the camera is already 30 ms into the second word's travel.
-        assert_eq!(t.camera_at(at, false), camera(1, 20, t.ease_ms(1)));
+        assert_eq!(
+            t.camera_at(at, false),
+            camera_between(t.point(0), t.point(1), false, 20, t.ease_ms(1))
+        );
         // The lookahead is clamped to the track: past the last start it does
         // not run off the end.
         let last = t.units.last().unwrap().start_ms;
+        let last_idx = t.len() - 1;
         assert_eq!(
             t.camera_at(last + 5_000, false),
-            camera(t.len() - 1, 5_000, t.ease_ms(t.len() - 1))
+            camera_between(
+                t.point(last_idx - 1),
+                t.point(last_idx),
+                false,
+                5_000,
+                t.ease_ms(last_idx)
+            )
         );
         // Unsynthesized LineSync has no lookahead.
         let l = Lyrics::parse_lrc("[00:01.00]a\n[00:05.00]b\n[00:09.00]c\n").unwrap();
         let lt = Track::from_lyrics_with_synth(&l, false);
-        assert_eq!(lt.camera_at(8_990, false), camera(1, 3_990, lt.ease_ms(1)));
+        assert_eq!(
+            lt.camera_at(8_990, false),
+            camera_between(lt.point(0), lt.point(1), false, 3_990, lt.ease_ms(1))
+        );
     }
 
     /// Two word-timed lines: the first carries a published line end, the second
@@ -1170,7 +1258,7 @@ mod tests {
         let t = Track::from_lyrics(&phase_doc());
         let snapped = t.preroll_camera(5_800, 2, true);
         assert_eq!(snapped.settled, 1.0);
-        assert_eq!((snapped.x, snapped.y), plane_point(2));
+        assert_eq!((snapped.x, snapped.y), t.point(2));
         let travelling = t.preroll_camera(5_800, 2, false);
         assert!(travelling.settled < 1.0, "the pre-roll camera travels");
         // The text fade is the phase's, independent of the camera.
@@ -1296,15 +1384,14 @@ mod tests {
             index: 5,
             alpha: 1.0,
         };
-        // Travelling: two trailing units as depth, one leading.
+        // Tightened 3.2 window: i-2 dropped, i-1 uses previous_alpha, i+1 is 0.08 on same line.
         assert_window(
             &window(&t, 3_500, active, 0.0),
-            &[(3, 0.05), (4, 0.71), (5, 1.0), (6, 0.10)],
+            &[(4, 0.71), (5, 1.0), (6, 0.08)],
         );
-        // Arrived: the far trail is below 0.005 and is not emitted.
         assert_window(
             &window(&t, 3_500, active, 1.0),
-            &[(4, 0.13), (5, 1.0), (6, 0.10)],
+            &[(4, 0.13), (5, 1.0), (6, 0.08)],
         );
     }
 
@@ -1321,7 +1408,7 @@ mod tests {
                 },
                 0.0,
             ),
-            &[(0, 1.0), (1, 0.10)],
+            &[(0, 1.0), (1, 0.08)],
         );
         assert_window(
             &window(
@@ -1333,7 +1420,7 @@ mod tests {
                 },
                 0.0,
             ),
-            &[(7, 0.05), (8, 0.71), (9, 1.0)],
+            &[(8, 0.71), (9, 1.0)],
         );
     }
 
@@ -1369,16 +1456,13 @@ mod tests {
             index: 1,
             alpha: 1.0,
         };
-        // 6000 - 2000 = 4000 ms: the next line is not a neighbour.
+        // 6000 - 2000 = 4000 ms and next unit is on a new line: not drawn.
         assert_window(&window(&t, 1_500, active, 0.0), &[(0, 0.71), (1, 1.0)]);
-        // Exactly 1500 ms is the boundary and is still a neighbour.
+        // Even when gap is exactly 1500 ms, a new-line next unit is NOT drawn (no spoiler).
         l.lines[0].end_ms = Some(4_500);
         let t = Track::from_lyrics(&l);
-        assert_window(
-            &window(&t, 1_500, active, 0.0),
-            &[(0, 0.71), (1, 1.0), (2, 0.10)],
-        );
-        // Pre-roll uses the same bridge rule for its successor.
+        assert_window(&window(&t, 1_500, active, 0.0), &[(0, 0.71), (1, 1.0)]);
+        // Pre-roll also suppresses a new-line successor.
         let pre = MotionPhase::PreRoll {
             index: 1,
             alpha: 0.4,
@@ -1386,6 +1470,12 @@ mod tests {
         l.lines[0].end_ms = Some(2_000);
         let t = Track::from_lyrics(&l);
         assert_window(&window(&t, 1_400, pre, 0.0), &[(1, 0.4)]);
+        // Same-line next unit IS drawn at 0.08 when gap <= 1500 ms.
+        let pre0 = MotionPhase::PreRoll {
+            index: 0,
+            alpha: 0.4,
+        };
+        assert_window(&window(&t, 900, pre0, 0.0), &[(0, 0.4), (1, 0.08)]);
     }
 
     #[test]
@@ -1396,7 +1486,7 @@ mod tests {
             alpha: 0.4,
         };
         // No j-1 / j-2: they already faded to Idle in the phase machine.
-        assert_window(&window(&t, 3_000, pre, 0.0), &[(4, 0.4), (5, 0.10)]);
+        assert_window(&window(&t, 3_000, pre, 0.0), &[(4, 0.4), (5, 0.08)]);
     }
 
     #[test]
@@ -1408,7 +1498,7 @@ mod tests {
         };
         assert_window(
             &window(&t, 3_700, fading, 0.0),
-            &[(3, 0.05), (4, 0.71), (5, 0.5), (6, 0.10)],
+            &[(4, 0.71), (5, 0.5), (6, 0.08)],
         );
     }
 
@@ -1435,7 +1525,7 @@ mod tests {
             for settled in [0.0, 0.5, 1.0] {
                 for phase in phases(i) {
                     let w = t.visible_words(0, phase, settled);
-                    assert!(w.len() <= VisibleWindow::MAX, "{phase:?} at {i}");
+                    assert!(w.len() <= 3, "{phase:?} at {i} emitted {} items", w.len());
                     assert!(
                         w.items().windows(2).all(|pair| pair[0].0 < pair[1].0),
                         "ascending: {:?}",

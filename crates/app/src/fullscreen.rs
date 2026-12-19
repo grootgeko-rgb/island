@@ -555,7 +555,7 @@ impl Fullscreen {
         screen_h: i32,
         alpha: f32,
     ) {
-        let (px, py) = motion::plane_point(index);
+        let (px, py) = track.point(index);
         let sx = cx + (px - cam.x);
         let sy = cy + (py - cam.y);
         // Cull before rasterising: the ribbon runs off screen within a verse.
@@ -599,9 +599,16 @@ impl Fullscreen {
     /// not have without a second font pass) and the speed lines (radial strokes
     /// read as decoration rather than direction). The trail *is* the camera
     /// move, so a forward and a backward seek look different for free.
-    fn trail(&mut self, index: usize, cam: motion::Camera, cx: f32, cy: f32) {
-        let (pax, pay) = motion::plane_point(index - 1);
-        let (pbx, pby) = motion::plane_point(index);
+    fn trail(
+        &mut self,
+        track: &motion::Track,
+        index: usize,
+        cam: motion::Camera,
+        cx: f32,
+        cy: f32,
+    ) {
+        let (pax, pay) = track.point(index - 1);
+        let (pbx, pby) = track.point(index);
         let (x0, y0) = (cx + pax - cam.x, cy + pay - cam.y);
         let (x1, y1) = (cx + pbx - cam.x, cy + pby - cam.y);
         let (dx, dy) = (x1 - x0, y1 - y0);
@@ -761,7 +768,7 @@ impl Fullscreen {
                     {
                         if let Some(index) = phase.index() {
                             if index > 0 {
-                                self.trail(index, cam, cx, cy);
+                                self.trail(&track, index, cam, cx, cy);
                             }
                         }
                     }
