@@ -14,8 +14,8 @@
 //! blocks the UI thread: the seqlock never waits, and the document lock is
 //! uncontended except on the frame that reloads it.
 //!
-//! The background is the flat Mist dark in 3.3b; the liquid shader of 3.4
-//! replaces it.
+//! The background is the liquid displacement shader of 3.4, compiled at
+//! runtime and drawn as a fullscreen triangle before the D2D lyric pass.
 
 use std::ffi::c_void;
 use std::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use island_core::lrc::{Lyrics, TimingQuality};
 use island_core::motion::{self, MotionPhase};
 
-use windows::core::{Interface, PCWSTR};
+use windows::core::{Interface, BOOL, PCSTR, PCWSTR};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_OPEN,
@@ -39,13 +39,20 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
     D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
 };
+use windows::Win32::Graphics::Direct3D::Fxc::{D3DCompile, D3DCOMPILE_OPTIMIZATION_LEVEL3};
 use windows::Win32::Graphics::Direct3D::{
-    D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1,
-    D3D_FEATURE_LEVEL_11_0,
+    ID3DBlob, ID3DInclude, D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_10_0,
+    D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    D3D11CreateDevice, ID3D11BlendState, ID3D11Buffer, ID3D11ClassLinkage, ID3D11DepthStencilView,
+    ID3D11Device, ID3D11DeviceContext, ID3D11InputLayout, ID3D11PixelShader, ID3D11RasterizerState,
+    ID3D11RenderTargetView, ID3D11Texture2D, ID3D11VertexShader, D3D11_BIND_CONSTANT_BUFFER,
+    D3D11_BLEND_DESC, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BLEND_ZERO, D3D11_BUFFER_DESC,
+    D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_CULL_NONE, D3D11_FILL_SOLID, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_WRITE_DISCARD,
+    D3D11_RASTERIZER_DESC, D3D11_RENDER_TARGET_BLEND_DESC, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat,
@@ -125,6 +132,10 @@ pub struct Snapshot {
     /// Peak of the onset that advanced `beat_seq`, for the onset trace.
     pub onset_peak: f32,
     pub bass_energy: f32,
+    /// Four gradient stops for the liquid backdrop as `0xRRGGBB`, derived by
+    /// the UI thread from the album art (or the Mist fallback). All zeros is
+    /// "not published yet" and the renderer uses Mist.
+    pub palette: [u32; 4],
 }
 
 /// A single-writer, multi-reader seqlock over [`Snapshot`].
@@ -147,6 +158,7 @@ pub struct SnapshotCell {
     beat_seq: AtomicU32,
     onset_peak: AtomicU32,
     bass_energy: AtomicU32,
+    palette: [AtomicU32; 4],
 }
 
 const FLAG_PLAYING: u32 = 1;
@@ -167,6 +179,12 @@ impl SnapshotCell {
             beat_seq: AtomicU32::new(0),
             onset_peak: AtomicU32::new(0),
             bass_energy: AtomicU32::new(0),
+            palette: [
+                AtomicU32::new(0),
+                AtomicU32::new(0),
+                AtomicU32::new(0),
+                AtomicU32::new(0),
+            ],
         }
     }
 
@@ -201,6 +219,9 @@ impl SnapshotCell {
             .store(snap.onset_peak.to_bits(), Ordering::Relaxed);
         self.bass_energy
             .store(snap.bass_energy.to_bits(), Ordering::Relaxed);
+        for (slot, stop) in self.palette.iter().zip(snap.palette) {
+            slot.store(stop, Ordering::Relaxed);
+        }
         self.seq.store(seq.wrapping_add(2), Ordering::Release);
     }
 
@@ -226,6 +247,12 @@ impl SnapshotCell {
             let beat_seq = self.beat_seq.load(Ordering::Relaxed);
             let onset_peak = f32::from_bits(self.onset_peak.load(Ordering::Relaxed));
             let bass_energy = f32::from_bits(self.bass_energy.load(Ordering::Relaxed));
+            let palette = [
+                self.palette[0].load(Ordering::Relaxed),
+                self.palette[1].load(Ordering::Relaxed),
+                self.palette[2].load(Ordering::Relaxed),
+                self.palette[3].load(Ordering::Relaxed),
+            ];
             fence(Ordering::Acquire);
             if self.seq.load(Ordering::Relaxed) == before {
                 return Snapshot {
@@ -243,6 +270,7 @@ impl SnapshotCell {
                     beat_seq,
                     onset_peak,
                     bass_energy,
+                    palette,
                 };
             }
             std::hint::spin_loop();
@@ -485,6 +513,13 @@ struct Presenter {
     scene: Option<SceneKey>,
     /// When `last` was drawn, for the redraw cap.
     last_draw: Option<Instant>,
+    /// The liquid background pipeline, compiled when the session starts.
+    liquid: Liquid,
+    /// Wall-clock ms of the last onset the render thread saw, and its peak.
+    /// The onset arrives in a snapshot (polled at 500 ms); the phase advances
+    /// from here by wall time, exactly as the position does.
+    ripple_start_ms: Option<u64>,
+    ripple_amp: f32,
 }
 
 /// Everything that changes the drawn picture in 3.3b. The clock and the karaoke
@@ -507,6 +542,13 @@ struct SceneKey {
     /// settle, not the quantized one, so it must be part of the key: otherwise
     /// a frame drawn with the trail could be reused after it should be gone.
     trail: bool,
+    /// The liquid backdrop's time and beat inputs. Without them the ripple
+    /// freezes on any frame whose other inputs are unchanged; `drift` moves
+    /// every frame, so in practice the cache misses every frame and the
+    /// 13 ms redraw cap is what keeps a 144 Hz display at ~72 Hz.
+    drift: f32,
+    ripple_phase: f32,
+    bass_energy: f32,
 }
 
 /// Opacity steps for the scene-cache key: 1/32 is far below the ~1 % an eye
@@ -598,6 +640,9 @@ impl Presenter {
         let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }
             .map_err(|err| format!("DWriteCreateFactory: {err}"))?;
         let text = TextEngine::new(dwrite)?;
+        // A shader that does not compile is a hard init error: the caller
+        // falls back to the GDI painter, never to a blank background.
+        let liquid = Liquid::new(&device)?;
         let base = crate::mist::BASE;
         let bg = D2D1_COLOR_F {
             r: base[0] as f32 / 255.0,
@@ -643,6 +688,9 @@ impl Presenter {
             last_size: (0, 0),
             scene: None,
             last_draw: None,
+            liquid,
+            ripple_start_ms: None,
+            ripple_amp: 0.0,
         })
     }
 
@@ -732,8 +780,28 @@ impl Presenter {
         unsafe { self.swap.GetBuffer(0) }.map_err(|err| format!("GetBuffer: {err}"))
     }
 
-    /// Draw the scene into `buffer` through D2D: the only path that pays for
-    /// `BeginDraw`/`EndDraw` and text shaping.
+    /// The D3D half of a frame: the liquid shader into the swapchain buffer.
+    /// The pass unbinds the render target and flushes before returning, so
+    /// the D2D pass that follows composites over it in order.
+    fn draw_liquid(&mut self, buffer: &ID3D11Texture2D, frame: LiquidFrame) -> Result<(), String> {
+        let aspect = self.size.0 as f32 / self.size.1.max(1) as f32;
+        // This renderer never runs under reduced motion (want_d3d is false
+        // there), but the shader keeps the branch so the flag stays honest.
+        let params = LiquidParams::new(
+            frame.palette,
+            frame.drift,
+            frame.ripple_phase,
+            frame.bass_amp,
+            aspect,
+            false,
+        );
+        self.liquid
+            .draw(&self.device, &self.context, buffer, params, self.size)
+    }
+
+    /// Draw the scene into `buffer`: the D3D liquid background first, then the
+    /// D2D trail and text over it. Only this path pays for `BeginDraw`/
+    /// `EndDraw` and text shaping.
     #[allow(clippy::too_many_arguments)]
     fn draw_scene(
         &mut self,
@@ -747,7 +815,9 @@ impl Presenter {
         cy: f32,
         w: i32,
         h: i32,
+        liquid: LiquidFrame,
     ) -> Result<(), String> {
+        self.draw_liquid(buffer, liquid)?;
         let surface: IDXGISurface = buffer
             .cast()
             .map_err(|err| format!("IDXGISurface: {err}"))?;
@@ -758,7 +828,8 @@ impl Presenter {
         .map_err(|err| format!("CreateBitmapFromDxgiSurface: {err}"))?;
         unsafe { self.d2d.SetTarget(&bitmap) };
         unsafe { self.d2d.BeginDraw() };
-        unsafe { self.d2d.Clear(Some(&self.bg)) };
+        // No Clear here: BeginDraw does not clear the target, and the D3D pass
+        // already owns every pixel. Clearing would wipe the liquid backdrop.
 
         // The trail is the camera's move, under the arriving word: same
         // Active/FadingOut gate as 2.1. Reduced motion never reaches this
@@ -918,6 +989,25 @@ impl Presenter {
             MotionPhase::Active { .. } | MotionPhase::FadingOut { .. }
         ) && cam.settled < 1.0
             && phase.index().is_some_and(|index| index > 0);
+        // The backdrop's inputs, advanced on the render thread's own clock:
+        // drift on wall time (never the playback clock), the ripple from the
+        // last onset the snapshot carried, and the published bass energy.
+        let drift = drift_at(t);
+        if snap.beat_seq != *last_beat {
+            *last_beat = snap.beat_seq;
+            self.ripple_start_ms = Some(t);
+            self.ripple_amp = crate::mist::onset_amp(snap.onset_peak);
+        }
+        let ripple_phase = ripple_phase_at(self.ripple_start_ms, t);
+        if ripple_phase >= 1.0 {
+            // A finished ripple is exactly zero, not a tiny tail forever.
+            self.ripple_amp = 0.0;
+        }
+        let bass_energy = if snap.bass_energy.is_finite() {
+            snap.bass_energy.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let key = SceneKey {
             doc_gen: doc.doc_gen,
             size: self.size,
@@ -927,19 +1017,19 @@ impl Presenter {
             len: window.len(),
             message,
             trail,
+            drift,
+            ripple_phase,
+            bass_energy,
         };
         let buffer = self.back_buffer()?;
         let cached = self.scene.as_ref() == Some(&key) && self.last.is_some();
-        // The redraw cap: a frame whose picture is mid-ease may reuse the
-        // previous drawing when it is younger than the gap. The next frame
-        // redraws with the exact position, so the trajectory never changes.
-        let animating = cam.settled < 1.0
-            || matches!(
-                phase,
-                MotionPhase::PreRoll { .. } | MotionPhase::FadingOut { .. }
-            );
+        // The redraw cap: the liquid backdrop moves every frame (drift is
+        // wall time), so in this path something is always animating and the
+        // 3.3c cap applies to every frame. It bounds redraws at ~72 Hz on a
+        // 144 Hz display and never triggers at 60 Hz. A capped frame restores
+        // the previous drawing; the next one redraws with the exact position,
+        // so the trajectory never changes.
         let capped = !cached
-            && animating
             && self
                 .last_draw
                 .is_some_and(|drawn| drawn.elapsed() < ANIM_REDRAW_GAP);
@@ -947,7 +1037,15 @@ impl Presenter {
         if hit {
             self.restore(&buffer)?;
         } else {
-            self.draw_scene(&buffer, doc, phase, cam, window, message, cx, cy, w, h)?;
+            let liquid = LiquidFrame {
+                palette: palette_or_mist(snap.palette),
+                drift,
+                ripple_phase,
+                bass_amp: self.ripple_amp,
+            };
+            self.draw_scene(
+                &buffer, doc, phase, cam, window, message, cx, cy, w, h, liquid,
+            )?;
             self.capture(&buffer)?;
             self.scene = Some(key);
             self.last_draw = Some(Instant::now());
@@ -1199,6 +1297,298 @@ impl Presenter {
                 size.0, size.1, self.size.0, self.size.1
             )),
         }
+    }
+}
+
+// --- liquid background -----------------------------------------------------
+
+/// The shader source, compiled when a D3D session starts (never in a test
+/// only): a compile error fails the session, and the GDI painter takes over.
+const LIQUID_HLSL: &str = include_str!("shaders/liquid.hlsl");
+
+/// One frame of backdrop inputs, all advanced on the render thread.
+#[derive(Clone, Copy)]
+struct LiquidFrame {
+    /// Gradient stops as `0xRRGGBB`.
+    palette: [u32; 4],
+    /// Drift angle in radians, from wall time only.
+    drift: f32,
+    /// Onset ripple, 0..1 (1 = finished).
+    ripple_phase: f32,
+    /// Clamped bass energy, 0..1.
+    bass_amp: f32,
+}
+
+/// The shader's constant buffer, `cbuffer Params` in `liquid.hlsl`. `#[repr(C)]`
+/// with only `float4`s: the layout is the HLSL packing rule (16-byte slots).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LiquidParams {
+    stops: [[f32; 4]; 4],
+    /// drift, ripple phase, bass amp, aspect.
+    motion: [f32; 4],
+    /// reduced motion, centre darkening, seconds, unused.
+    flags: [f32; 4],
+}
+
+impl LiquidParams {
+    fn new(
+        palette: [u32; 4],
+        drift: f32,
+        ripple_phase: f32,
+        bass_amp: f32,
+        aspect: f32,
+        reduced: bool,
+    ) -> Self {
+        let stop = |c: u32| {
+            [
+                ((c >> 16) & 0xFF) as f32 / 255.0,
+                ((c >> 8) & 0xFF) as f32 / 255.0,
+                (c & 0xFF) as f32 / 255.0,
+                1.0,
+            ]
+        };
+        // Reduced motion is a still, dark gradient: no time warp, no bass.
+        let (drift, ripple_phase, bass_amp) = if reduced {
+            (0.0, 1.0, 0.0)
+        } else {
+            (
+                drift,
+                ripple_phase.clamp(0.0, 1.0),
+                bass_amp.clamp(0.0, 1.0),
+            )
+        };
+        Self {
+            stops: palette.map(stop),
+            motion: [drift, ripple_phase, bass_amp, aspect.max(0.01)],
+            flags: [if reduced { 1.0 } else { 0.0 }, 1.0, 0.0, 0.0],
+        }
+    }
+}
+
+/// Drift angle for a wall time: the Mist drift rate, wrapped to one full
+/// period so `sin`/`cos` keep their precision on a long session. Never the
+/// playback clock, so a paused track still breathes.
+fn drift_at(t_ms: u64) -> f32 {
+    let turns = t_ms as f64 * 0.001 * crate::mist::DRIFT_PER_SEC as f64;
+    (turns % std::f64::consts::TAU) as f32
+}
+
+/// Ripple phase from the last onset. The 0.6 s lifetime is the GDI Mist
+/// ripple's (`mist::LIFE`): onsets come from the detector, not a beat grid, and
+/// keeping one lifetime means the two renderers feel the same. It advances by
+/// wall time, so it keeps moving between the 500 ms snapshot polls.
+fn ripple_phase_at(start_ms: Option<u64>, t_ms: u64) -> f32 {
+    match start_ms {
+        Some(start) => (t_ms.saturating_sub(start) as f32 / (crate::mist::LIFE * 1000.0)).min(1.0),
+        None => 1.0,
+    }
+}
+
+/// Palette stops from the snapshot; an all-zero palette (a default snapshot)
+/// keeps the Mist fallback rather than going black.
+fn palette_or_mist(p: [u32; 4]) -> [u32; 4] {
+    if p == [0; 4] {
+        crate::palette::fallback().map(crate::palette::pack)
+    } else {
+        p
+    }
+}
+
+fn blob_bytes(blob: &ID3DBlob) -> &[u8] {
+    unsafe {
+        std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize())
+    }
+}
+
+fn blob_text(blob: &ID3DBlob) -> String {
+    String::from_utf8_lossy(blob_bytes(blob))
+        .trim_end_matches('\0')
+        .to_string()
+}
+
+/// Compile one entry point of [`LIQUID_HLSL`] with D3DCompile.
+fn compile_stage(entry: &'static [u8], target: &'static [u8]) -> Result<ID3DBlob, String> {
+    let src = LIQUID_HLSL.as_bytes();
+    let mut code: Option<ID3DBlob> = None;
+    let mut errors: Option<ID3DBlob> = None;
+    let result = unsafe {
+        D3DCompile(
+            src.as_ptr() as *const c_void,
+            src.len(),
+            PCSTR::from_raw(c"liquid.hlsl".as_ptr() as *const u8),
+            None,
+            None::<&ID3DInclude>,
+            PCSTR::from_raw(entry.as_ptr()),
+            PCSTR::from_raw(target.as_ptr()),
+            D3DCOMPILE_OPTIMIZATION_LEVEL3,
+            0,
+            &mut code,
+            Some(&mut errors),
+        )
+    };
+    result
+        .map_err(|err| {
+            let message = errors.as_ref().map(blob_text).unwrap_or_default();
+            format!(
+                "D3DCompile {}: {err}: {message}",
+                String::from_utf8_lossy(&entry[..entry.len() - 1])
+            )
+        })
+        .and_then(|()| code.ok_or_else(|| "D3DCompile: no bytecode".to_string()))
+}
+
+/// The liquid backdrop pipeline: shader pair, constant buffer and the one
+/// rasterizer state the fullscreen pass needs. Lives inside the render thread's
+/// `Presenter`, so it is released with the session.
+struct Liquid {
+    vs: ID3D11VertexShader,
+    ps: ID3D11PixelShader,
+    cbuffer: ID3D11Buffer,
+    raster: ID3D11RasterizerState,
+    blend: ID3D11BlendState,
+}
+
+impl Liquid {
+    fn new(device: &ID3D11Device) -> Result<Self, String> {
+        let vs_code = compile_stage(b"VSMain\0", b"vs_5_0\0")?;
+        let ps_code = compile_stage(b"PSMain\0", b"ps_5_0\0")?;
+        let mut vs: Option<ID3D11VertexShader> = None;
+        let mut ps: Option<ID3D11PixelShader> = None;
+        unsafe {
+            device.CreateVertexShader(
+                blob_bytes(&vs_code),
+                None::<&ID3D11ClassLinkage>,
+                Some(&mut vs),
+            )
+        }
+        .map_err(|err| format!("CreateVertexShader: {err}"))?;
+        unsafe {
+            device.CreatePixelShader(
+                blob_bytes(&ps_code),
+                None::<&ID3D11ClassLinkage>,
+                Some(&mut ps),
+            )
+        }
+        .map_err(|err| format!("CreatePixelShader: {err}"))?;
+        let desc = D3D11_BUFFER_DESC {
+            ByteWidth: std::mem::size_of::<LiquidParams>() as u32,
+            Usage: D3D11_USAGE_DYNAMIC,
+            BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+            CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+            MiscFlags: 0,
+            StructureByteStride: 0,
+        };
+        let mut cbuffer: Option<ID3D11Buffer> = None;
+        unsafe { device.CreateBuffer(&desc, None, Some(&mut cbuffer)) }
+            .map_err(|err| format!("CreateBuffer(constant): {err}"))?;
+        // One triangle covers the screen; no culling, no depth, no scissor.
+        let raster_desc = D3D11_RASTERIZER_DESC {
+            FillMode: D3D11_FILL_SOLID,
+            CullMode: D3D11_CULL_NONE,
+            FrontCounterClockwise: BOOL(0),
+            DepthBias: 0,
+            DepthBiasClamp: 0.0,
+            SlopeScaledDepthBias: 0.0,
+            DepthClipEnable: BOOL(1),
+            ScissorEnable: BOOL(0),
+            MultisampleEnable: BOOL(0),
+            AntialiasedLineEnable: BOOL(0),
+        };
+        let mut raster: Option<ID3D11RasterizerState> = None;
+        unsafe { device.CreateRasterizerState(&raster_desc, Some(&mut raster)) }
+            .map_err(|err| format!("CreateRasterizerState: {err}"))?;
+        // Opaque: no blending, every channel written. The factors are the
+        // identity even though blending is off: a zeroed descriptor carries
+        // invalid D3D11_BLEND values and the AMD driver then drops the draw.
+        let opaque = D3D11_RENDER_TARGET_BLEND_DESC {
+            BlendEnable: BOOL(0),
+            SrcBlend: D3D11_BLEND_ONE,
+            DestBlend: D3D11_BLEND_ZERO,
+            BlendOp: D3D11_BLEND_OP_ADD,
+            SrcBlendAlpha: D3D11_BLEND_ONE,
+            DestBlendAlpha: D3D11_BLEND_ZERO,
+            BlendOpAlpha: D3D11_BLEND_OP_ADD,
+            RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
+        };
+        let blend_desc = D3D11_BLEND_DESC {
+            AlphaToCoverageEnable: BOOL(0),
+            IndependentBlendEnable: BOOL(0),
+            RenderTarget: [opaque; 8],
+        };
+        let mut blend: Option<ID3D11BlendState> = None;
+        unsafe { device.CreateBlendState(&blend_desc, Some(&mut blend)) }
+            .map_err(|err| format!("CreateBlendState: {err}"))?;
+        Ok(Self {
+            vs: vs.ok_or("CreateVertexShader: none")?,
+            ps: ps.ok_or("CreatePixelShader: none")?,
+            cbuffer: cbuffer.ok_or("CreateBuffer: none")?,
+            raster: raster.ok_or("CreateRasterizerState: none")?,
+            blend: blend.ok_or("CreateBlendState: none")?,
+        })
+    }
+
+    /// Draw the fullscreen triangle into `buffer` and leave the context ready
+    /// for the D2D pass: render target unbound, commands flushed.
+    fn draw(
+        &self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        buffer: &ID3D11Texture2D,
+        params: LiquidParams,
+        size: (u32, u32),
+    ) -> Result<(), String> {
+        let mut rtv: Option<ID3D11RenderTargetView> = None;
+        unsafe { device.CreateRenderTargetView(buffer, None, Some(&mut rtv)) }
+            .map_err(|err| format!("CreateRenderTargetView: {err}"))?;
+        let rtv = rtv.ok_or("CreateRenderTargetView: none")?;
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe {
+            context.Map(
+                &self.cbuffer,
+                0,
+                D3D11_MAP_WRITE_DISCARD,
+                0,
+                Some(&mut mapped),
+            )
+        }
+        .map_err(|err| format!("Map(constant): {err}"))?;
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                &params as *const LiquidParams as *const u8,
+                mapped.pData as *mut u8,
+                std::mem::size_of::<LiquidParams>(),
+            );
+            context.Unmap(&self.cbuffer, 0);
+
+            context.OMSetRenderTargets(Some(&[Some(rtv)]), None::<&ID3D11DepthStencilView>);
+            context.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: size.0 as f32,
+                Height: size.1 as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            }]));
+            context.RSSetState(&self.raster);
+            context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            // The VS takes only SV_VertexID: there is nothing to describe.
+            context.IASetInputLayout(None::<&ID3D11InputLayout>);
+            context.VSSetShader(&self.vs, None);
+            context.PSSetShader(&self.ps, None);
+            let cb = [Some(self.cbuffer.clone())];
+            context.VSSetConstantBuffers(0, Some(&cb));
+            context.PSSetConstantBuffers(0, Some(&cb));
+            // Explicit opaque state, with every sample enabled: a zero sample
+            // mask silently drops all writes.
+            context.OMSetBlendState(&self.blend, None, u32::MAX);
+            context.Draw(3, 0);
+            // D2D draws on the same surface next: the RTV must not stay bound,
+            // and the commands must be in order before D2D's own batch.
+            context.OMSetRenderTargets(None, None::<&ID3D11DepthStencilView>);
+            context.Flush();
+        }
+        Ok(())
     }
 }
 
@@ -1507,6 +1897,7 @@ mod tests {
             beat_seq: i as u32,
             onset_peak: i as f32,
             bass_energy: i as f32,
+            palette: [i as u32; 4],
         }
     }
 
@@ -1559,6 +1950,7 @@ mod tests {
             assert_eq!(snap.beat_seq, snap.at_ms as u32);
             assert_eq!(snap.onset_peak, snap.at_ms as f32);
             assert_eq!(snap.bass_energy, snap.at_ms as f32);
+            assert_eq!(snap.palette, [snap.at_ms as u32; 4]);
             assert_eq!(snap.is_playing, snap.at_ms % 2 == 0);
             assert_eq!(snap.held_at_end, snap.at_ms % 4 < 2);
             reads += 1;
@@ -1707,5 +2099,143 @@ mod tests {
             None,
             "a single word is never split"
         );
+    }
+
+    /// The HLSL compiles against the real d3dcompiler_47.dll: the same call the
+    /// presenter makes at startup, so a broken shader fails the tests instead
+    /// of silently falling back at runtime.
+    #[test]
+    fn the_liquid_shader_compiles() {
+        compile_stage(b"VSMain\0", b"vs_5_0\0").expect("vertex shader");
+        compile_stage(b"PSMain\0", b"ps_5_0\0").expect("pixel shader");
+    }
+
+    /// The whole liquid pass on a real device, read back: the shader, the
+    /// constant buffer, the states and the fullscreen triangle all have to work
+    /// together before a single pixel changes. Skips without a D3D11 device.
+    #[test]
+    fn the_liquid_pass_draws_the_palette_into_a_texture() {
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_USAGE_STAGING,
+        };
+        let Ok((device, context)) = create_device() else {
+            eprintln!("skipping: no D3D11 hardware device");
+            return;
+        };
+        let liquid = Liquid::new(&device).expect("pipeline");
+        let size = (64u32, 36u32);
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: size.0,
+            Height: size.1,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut target: Option<ID3D11Texture2D> = None;
+        unsafe { device.CreateTexture2D(&desc, None, Some(&mut target)) }.expect("target");
+        let target = target.expect("target");
+        let palette = [
+            [0x80, 0x40, 0x20],
+            [0x60, 0x50, 0x90],
+            [0x50, 0x70, 0x40],
+            [0x70, 0x60, 0x80],
+        ]
+        .map(crate::palette::pack);
+        let params =
+            LiquidParams::new(palette, 0.7, 0.5, 0.4, size.0 as f32 / size.1 as f32, false);
+        liquid
+            .draw(&device, &context, &target, params, size)
+            .expect("draw");
+
+        // Read back through a staging copy.
+        let mut stage_desc = desc;
+        stage_desc.Usage = D3D11_USAGE_STAGING;
+        stage_desc.BindFlags = 0;
+        stage_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+        let mut staging: Option<ID3D11Texture2D> = None;
+        unsafe { device.CreateTexture2D(&stage_desc, None, Some(&mut staging)) }.expect("staging");
+        let staging = staging.expect("staging");
+        unsafe { context.CopyResource(&staging, &target) };
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe { context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }.expect("map");
+        let mut max = 0u8;
+        let mut lit = 0;
+        for y in 0..size.1 as usize {
+            let row = unsafe {
+                std::slice::from_raw_parts(
+                    (mapped.pData as *const u8).add(y * mapped.RowPitch as usize),
+                    size.0 as usize * 4,
+                )
+            };
+            for px in row.chunks_exact(4) {
+                max = max.max(px[0]).max(px[1]).max(px[2]);
+                if px[..3].iter().any(|&c| c > 0) {
+                    lit += 1;
+                }
+            }
+        }
+        unsafe { context.Unmap(&staging, 0) };
+        assert!(lit > 0, "the liquid pass drew nothing");
+        assert!(max > 20, "the liquid pass drew black (max {max})");
+    }
+
+    /// Reduced motion sends a still, dark gradient: no drift, no ripple, no
+    /// bass surge, and the shader flag is set.
+    #[test]
+    fn reduced_motion_params_are_static() {
+        let aspect = 16.0 / 9.0;
+        let moving = LiquidParams::new([0x11_22_33; 4], 1.5, 0.4, 0.9, aspect, false);
+        let still = LiquidParams::new([0x11_22_33; 4], 1.5, 0.4, 0.9, aspect, true);
+        assert_eq!(still.flags[0], 1.0);
+        assert_eq!(still.motion, [0.0, 1.0, 0.0, aspect]);
+        assert_eq!(moving.flags[0], 0.0);
+        assert_eq!(moving.motion, [1.5, 0.4, 0.9, aspect]);
+        // Out-of-range inputs are clamped, not passed through.
+        let wild = LiquidParams::new([0; 4], 0.0, 5.0, -3.0, 0.0, false);
+        assert_eq!(wild.motion[1], 1.0);
+        assert_eq!(wild.motion[2], 0.0);
+        assert_eq!(wild.motion[3], 0.01);
+    }
+
+    /// The ripple starts on an onset and advances by wall time between polls.
+    #[test]
+    fn the_ripple_advances_between_snapshot_polls() {
+        assert_eq!(ripple_phase_at(None, 1_000), 1.0, "no onset: finished");
+        let start = 2_000;
+        assert_eq!(ripple_phase_at(Some(start), start), 0.0);
+        let half = start + (crate::mist::LIFE * 500.0) as u64;
+        assert!((ripple_phase_at(Some(start), half) - 0.5).abs() < 1e-3);
+        // 500 ms after the onset (one poll) it is still moving, not stuck.
+        assert!(ripple_phase_at(Some(start), start + 500) > 0.7);
+        assert_eq!(ripple_phase_at(Some(start), start + 10_000), 1.0);
+        // A snapshot from before the onset never moves it backwards.
+        assert_eq!(ripple_phase_at(Some(start), start - 10), 0.0);
+    }
+
+    /// Drift follows wall time only, and wraps so it stays precise.
+    #[test]
+    fn drift_follows_wall_time_and_wraps() {
+        assert_eq!(drift_at(0), 0.0);
+        assert!((drift_at(1_000) - crate::mist::DRIFT_PER_SEC).abs() < 1e-6);
+        let period =
+            (std::f64::consts::TAU / crate::mist::DRIFT_PER_SEC as f64 * 1000.0).ceil() as u64;
+        assert!(drift_at(period) < 0.01, "wrapped to {}", drift_at(period));
+        assert!(drift_at(60_000) > 0.0, "still moving after a minute");
+    }
+
+    /// A default (unpublished) palette is Mist, never black.
+    #[test]
+    fn an_unpublished_palette_is_mist() {
+        let mist = crate::palette::fallback().map(crate::palette::pack);
+        assert_eq!(palette_or_mist([0; 4]), mist);
+        assert_eq!(palette_or_mist([1, 2, 3, 4]), [1, 2, 3, 4]);
     }
 }

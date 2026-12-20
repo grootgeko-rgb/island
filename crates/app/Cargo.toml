@@ -24,6 +24,8 @@ windows = { version = "0.62.2", features = [
     # 3.3b: D2D/DWrite text and the light trail on the same surface.
     "Win32_Graphics_Direct2D", "Win32_Graphics_Direct2D_Common",
     "Win32_Graphics_DirectWrite",
+    # 3.4: runtime HLSL compile for the liquid backdrop (D3DCompile).
+    "Win32_Graphics_Direct3D_Fxc",
 ] }
 # The D2D methods take windows_numerics::Vector2, which the windows crate uses
 # internally but does not re-export.

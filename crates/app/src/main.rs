@@ -31,6 +31,7 @@ mod json;
 mod lyrics;
 mod mist;
 mod net;
+mod palette;
 mod record;
 mod render;
 mod smtc;
@@ -597,6 +598,11 @@ struct App {
     /// Onset cursor for the snapshot. The GDI painter keeps its own, so the
     /// two never consume each other's onsets.
     d3d_beat_seq: u32,
+    /// Gradient stops for the liquid backdrop (`0xRRGGBB`), and the cover
+    /// identity they were derived from. Recomputed only when that identity
+    /// changes: extraction walks the whole thumbnail.
+    d3d_palette: [u32; 4],
+    d3d_palette_key: Option<String>,
 
     expand: Animated,
     shown: Animated,
@@ -747,6 +753,8 @@ impl App {
                 d3d_doc_dirty: true,
                 d3d_failed: false,
                 d3d_beat_seq: 0,
+                d3d_palette: palette::fallback().map(palette::pack),
+                d3d_palette_key: None,
                 expand: Animated::new(0.0),
                 shown: Animated::new(0.0),
                 open: opts.selftest,
@@ -1877,6 +1885,17 @@ impl App {
             bass_energy = atoms.bass_energy();
         }
         self.d3d_beat_seq = beat_seq;
+        // The backdrop palette changes with the cover, once per track: the
+        // identity the cover cache already uses, so no extra SMTC round trip.
+        let palette_key = format!("{}|{}", self.cover_key, self.cover.is_some());
+        if self.d3d_palette_key.as_deref() != Some(&palette_key) {
+            self.d3d_palette_key = Some(palette_key);
+            let stops = match &self.cover {
+                Some(art) => palette::from_artwork(art),
+                None => palette::fallback(),
+            };
+            self.d3d_palette = stops.map(palette::pack);
+        }
         self.d3d_snap.store(d3d::Snapshot {
             // `store` writes the payload; a published snapshot is by
             // definition valid and the reader derives that from the sequence.
@@ -1895,6 +1914,7 @@ impl App {
             beat_seq,
             onset_peak,
             bass_energy,
+            palette: self.d3d_palette,
         });
     }
     /// Returns whether any motion is still in flight.
