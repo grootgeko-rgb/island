@@ -68,7 +68,7 @@ use windows_sys::Win32::Foundation::RECT;
 use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
 
 use crate::fullscreen::{
-    draw_order, fit_font_size, font_floor, trail_pen, trail_pen_alpha, trail_points,
+    draw_order, drawn_width, fit_font_size, font_floor, trail_pen, trail_pen_alpha, trail_points,
     wrap_two_lines, FrameRing, MAX_WIDTH_FRACTION, TRAIL_PENS, TRAIL_STEPS, TRAIL_WIDTH,
 };
 
@@ -682,7 +682,11 @@ impl Presenter {
                     snap.is_playing,
                     snap.held_at_end,
                 );
-                doc.update(doc_cell, &snap);
+                let size = self.size;
+                let (w, h) = (size.0 as i32, size.1 as i32);
+                doc.update(doc_cell, &snap, size, &mut |text| {
+                    self.unit_width(text, w, h)
+                });
                 let t = t_start.elapsed().as_millis() as u64;
                 match self.render(&snap, &doc, at, raw, t, &mut lyric_trace, &mut last_beat) {
                     Ok(true) => frames.hit(),
@@ -713,6 +717,13 @@ impl Presenter {
             }
             frames.record(start.elapsed());
         }
+    }
+
+    /// The width `draw_unit` will paint for `text` on this surface.
+    fn unit_width(&mut self, text: &str, screen_w: i32, screen_h: i32) -> f32 {
+        let max_width = (screen_w as f32 * MAX_WIDTH_FRACTION) as i32;
+        let mut measure = |s: &str, px: i32| self.text.measure(s, px, 700);
+        drawn_width(text, max_width, screen_h, &mut measure)
     }
 
     /// The current back buffer. Flip-model buffers are addressed by index 0
@@ -1352,11 +1363,20 @@ struct DocCache {
     title: String,
     lyrics: Option<Arc<Lyrics>>,
     track: motion::Track,
+    /// The surface the plane's word widths were measured on. A resize rebuilds
+    /// them: positions are a function of the drawn extents.
+    size: (u32, u32),
 }
 
 impl DocCache {
-    fn update(&mut self, cell: &DocumentCell, snap: &Snapshot) {
-        if snap.doc_gen == self.doc_gen {
+    fn update(
+        &mut self,
+        cell: &DocumentCell,
+        snap: &Snapshot,
+        size: (u32, u32),
+        measure: &mut dyn FnMut(&str) -> f32,
+    ) {
+        if snap.doc_gen == self.doc_gen && self.size == size {
             return;
         }
         let Some(doc) = cell.load() else {
@@ -1371,10 +1391,12 @@ impl DocCache {
         self.track_gen = doc.track_gen;
         self.title = doc.title.clone();
         self.lyrics = doc.lyrics.clone();
+        self.size = size;
         self.track = match self.lyrics.as_deref() {
-            Some(lyrics) if lyrics.is_synced() => motion::Track::from_lyrics_with_synth(
+            Some(lyrics) if lyrics.is_synced() => motion::Track::from_lyrics_measured(
                 lyrics,
                 crate::fullscreen::word_synth_enabled(),
+                measure,
             ),
             _ => motion::Track::default(),
         };

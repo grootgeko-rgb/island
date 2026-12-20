@@ -49,14 +49,26 @@ const NEIGHBOR_FADE_MS: u64 = 1_500;
 
 /// Forward editorial flow spacing constants (logical px).
 ///
-/// Within a line, words step left → right by `[WORD_STEP_MIN, WORD_STEP_MAX]`
-/// scaled from character count. Each new line sweeps down and forward so the
-/// camera never reverses direction.
+/// Within a line, two word centres are at least `(w_left + w_right) / 2 +
+/// WORD_GAP_PX` apart, so their drawn boxes never touch; `WORD_STEP_MIN` keeps
+/// very short words from crowding. Widths come from the caller (measured at the
+/// font size the draw uses) or from `estimated_unit_width`. Each new line
+/// sweeps down and forward so the camera never reverses direction.
+const WORD_GAP_PX: f32 = 200.0;
 const WORD_STEP_MIN: f32 = 360.0;
-const WORD_STEP_MAX: f32 = 520.0;
-const WORD_STEP_PER_CHAR: f32 = 10.0;
-const LINE_STEP_Y: f32 = 300.0;
+/// Width assumed per character when the caller cannot measure text: roughly
+/// half an em of the 190 px display face.
+const ESTIMATED_CHAR_PX: f32 = 90.0;
+/// New-line drop. The tallest ladder rung measures 253 px at 1080p (Segoe UI
+/// bold, `GetTextExtentPoint32W`), and the stable jitter can pull two
+/// neighbours 63 px together, so 360 still leaves every line box apart.
+const LINE_STEP_Y: f32 = 360.0;
 const LINE_SWEEP_X: f32 = 220.0;
+/// A gap longer than this between line starts is a bridge, not a line: the
+/// synthesized word timing is capped instead of stretched across it. From the
+/// cached LineSync corpus (1226 gaps): p90 = 6.1 s, p95 = 7.8 s, p99 = 11.7 s,
+/// max 27.7 s, with a visible break after 10 s.
+const SYNTH_BRIDGE_MS: u64 = 10_000;
 
 /// Stable SplitMix64-derived vertical jitter in `[-32.0, 31.0]` logical px.
 /// Deterministic across builds, platforms, and runs (no randomized Hasher seed).
@@ -68,10 +80,15 @@ fn stable_jitter_y(idx: usize) -> f32 {
     (x % 64) as f32 - 32.0
 }
 
-/// Horizontal step for one word based on character count, clamped to `[360, 520]`.
-fn word_step_x(text: &str) -> f32 {
-    let chars = text.chars().count().min(16) as f32;
-    (WORD_STEP_MIN + chars * WORD_STEP_PER_CHAR).clamp(WORD_STEP_MIN, WORD_STEP_MAX)
+/// Fallback width estimate for one unit when the caller cannot measure text.
+fn estimated_unit_width(text: &str) -> f32 {
+    text.chars().count() as f32 * ESTIMATED_CHAR_PX
+}
+
+/// Centre-to-centre step between two adjacent units on the same line: the
+/// half-widths of both boxes plus the gap, never below the editorial floor.
+fn word_step(left_w: f32, right_w: f32) -> f32 {
+    ((left_w + right_w) * 0.5 + WORD_GAP_PX).max(WORD_STEP_MIN)
 }
 
 /// Cubic ease-out: leaves quickly, settles into the point.
@@ -305,6 +322,27 @@ struct Unit {
     y: f32,
 }
 
+/// The text of one unit, borrowed from the document it was built from. The
+/// one definition shared by the plane's width measurement and the trace.
+fn unit_text<'a>(lyrics: &'a Lyrics, unit: &Unit) -> &'a str {
+    match (unit.word, unit.synth_range) {
+        (Some(w), _) => lyrics
+            .words
+            .get(unit.line)
+            .and_then(|ws| ws.get(w))
+            .map_or("", |word| word.text.trim()),
+        (None, Some((s, e))) => lyrics
+            .lines
+            .get(unit.line)
+            .and_then(|line| line.text.get(s..e))
+            .unwrap_or(""),
+        (None, None) => lyrics
+            .lines
+            .get(unit.line)
+            .map_or("", |line| line.text.as_str()),
+    }
+}
+
 /// Per-word fallback timing coefficients when a LineSync/Estimated line has no
 /// published `end_ms`.
 const SYNTH_MS_PER_WORD: u64 = 420;
@@ -395,7 +433,12 @@ pub fn synthesized_line_end_ms(
         .saturating_mul(SYNTH_MS_PER_WORD)
         .saturating_add(SYNTH_BASE_MS);
     let span = match next_line_start_ms {
-        Some(next) if next > start_ms => (next - start_ms).min(cap),
+        // A normal line: use its whole span, so the last word is lit for as
+        // long as the line is sung instead of going dark early.
+        Some(next) if next > start_ms && next - start_ms <= SYNTH_BRIDGE_MS => next - start_ms,
+        // A bridge (instrumental break, long hold): bound the words rather
+        // than stretch one of them across it.
+        Some(next) if next > start_ms => cap.min(next - start_ms),
         _ => cap,
     };
     start_ms.saturating_add(span)
@@ -421,6 +464,19 @@ impl Track {
     }
 
     pub fn from_lyrics_with_synth(lyrics: &Lyrics, synth_enabled: bool) -> Self {
+        Self::from_lyrics_measured(lyrics, synth_enabled, &mut estimated_unit_width)
+    }
+
+    /// Like [`Self::from_lyrics_with_synth`], but every unit's drawn width is
+    /// measured by `measure` (logical px) instead of estimated. The app passes
+    /// the same ladder-sized extent the draw uses, so the plane spaces words by
+    /// what is actually painted. Coordinates stay a pure, deterministic
+    /// function of the document, the synth switch and the measured widths.
+    pub fn from_lyrics_measured(
+        lyrics: &Lyrics,
+        synth_enabled: bool,
+        measure: &mut dyn FnMut(&str) -> f32,
+    ) -> Self {
         // Plain text carries no positions: every line would sit at zero and the
         // plane would pin on the last one. Nothing to animate.
         if !lyrics.is_synced() {
@@ -530,6 +586,12 @@ impl Track {
         } else {
             LINE_FALLBACK_MS
         };
+        // Each unit is measured once: the plane is a function of the widths,
+        // and the closure may be as expensive as a text layout.
+        let widths: Vec<f32> = units
+            .iter()
+            .map(|unit| measure(unit_text(lyrics, unit)).max(0.0))
+            .collect();
         let mut x = 0.0f32;
         let mut base_y = 0.0f32;
         let mut prev_line: Option<usize> = None;
@@ -540,23 +602,7 @@ impl Track {
                     base_y += LINE_STEP_Y;
                     x += LINE_SWEEP_X;
                 } else {
-                    let prev_text = match (units[i - 1].word, units[i - 1].synth_range) {
-                        (Some(w), _) => lyrics
-                            .words
-                            .get(units[i - 1].line)
-                            .and_then(|ws| ws.get(w))
-                            .map_or("", |word| word.text.trim()),
-                        (None, Some((s, e))) => lyrics
-                            .lines
-                            .get(units[i - 1].line)
-                            .and_then(|l| l.text.get(s..e))
-                            .unwrap_or(""),
-                        (None, None) => lyrics
-                            .lines
-                            .get(units[i - 1].line)
-                            .map_or("", |l| l.text.as_str()),
-                    };
-                    x += word_step_x(prev_text);
+                    x += word_step(widths[i - 1], widths[i]);
                 }
             }
             units[i].x = x;
@@ -838,25 +884,9 @@ impl Track {
 
     /// The text of unit `index`, borrowed from the document it was built from.
     pub fn text<'a>(&self, index: usize, lyrics: &'a Lyrics) -> &'a str {
-        let Some(unit) = self.units.get(index) else {
-            return "";
-        };
-        match (unit.word, unit.synth_range) {
-            (Some(w), _) => lyrics
-                .words
-                .get(unit.line)
-                .and_then(|ws| ws.get(w))
-                .map_or("", |word| word.text.trim()),
-            (None, Some((s, e))) => lyrics
-                .lines
-                .get(unit.line)
-                .and_then(|line| line.text.get(s..e))
-                .unwrap_or(""),
-            (None, None) => lyrics
-                .lines
-                .get(unit.line)
-                .map_or("", |line| line.text.as_str()),
-        }
+        self.units
+            .get(index)
+            .map_or("", |unit| unit_text(lyrics, unit))
     }
 }
 
@@ -910,8 +940,8 @@ mod tests {
             if t.line(i) == t.line(i + 1) {
                 let dx = b.0 - a.0;
                 assert!(
-                    (WORD_STEP_MIN..=WORD_STEP_MAX).contains(&dx),
-                    "in-line step {dx} outside [{WORD_STEP_MIN}, {WORD_STEP_MAX}]"
+                    dx >= WORD_STEP_MIN,
+                    "in-line step {dx} below the floor {WORD_STEP_MIN}"
                 );
             } else {
                 // New-line transition sweeps down and forward.
@@ -924,6 +954,83 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The overlap fix: adjacent word centres are at least half of both drawn
+    /// widths plus the gap apart, whatever the words are.
+    #[test]
+    fn measured_widths_keep_adjacent_words_apart() {
+        let l = Lyrics::parse_lrc("[00:01.00]a b c\n[00:09.00]next\n").unwrap();
+        fn measure(text: &str) -> f32 {
+            match text {
+                "a" => 400.0,
+                "b" => 1_200.0,
+                "c" => 300.0,
+                _ => 100.0,
+            }
+        }
+        let mut m = measure;
+        let t = Track::from_lyrics_measured(&l, true, &mut m);
+        for (i, (w_a, w_b)) in [(400.0f32, 1_200.0f32), (1_200.0, 300.0)]
+            .iter()
+            .enumerate()
+        {
+            let step = t.point(i + 1).0 - t.point(i).0;
+            assert!(
+                step >= (w_a + w_b) / 2.0 + WORD_GAP_PX,
+                "step {step} overlaps {w_a} + {w_b}"
+            );
+        }
+    }
+
+    /// Same document and widths, same coordinates: the plane is pure.
+    #[test]
+    fn measured_geometry_is_deterministic() {
+        let l = Lyrics::parse_lrc("[00:01.00]alpha beta gamma\n[00:04.00]delta\n").unwrap();
+        let mut m1 = |t: &str| t.chars().count() as f32 * 111.0;
+        let mut m2 = |t: &str| t.chars().count() as f32 * 111.0;
+        let a = Track::from_lyrics_measured(&l, true, &mut m1);
+        let b = Track::from_lyrics_measured(&l, true, &mut m2);
+        assert_eq!(a.len(), b.len());
+        for i in 0..a.len() {
+            assert_eq!(a.point(i), b.point(i));
+        }
+    }
+
+    /// The 3.1.1c line: five whitespace-separated words, five synthesized
+    /// units, each carrying its own word as text.
+    #[test]
+    fn the_malayalam_line_splits_into_its_five_words() {
+        let l = Lyrics::parse_lrc(
+            "[00:10.02]Kaattin Thooval Pole Melle Thazhukaane\n\
+             [00:14.47]Moham Poothen Nenchinnullil Mazha Pole\n\
+             [00:19.84]Avalude Karimashi Mizhiyundallo\n",
+        )
+        .unwrap();
+        let t = Track::from_lyrics(&l);
+        assert!(t.is_synthesized());
+        let texts: Vec<&str> = (5..=9).map(|i| t.text(i, &l)).collect();
+        assert_eq!(
+            texts,
+            ["Moham", "Poothen", "Nenchinnullil", "Mazha", "Pole"]
+        );
+    }
+
+    /// A normal line keeps its whole span for the words; a bridge is still
+    /// capped so one word cannot stay lit for a verse.
+    #[test]
+    fn a_normal_line_span_is_kept_and_a_bridge_is_capped() {
+        let l = Lyrics::parse_lrc(
+            "[00:14.47]Moham Poothen Nenchinnullil Mazha Pole\n[00:19.84]next line\n",
+        )
+        .unwrap();
+        let t = Track::from_lyrics(&l);
+        assert_eq!(t.end_ms(4), 19_840, "the last word lasts the line");
+
+        let b = Lyrics::parse_lrc("[00:10.00]a b c\n[00:40.00]next\n").unwrap();
+        let bt = Track::from_lyrics(&b);
+        let cap = 3 * SYNTH_MS_PER_WORD + SYNTH_BASE_MS;
+        assert_eq!(bt.end_ms(2), 10_000 + cap, "a 30 s bridge stays capped");
     }
 
     #[test]

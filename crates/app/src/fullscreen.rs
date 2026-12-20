@@ -80,7 +80,9 @@ struct FontSlot {
 /// for them is correct.
 #[derive(Default)]
 struct TrackCache {
-    key: Option<u64>,
+    /// The document identity plus the surface it was measured on: word
+    /// positions depend on the ladder-sized widths, so a resize rebuilds.
+    key: Option<(u64, (i32, i32))>,
     track: motion::Track,
     /// How many times the plane was built. A dev counter, not state; the unit
     /// test uses it to prove the cache really hits.
@@ -93,12 +95,20 @@ pub(crate) fn word_synth_enabled() -> bool {
 }
 
 impl TrackCache {
-    fn ensure(&mut self, key: u64, lyrics: &Lyrics) {
-        if self.key == Some(key) {
+    /// Build the plane for `lyrics` at `size`, measuring every unit with
+    /// `measure`, unless this document was already built for this surface.
+    fn ensure(
+        &mut self,
+        key: u64,
+        lyrics: &Lyrics,
+        size: (i32, i32),
+        measure: &mut dyn FnMut(&str) -> f32,
+    ) {
+        if self.key == Some((key, size)) {
             return;
         }
-        self.key = Some(key);
-        self.track = motion::Track::from_lyrics_with_synth(lyrics, word_synth_enabled());
+        self.key = Some((key, size));
+        self.track = motion::Track::from_lyrics_measured(lyrics, word_synth_enabled(), measure);
         self.builds += 1;
         if std::env::var_os("ISLAND_TRACE").is_some() {
             crate::trace(&format!(
@@ -268,6 +278,19 @@ pub(crate) fn fit_font_size(
         }
         down += 1;
     }
+}
+
+/// Width of a unit as it will be drawn: measured at the ladder size
+/// `fit_font_size` picks for it. Shared by the GDI painter and the D2D
+/// renderer, so the plane's word steps and the painted pixels agree.
+pub(crate) fn drawn_width(
+    text: &str,
+    max_width: i32,
+    screen_h: i32,
+    measure: &mut dyn FnMut(&str, i32) -> i32,
+) -> f32 {
+    let px = fit_font_size(text, max_width, screen_h, measure) as i32;
+    measure(text, px) as f32
 }
 
 /// Split `text` into at most two lines when it cannot fit `max_width` at
@@ -582,6 +605,13 @@ impl Fullscreen {
         (size.cx, size.cy)
     }
 
+    /// The width `draw_unit` will paint for `text` on this surface.
+    fn unit_width(&mut self, text: &str, screen_w: i32, screen_h: i32) -> f32 {
+        let max_width = (screen_w as f32 * MAX_WIDTH_FRACTION) as i32;
+        let mut measure = |s: &str, px: i32| self.measure(s, px, 700).0;
+        drawn_width(text, max_width, screen_h, &mut measure)
+    }
+
     /// Draw one run. `x` is the anchor, `y` the vertical centre.
     #[allow(clippy::too_many_arguments)]
     fn draw(
@@ -800,7 +830,13 @@ impl Fullscreen {
             if !lyrics.is_synced() {
                 message = Some("No timed lyrics for this track");
             } else {
-                self.track.ensure(lyrics_key, lyrics);
+                // The cache is moved out so the measurer can borrow `self`
+                // (fonts, DC) while the plane is built; then it goes back.
+                let mut cache = std::mem::take(&mut self.track);
+                cache.ensure(lyrics_key, lyrics, (w, h), &mut |text| {
+                    self.unit_width(text, w, h)
+                });
+                self.track = cache;
                 if self.track.track.is_empty() {
                     message = Some("No lyrics for this track");
                 } else {
@@ -978,17 +1014,22 @@ mod tests {
     fn the_plane_is_rebuilt_only_when_the_document_identity_changes() {
         let mut cache = TrackCache::default();
         let a = doc("[00:01.00]one two\n[00:03.00]three\n");
-        cache.ensure(7, &a);
+        let mut measure = |t: &str| t.chars().count() as f32 * 90.0;
+        cache.ensure(7, &a, (1920, 1080), &mut measure);
         assert_eq!(cache.builds, 1);
         // LineSync synthesizes words by default: "one", "two", "three".
         assert_eq!(cache.track.len(), 3);
         assert!(!cache.track.is_word_timed());
         assert!(cache.track.is_synthesized());
-        cache.ensure(7, &a);
+        cache.ensure(7, &a, (1920, 1080), &mut measure);
         assert_eq!(cache.builds, 1, "the same key must hit the cache");
+        // Widths are surface-dependent: the same document on a new size is a
+        // new plane.
+        cache.ensure(7, &a, (3840, 2160), &mut measure);
+        assert_eq!(cache.builds, 2, "a resize rebuilds the plane");
         let b = doc("[00:05.00]other\n");
-        cache.ensure(8, &b);
-        assert_eq!(cache.builds, 2, "a new key is a new document");
+        cache.ensure(8, &b, (1920, 1080), &mut measure);
+        assert_eq!(cache.builds, 3, "a new key is a new document");
         assert_eq!(cache.track.len(), 1);
     }
 
@@ -996,7 +1037,8 @@ mod tests {
     fn synthesized_trace_text_is_the_unit_word_not_the_parent_line() {
         let mut cache = TrackCache::default();
         let l = doc("[00:01.00]we let the evening say the rest\n");
-        cache.ensure(42, &l);
+        let mut measure = |t: &str| t.chars().count() as f32 * 90.0;
+        cache.ensure(42, &l, (1920, 1080), &mut measure);
         assert!(!cache.track.is_word_timed());
         assert!(cache.track.is_synthesized());
         let sel = cache.track.active(1_000).unwrap().index;
@@ -1065,6 +1107,19 @@ mod tests {
         assert_eq!(fit_font_size("go", 1_000, 1080, &mut m), 190);
         // Nothing to measure is never a reason to shrink.
         assert_eq!(fit_font_size("", 1_000, 1080, &mut m), 190);
+    }
+
+    /// The measured-width seam: the width the plane uses is the extent at the
+    /// same rung the ladder picks for the draw.
+    #[test]
+    fn drawn_width_uses_the_ladder_size() {
+        let mut m = |t: &str, px: i32| half_px(t, px);
+        assert_eq!(drawn_width("go", 1_000, 1080, &mut m), 190.0);
+        let px = fit_font_size("abcdefghij", 900, 1080, &mut m);
+        assert_eq!(
+            drawn_width("abcdefghij", 900, 1080, &mut m),
+            (10 * px / 2) as f32
+        );
     }
 
     #[test]
