@@ -64,11 +64,6 @@ const ESTIMATED_CHAR_PX: f32 = 90.0;
 /// neighbours 63 px together, so 360 still leaves every line box apart.
 const LINE_STEP_Y: f32 = 360.0;
 const LINE_SWEEP_X: f32 = 220.0;
-/// A gap longer than this between line starts is a bridge, not a line: the
-/// synthesized word timing is capped instead of stretched across it. From the
-/// cached LineSync corpus (1226 gaps): p90 = 6.1 s, p95 = 7.8 s, p99 = 11.7 s,
-/// max 27.7 s, with a visible break after 10 s.
-const SYNTH_BRIDGE_MS: u64 = 10_000;
 
 /// Stable SplitMix64-derived vertical jitter in `[-32.0, 31.0]` logical px.
 /// Deterministic across builds, platforms, and runs (no randomized Hasher seed).
@@ -433,12 +428,7 @@ pub fn synthesized_line_end_ms(
         .saturating_mul(SYNTH_MS_PER_WORD)
         .saturating_add(SYNTH_BASE_MS);
     let span = match next_line_start_ms {
-        // A normal line: use its whole span, so the last word is lit for as
-        // long as the line is sung instead of going dark early.
-        Some(next) if next > start_ms && next - start_ms <= SYNTH_BRIDGE_MS => next - start_ms,
-        // A bridge (instrumental break, long hold): bound the words rather
-        // than stretch one of them across it.
-        Some(next) if next > start_ms => cap.min(next - start_ms),
+        Some(next) if next > start_ms => (next - start_ms).min(cap),
         _ => cap,
     };
     start_ms.saturating_add(span)
@@ -1016,16 +1006,21 @@ mod tests {
         );
     }
 
-    /// A normal line keeps its whole span for the words; a bridge is still
-    /// capped so one word cannot stay lit for a verse.
+    /// The synthesized span is the word budget, not the whole line: a word is
+    /// never stretched across a long line or a bridge.
     #[test]
-    fn a_normal_line_span_is_kept_and_a_bridge_is_capped() {
+    fn a_line_span_is_capped_at_the_word_budget() {
         let l = Lyrics::parse_lrc(
             "[00:14.47]Moham Poothen Nenchinnullil Mazha Pole\n[00:19.84]next line\n",
         )
         .unwrap();
         let t = Track::from_lyrics(&l);
-        assert_eq!(t.end_ms(4), 19_840, "the last word lasts the line");
+        let cap = 5 * SYNTH_MS_PER_WORD + SYNTH_BASE_MS;
+        assert_eq!(
+            t.end_ms(4),
+            14_470 + cap,
+            "the Malayalam line caps at 2450 ms"
+        );
 
         let b = Lyrics::parse_lrc("[00:10.00]a b c\n[00:40.00]next\n").unwrap();
         let bt = Track::from_lyrics(&b);
