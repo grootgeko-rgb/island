@@ -145,7 +145,21 @@ impl Lyrics {
             if is_metadata || stamps.is_empty() {
                 continue;
             }
-            let text = rest.trim().to_string();
+            let mut text = rest.trim().to_string();
+            // Enhanced LRC puts an end tag after the text: `[00:10.00]line
+            // <00:12.50>`. It is the line's published end when there is one;
+            // line timing clamps it to the next line anyway. Anything that is
+            // not a trailing timestamp is lyric text and stays verbatim.
+            let mut end_ms: Option<u64> = None;
+            if text.ends_with('>') {
+                if let Some(open) = text.rfind('<') {
+                    if let Some(ms) = parse_timestamp(&text[open + 1..text.len() - 1]) {
+                        end_ms = Some((ms as i64 + offset_ms).max(0) as u64);
+                        text.truncate(open);
+                        text = text.trim_end().to_string();
+                    }
+                }
+            }
             if text.is_empty() {
                 continue;
             }
@@ -154,7 +168,7 @@ impl Lyrics {
                 entries.push(Line {
                     at_ms: adjusted,
                     text: text.clone(),
-                    end_ms: None,
+                    end_ms,
                 });
             }
         }
@@ -175,6 +189,12 @@ impl Lyrics {
                         last.text.push(' ');
                     }
                     last.text.push_str(&entry.text);
+                    // Two uploads of one timestamp: the earlier end is the one
+                    // that cannot overrun either line.
+                    last.end_ms = match (last.end_ms, entry.end_ms) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (a, b) => a.or(b),
+                    };
                 }
                 _ => merged.push(entry),
             }
@@ -546,6 +566,28 @@ mod tests {
         assert_eq!(l.lines[0].at_ms, 9_500);
     }
 
+    /// Enhanced LRC carries an explicit end tag after the text. It is kept as
+    /// the line's published end, the offset applies to it like any timestamp,
+    /// and a `<` that is not a timestamp stays verbatim in the lyric.
+    #[test]
+    fn parses_enhanced_lrc_end_tags() {
+        let raw = "[00:10.00]hello there <00:12.50>\n[00:14.00]next <not a time>\n[00:18.00]tag first <00:20.00>\n";
+        let l = Lyrics::parse_lrc(raw).unwrap();
+        assert_eq!(l.lines[0].text, "hello there");
+        assert_eq!(l.lines[0].end_ms, Some(12_500));
+        assert_eq!(l.lines[1].text, "next <not a time>");
+        assert_eq!(l.lines[1].end_ms, None);
+        assert_eq!(l.lines[2].text, "tag first");
+        assert_eq!(l.lines[2].end_ms, Some(20_000));
+
+        // The offset shifts the end too, and the merge keeps the earlier end.
+        let raw = "[offset:500]\n[00:10.00]a <00:12.00>\n[00:10.00]b <00:11.00>\n";
+        let l = Lyrics::parse_lrc(raw).unwrap();
+        assert_eq!(l.len(), 1);
+        assert_eq!(l.lines[0].text, "a b");
+        assert_eq!(l.lines[0].end_ms, Some(11_500));
+    }
+
     #[test]
     fn merges_bilingual_duplicate_timestamps() {
         let raw = "[00:05.00]Hello\n[00:05.00]Bonjour\n";
@@ -576,6 +618,24 @@ mod tests {
             l.lines
         );
         assert_eq!(l.lines[1].text, "b");
+    }
+
+    /// The language invariant: text is what the source supplied. No
+    /// transliteration, no script conversion, no normalising one script into
+    /// another - Latin, Malayalam and Devanagari all survive byte for byte.
+    #[test]
+    fn lyric_text_is_kept_verbatim_in_every_script() {
+        let latin = "Moham Poothen Nenchinnullil Mazha Pole";
+        let malayalam = "മോഹം പൂത്തേൻ നെഞ്ചിന്നുള്ളിൽ മഴ പോലെ";
+        let hindi = "मोहम पूतें नेंचिन्नुल्लिल मज़ा पोले";
+        let raw = format!("[00:01.00]{latin}\n[00:02.00]{malayalam}\n[00:03.00]{hindi}\n");
+        let l = Lyrics::parse_lrc(&raw).unwrap();
+        assert_eq!(l.lines[0].text, latin);
+        assert_eq!(l.lines[1].text, malayalam);
+        assert_eq!(l.lines[2].text, hindi);
+        // The active unit is the line itself, text unchanged.
+        let t = crate::motion::Track::from_lyrics_with_synth(&l, false);
+        assert_eq!(t.text(1, &l), malayalam);
     }
 
     #[test]

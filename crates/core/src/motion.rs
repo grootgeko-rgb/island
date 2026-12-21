@@ -212,6 +212,24 @@ fn preroll_alpha(start_ms: u64, at_ms: u64) -> f32 {
     (1.0 - left as f32 / PREROLL_MS as f32).clamp(0.0, 1.0)
 }
 
+/// When a whole-line unit ends in line timing.
+///
+/// The real span wins over every guess: the next line's start, or a published
+/// end clamped so it can never run past it. No word-count budget applies here:
+/// that cap exists to bound synthesized words, and a line is one unit that owns
+/// its whole duration. The last line has no successor, so it keeps the
+/// existing bounded guess.
+fn line_unit_end_ms(start_ms: u64, next_start_ms: Option<u64>, line_end_ms: Option<u64>) -> u64 {
+    let next = next_start_ms.filter(|next| *next > start_ms);
+    if let Some(end) = line_end_ms.filter(|end| *end > start_ms) {
+        return next.map_or(end, |next| end.min(next));
+    }
+    match next {
+        Some(next) => next,
+        None => start_ms + LINE_END_CAP_MS,
+    }
+}
+
 /// The unit playback is on, and how long it has been on it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Active {
@@ -446,6 +464,9 @@ pub struct Track {
     units: Vec<Unit>,
     word_timed: bool,
     synthesized: bool,
+    /// Built as whole-line units (3.6 line timing): neighbours are lines, not
+    /// words, and the lookahead applies as it does to words.
+    line_units: bool,
 }
 
 impl Track {
@@ -465,6 +486,20 @@ impl Track {
     pub fn from_lyrics_measured(
         lyrics: &Lyrics,
         synth_enabled: bool,
+        measure: &mut dyn FnMut(&str) -> f32,
+    ) -> Self {
+        Self::from_lyrics_measured_mode(lyrics, synth_enabled, false, measure)
+    }
+
+    /// The full builder. `line_spans` is the 3.6 line timing: a line-only
+    /// document becomes one unit per line, whose end is the real line span
+    /// (next start, or a published end clamped to it) rather than the
+    /// synthesized word budget. Word-timed documents ignore it: their words
+    /// are always the units.
+    pub fn from_lyrics_measured_mode(
+        lyrics: &Lyrics,
+        synth_enabled: bool,
+        line_spans: bool,
         measure: &mut dyn FnMut(&str) -> f32,
     ) -> Self {
         // Plain text carries no positions: every line would sit at zero and the
@@ -493,6 +528,20 @@ impl Track {
                     });
                     is_synth_unit.push(false);
                 }
+            } else if line_spans {
+                // One unit for the whole line. Its end is filled in below,
+                // after the sequence is known.
+                units.push(Unit {
+                    start_ms: line.at_ms,
+                    end_ms: 0,
+                    duration_ms: 0,
+                    line: line_index,
+                    word: None,
+                    synth_range: None,
+                    x: 0.0,
+                    y: 0.0,
+                });
+                is_synth_unit.push(false);
             } else if synth_enabled {
                 let ranges = split_word_ranges(&line.text);
                 if ranges.is_empty() {
@@ -613,12 +662,18 @@ impl Track {
                 });
                 units[i].end_ms =
                     unit_end_ms(start_ms, next, line_end, last_in_line, word.is_some());
+                if line_spans && word.is_none() {
+                    // Line timing owns the whole line: no word-budget cap, and
+                    // a published end never runs past the next line.
+                    units[i].end_ms = line_unit_end_ms(start_ms, next, line_end);
+                }
             }
         }
         Self {
             units,
             word_timed,
             synthesized,
+            line_units: line_spans && !word_timed,
         }
     }
 
@@ -638,6 +693,11 @@ impl Track {
     /// Whether the track contains syllable-weighted synthesized word units.
     pub fn is_synthesized(&self) -> bool {
         self.synthesized
+    }
+
+    /// Whether the units are whole lines (3.6 line timing).
+    pub fn is_line_units(&self) -> bool {
+        self.line_units
     }
 
     /// The last unit whose start has passed. `None` before the first unit,
@@ -708,9 +768,10 @@ impl Track {
 
     /// The position the camera is evaluated at: `at_ms` plus the WordSync
     /// lookahead, clamped to the track's span so it can never select past the
-    /// last unit or run backwards.
+    /// last unit or run backwards. Line units get the same 30 ms lead: the
+    /// camera centres the active line the way it centres a word.
     fn camera_pos(&self, at_ms: u64) -> u64 {
-        if !(self.word_timed || self.synthesized) {
+        if !(self.word_timed || self.synthesized || self.line_units) {
             return at_ms;
         }
         let end = self.units.last().map_or(at_ms, |u| u.start_ms);
@@ -720,6 +781,20 @@ impl Track {
     /// When unit `index` stops being on screen.
     pub fn end_ms(&self, index: usize) -> u64 {
         self.units.get(index).map_or(0, |u| u.end_ms)
+    }
+
+    /// How far through unit `index` playback is, `0.0..=1.0`: the karaoke
+    /// fraction line timing sweeps across the whole line. A unit with no span
+    /// reads as complete rather than dividing by zero.
+    pub fn unit_fill(&self, index: usize, at_ms: u64) -> f32 {
+        match self.units.get(index) {
+            Some(unit) if unit.end_ms > unit.start_ms => ((at_ms.saturating_sub(unit.start_ms))
+                as f32
+                / (unit.end_ms - unit.start_ms) as f32)
+                .clamp(0.0, 1.0),
+            Some(_) => 1.0,
+            None => 0.0,
+        }
     }
 
     /// The lyric line unit `index` belongs to.
@@ -796,15 +871,12 @@ impl Track {
     /// `cam_settled` is `Camera::settled`. While the camera travels, the unit
     /// it is leaving and the one before it remain as depth cues; once it
     /// arrives they collapse to a single ghost. A leading unit is a neighbour
-    /// only within 1.5 s of the centre's end: beyond that it is the next
-    /// lyric, not the tail of this one. `at_ms` is part of the frame's inputs
-    /// but the window is a pure function of the phase and the camera.
-    pub fn visible_words(
-        &self,
-        _at_ms: u64,
-        phase: MotionPhase,
-        cam_settled: f32,
-    ) -> VisibleWindow {
+    /// only when it is close: within 1.5 s of the centre's end for words, or of
+    /// the current position for lines (whose end *is* the next start). Beyond
+    /// that it is the next lyric, not the tail of this one. `at_ms` is used by
+    /// the line rule only; the word window stays a pure function of the phase
+    /// and the camera.
+    pub fn visible_words(&self, at_ms: u64, phase: MotionPhase, cam_settled: f32) -> VisibleWindow {
         let n = self.units.len();
         let settled = cam_settled.clamp(0.0, 1.0);
         let mut out = VisibleWindow::default();
@@ -814,20 +886,22 @@ impl Track {
         if center >= n {
             return out;
         }
-        // The unit after the centre, ONLY if it is on the same line and not
-        // separated by a bridge (> 1500 ms). No forward spoiler across a line break.
-        let next =
-            (center + 1 < n && self.units[center + 1].line == self.units[center].line).then(|| {
-                let gap = self
-                    .start_ms(center + 1)
-                    .unwrap_or(u64::MAX)
-                    .saturating_sub(self.end_ms(center));
-                if gap > NEIGHBOR_FADE_MS {
-                    0.0
-                } else {
-                    0.08
-                }
-            });
+        // The unit after the centre, ONLY if it is a neighbour: same line for
+        // words, the following line in line timing, and never across a bridge
+        // (> 1500 ms). No forward spoiler across a line break in word mode.
+        let next = if center + 1 < n
+            && (self.line_units || self.units[center + 1].line == self.units[center].line)
+        {
+            let next_start = self.start_ms(center + 1).unwrap_or(u64::MAX);
+            let gap = if self.line_units {
+                next_start.saturating_sub(at_ms)
+            } else {
+                next_start.saturating_sub(self.end_ms(center))
+            };
+            Some(if gap > NEIGHBOR_FADE_MS { 0.0 } else { 0.08 })
+        } else {
+            None
+        };
         match phase {
             MotionPhase::Idle => {}
             MotionPhase::PreRoll { .. } => {
@@ -1732,5 +1806,95 @@ mod tests {
             assert!(t.units[k].end_ms >= t.units[k].start_ms);
             assert!(t.units[k + 1].start_ms >= t.units[k].end_ms);
         }
+    }
+
+    // --- 3.6 line timing ---------------------------------------------------
+
+    fn line_track(lyrics: &Lyrics) -> Track {
+        let mut measure = |t: &str| t.chars().count() as f32 * 50.0;
+        Track::from_lyrics_measured_mode(lyrics, false, true, &mut measure)
+    }
+
+    #[test]
+    fn line_timing_makes_one_unit_per_line_and_owns_the_real_span() {
+        // A 30 s gap: far past the synthesized word budget (3*420+350).
+        let l =
+            Lyrics::parse_lrc("[00:01.00]one two three\n[00:31.00]next\n[00:40.00]last\n").unwrap();
+        let t = line_track(&l);
+        assert!(t.is_line_units());
+        assert!(!t.is_word_timed());
+        assert!(!t.is_synthesized());
+        assert_eq!(t.len(), 3);
+        assert_eq!(t.text(0, &l), "one two three", "the whole line is one unit");
+        assert_eq!(t.start_ms(0), Some(1_000));
+        assert_eq!(t.end_ms(0), 31_000, "the line spans to the next line");
+        assert_eq!(t.end_ms(1), 40_000);
+        assert_eq!(t.end_ms(2), 44_000, "the last line keeps the bounded guess");
+        // The word-count budget would have ended line 0 at 1000 + 3*420 + 350.
+        assert!(t.end_ms(0) > 1_000 + 3 * SYNTH_MS_PER_WORD + SYNTH_BASE_MS);
+    }
+
+    #[test]
+    fn a_published_line_end_is_clamped_to_the_next_start() {
+        let mut l = Lyrics::parse_lrc("[00:01.00]a\n[00:04.00]b\n[00:20.00]c\n").unwrap();
+        l.lines[0].end_ms = Some(2_500);
+        l.lines[1].end_ms = Some(99_000);
+        let t = line_track(&l);
+        assert_eq!(t.end_ms(0), 2_500, "an LRC end tag inside the line wins");
+        assert_eq!(
+            t.end_ms(1),
+            20_000,
+            "an end tag never runs past the next line"
+        );
+        // An end before the start is ignored rather than making a negative span.
+        l.lines[0].end_ms = Some(10);
+        let t = line_track(&l);
+        assert_eq!(t.end_ms(0), 4_000);
+    }
+
+    #[test]
+    fn line_fill_is_monotonic_and_clamped() {
+        let l = Lyrics::parse_lrc("[00:10.00]a b c d\n[00:20.00]next\n").unwrap();
+        let t = line_track(&l);
+        assert_eq!(t.unit_fill(0, 0), 0.0);
+        assert_eq!(t.unit_fill(0, 10_000), 0.0);
+        assert!((t.unit_fill(0, 15_000) - 0.5).abs() < 1e-6);
+        assert_eq!(t.unit_fill(0, 20_000), 1.0);
+        assert_eq!(t.unit_fill(0, 999_000), 1.0, "never past 1");
+        let mut last = 0.0;
+        for at in 10_000..=20_000 {
+            let f = t.unit_fill(0, at);
+            assert!(f >= last, "went backwards at {at}");
+            last = f;
+        }
+        assert_eq!(t.unit_fill(99, 1), 0.0, "no unit, no fill");
+    }
+
+    #[test]
+    fn word_timed_documents_ignore_line_spans() {
+        let w = word_doc();
+        let t = line_track(&w);
+        assert!(t.is_word_timed());
+        assert!(!t.is_line_units());
+        assert_eq!(t.start_ms(0), Some(1_000), "words stay the units");
+        assert_eq!(t.start_ms(1), Some(3_000));
+    }
+
+    #[test]
+    fn line_mode_shows_the_next_line_only_as_a_near_neighbour() {
+        let l = Lyrics::parse_lrc("[00:01.00]a\n[00:03.00]b\n[00:20.00]c\n").unwrap();
+        let t = line_track(&l);
+        let active = MotionPhase::Active {
+            index: 0,
+            alpha: 1.0,
+        };
+        // 3 s next start, 0.5 s from the last sample before it: neighbour.
+        assert_window(&window(&t, 2_000, active, 1.0), &[(0, 1.0), (1, 0.08)]);
+        // A bridge to 20 s: the next line is not a neighbour.
+        let second = MotionPhase::Active {
+            index: 1,
+            alpha: 1.0,
+        };
+        assert_window(&window(&t, 3_500, second, 1.0), &[(0, 0.13), (1, 1.0)]);
     }
 }

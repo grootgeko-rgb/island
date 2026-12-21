@@ -25,6 +25,7 @@ mod art;
 mod autostart;
 mod beat;
 mod build_info;
+mod controls;
 mod d3d;
 mod fullscreen;
 mod hud;
@@ -35,8 +36,11 @@ mod net;
 mod palette;
 mod record;
 mod render;
+mod settings;
 mod smtc;
 mod text;
+mod themes;
+mod timing;
 mod tray;
 
 use record::{Command, MonoClock, Observation, Reading, RealClock, Recorder};
@@ -68,18 +72,18 @@ use windows_sys::Win32::UI::HiDpi::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, UnregisterHotKey, MOD_ALT, MOD_CONTROL,
-    VK_ESCAPE, VK_OEM_4, VK_OEM_6, VK_SPACE,
+    VK_ESCAPE, VK_H, VK_M, VK_OEM_4, VK_OEM_6, VK_SPACE, VK_T,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, KillTimer, LoadCursorW,
-    PostQuitMessage, RegisterClassW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow,
+    PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow, SetLayeredWindowAttributes,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow,
     CREATESTRUCTW, GWLP_USERDATA, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, MSG,
     SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_DESTROY,
     WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_NCHITTEST, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_NCHITTEST, WM_SETCURSOR, WM_TIMER, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 /// Transparent gutter reserved for the halo, in device pixels.
@@ -408,9 +412,10 @@ pub(crate) fn lyric_trace_fields(
     }
 }
 
-/// One `[trace] lyric` line, the M3 format byte for byte. The gate lives in
-/// `LyricTrace`; this is only the shape, so both emitters (UI thread in GDI
-/// mode, render thread in D3D mode) produce identical lines.
+/// One `[trace] lyric` line, the M3 format byte for byte plus the additive
+/// `mode` field. The gate lives in `LyricTrace`; this is only the shape, so
+/// both emitters (UI thread in GDI mode, render thread in D3D mode) produce
+/// identical lines.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn lyric_trace_line(
     t: u64,
@@ -423,11 +428,40 @@ pub(crate) fn lyric_trace_line(
     text: &str,
     lyric_offset: f64,
     track_offset: f64,
+    mode: &str,
 ) -> String {
     format!(
-        "lyric t={t} raw={position_ms:.0} g={lyric_offset:.0} r={track_offset:.0} eff={at_ms} sel={sel} drawn={drawn} fill={fill:.3} next={} text={text:?}",
+        "lyric t={t} raw={position_ms:.0} g={lyric_offset:.0} r={track_offset:.0} eff={at_ms} sel={sel} drawn={drawn} fill={fill:.3} next={} text={} mode={mode}",
         next.map_or_else(|| "-".to_string(), |i| i.to_string()),
+        trace_text(text),
     )
+}
+
+/// Quote a lyric for the trace without touching its script.
+///
+/// `{:?}` is unambiguous but escapes grapheme-extended characters, so a
+/// Malayalam vowel sign would print as `\u{d42}` instead of itself - the trace
+/// would no longer show what was drawn. Only quotes, backslashes and control
+/// characters are escaped here; every other character is kept verbatim.
+fn trace_text(text: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                let _ = write!(out, "\\u{{{:x}}}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// Placeholder lyric pair until the Spotify + LRCLIB pipeline exists.
@@ -590,7 +624,7 @@ struct App {
     /// The serial travels in the snapshot; the identity is how a change is
     /// noticed without cloning the document on every poll.
     d3d_doc_gen: u64,
-    d3d_doc_key: Option<(u64, bool, String)>,
+    d3d_doc_key: Option<(u64, bool, String, u8)>,
     /// `self.lyrics` changed since the last publish.
     d3d_doc_dirty: bool,
     /// A D3D failure is permanent for this process: retrying on the next open
@@ -666,6 +700,15 @@ struct App {
     /// steady reading every 250 ms. Shared with the fullscreen surface, which
     /// never paints at the same time as the band.
     lyric_trace: LyricTrace,
+    /// The persisted timing preference: how line-synced lyrics animate.
+    timing_mode: timing::TimingMode,
+    /// The persisted named fullscreen theme, an index into `themes::THEMES`.
+    theme: usize,
+    /// The fullscreen control bar's visibility state.
+    bar: controls::BarState,
+    /// Whether the bar was visible at the last frame, so its expiry repaints
+    /// once.
+    bar_shown: bool,
     /// Which script the lyrics should be in when the source has both.
     script: lyrics::Script,
     /// Should the island be on screen at all.
@@ -736,6 +779,7 @@ impl App {
             let mut clock = PositionClock::new(t_start);
             playback_log.poll(observation, &mut clock, &snap, t_start, true);
             let (lyrics_tx, lyrics_rx) = lyrics::spawn();
+            let settings = settings::load();
             Self {
                 mem_dc,
                 bitmap,
@@ -776,8 +820,9 @@ impl App {
                 }),
                 // In demo mode the band loops `lyric`, but fullscreen reads
                 // `lyrics`: give it the same words as a timed document so the
-                // motion surface is exercised without a player.
-                lyrics: opts.demo.then(demo_lyrics),
+                // motion surface is exercised without a player. An explicit
+                // --lyrics-file wins over the built-in demo document.
+                lyrics: opts.sidecar.clone().or_else(|| opts.demo.then(demo_lyrics)),
                 lyrics_key: String::new(),
                 lyrics_pending: String::new(),
                 lyrics_generation: 0,
@@ -796,6 +841,10 @@ impl App {
                 hud_until: None,
                 hud_offset: 0.0,
                 lyric_trace: LyricTrace::default(),
+                timing_mode: settings.timing_mode,
+                theme: settings.theme,
+                bar: controls::BarState::default(),
+                bar_shown: false,
                 script: opts.script,
                 want_visible: true,
                 hide_not_before: t_start + Duration::from_millis(STARTUP_MS as u64),
@@ -944,7 +993,18 @@ impl App {
                         .chars()
                         .take(40)
                         .collect();
-                    self.trace_lyric(t, position_ms, at_ms, sel, drawn, fill, next, &text);
+                    // The band never synthesizes words: it sweeps the line it
+                    // was given. Word timings are the only word mode here.
+                    let mode = if self
+                        .lyrics
+                        .as_ref()
+                        .is_some_and(|l| l.timing == island_core::lrc::TimingQuality::WordSync)
+                    {
+                        "word"
+                    } else {
+                        "line"
+                    };
+                    self.trace_lyric(t, position_ms, at_ms, sel, drawn, fill, next, &text, mode);
                 }
             }
         } else {
@@ -1046,12 +1106,31 @@ impl App {
         // Fullscreen owns the frame while it is open: the band is off the
         // compositor, and this loop is already the one running.
         if self.fullscreen {
+            // The bar's deadline is wall-clock: notice its expiry here so the
+            // one repaint that erases it happens, then stop.
+            let bar_visible = self.bar.visible(self.now_ms());
+            if self.bar_shown != bar_visible {
+                self.bar_shown = bar_visible;
+                self.dirty = true;
+                // The pointer's cursor belongs to the bar: hide it when the
+                // bar expires, bring it back when it returns. WM_SETCURSOR
+                // covers mouse moves; this covers the wall-clock expiry and a
+                // key press with the mouse still.
+                unsafe {
+                    SetCursor(if bar_visible {
+                        LoadCursorW(ptr::null_mut(), IDC_ARROW)
+                    } else {
+                        ptr::null_mut()
+                    })
+                };
+            }
             if self.d3d.is_some() {
                 // The render thread presents and feeds the frame trace; the UI
                 // thread has nothing to paint and must not re-arm the timer.
                 return;
             }
-            if moving || !self.painted || self.dirty || self.presenting() || self.hud_active(now) {
+            let overlay = self.presenting() || self.hud_active(now) || bar_visible;
+            if moving || !self.painted || self.dirty || overlay {
                 self.dirty = false;
                 let paint_start = Instant::now();
                 let in_flight = self.paint_full(now);
@@ -1059,14 +1138,8 @@ impl App {
                 self.painted = true;
                 // A frozen clock freezes the motion mid-flight too: do not spin
                 // at 60 Hz repainting the same paused frame.
-                if let Some(ms) = tick_ms(
-                    true,
-                    self.presenting() || self.hud_active(now),
-                    in_flight,
-                    moving,
-                    self.full_reduced,
-                    1.0,
-                ) {
+                if let Some(ms) = tick_ms(true, overlay, in_flight, moving, self.full_reduced, 1.0)
+                {
                     unsafe { SetTimer(self.hwnd_island, TIMER_ANIM, ms, None) };
                 }
             }
@@ -1690,6 +1763,98 @@ impl App {
         unsafe { PostQuitMessage(0) };
     }
 
+    // --- controls, themes and timing ---------------------------------------
+
+    /// Milliseconds since process start: the clock the control bar's deadline
+    /// and the render thread's `t` share.
+    fn now_ms(&self) -> u64 {
+        self.t_start.elapsed().as_millis() as u64
+    }
+
+    fn save_settings(&self) {
+        settings::save(&settings::Settings {
+            timing_mode: self.timing_mode,
+            theme: self.theme,
+        });
+    }
+
+    /// The timing plane the current document resolves to.
+    fn render_mode(&self) -> Option<timing::RenderMode> {
+        let lyrics = self.lyrics.as_ref()?;
+        Some(
+            self.timing_mode
+                .resolve(lyrics.timing, fullscreen::word_synth_enabled()),
+        )
+    }
+
+    /// The timing button's label, or none for word-timed lyrics.
+    fn timing_label(&self) -> Option<&'static str> {
+        self.render_mode().and_then(|mode| mode.timing_label())
+    }
+
+    fn theme_name(&self) -> &'static str {
+        themes::theme(self.theme).name
+    }
+
+    /// A control-bar button was pressed, by mouse or keyboard.
+    fn controls_action(&mut self, action: controls::Action) {
+        let now = self.now_ms();
+        trace(&format!("controls action={action:?}"));
+        match action {
+            controls::Action::CycleTheme => {
+                self.theme = themes::next(self.theme);
+                self.save_settings();
+                self.dirty = true;
+            }
+            controls::Action::ToggleTiming => {
+                if let Some(quality) = self.lyrics.as_ref().map(|l| l.timing) {
+                    self.timing_mode = self
+                        .timing_mode
+                        .toggled(quality, fullscreen::word_synth_enabled());
+                    self.save_settings();
+                    // The plane is rebuilt from the new mode.
+                    self.d3d_doc_dirty = true;
+                    self.dirty = true;
+                }
+            }
+            controls::Action::ToggleHidden => {
+                self.bar.toggle_hidden(now);
+                self.bar_shown = self.bar.visible(now);
+                self.dirty = true;
+            }
+        }
+        self.publish_snapshot(Instant::now());
+        self.arm_anim();
+    }
+
+    /// Mouse movement over the fullscreen surface: show the bar again, unless
+    /// it was explicitly hidden.
+    fn on_fullscreen_pointer(&mut self) {
+        let now = self.now_ms();
+        self.bar.touch(now);
+        self.bar_shown = self.bar.visible(now);
+        self.dirty = true;
+        self.arm_anim();
+        self.publish_snapshot(Instant::now());
+    }
+
+    /// A click on the fullscreen surface: only the control bar reacts, and
+    /// only while it is actually on screen.
+    fn on_fullscreen_click(&mut self, x: i32, y: i32) {
+        if !self.bar.visible(self.now_ms()) {
+            return;
+        }
+        let (sw, sh) = screen_size();
+        let timing = self.timing_label();
+        let theme = self.theme_name();
+        if let Some(action) = self
+            .full
+            .control_hit(sw, sh, x as f32, y as f32, theme, timing)
+        {
+            self.controls_action(action);
+        }
+    }
+
     /// Pressing on the scrub bar starts a drag. Anywhere else the press is left
     /// to the button-up handler, so a click stays a click.
     fn on_lbutton_down(&mut self, cx: i32, cy: i32) {
@@ -1808,6 +1973,8 @@ impl App {
         self.fullscreen = true;
         self.full_reduced = fullscreen::reduced_motion();
         self.full.start_beat(self.full_reduced);
+        self.bar.open(self.now_ms());
+        self.bar_shown = true;
         trace("fullscreen open");
         unsafe {
             ShowWindow(self.hwnd_island, SW_HIDE);
@@ -1838,7 +2005,9 @@ impl App {
         trace("fullscreen close");
         // Esc promises the collapsed state, not whatever the card was before.
         self.open = false;
-        // The pill belongs to the surface that showed it.
+        // The bar and the pill belong to the surface that showed them.
+        self.bar.close();
+        self.bar_shown = false;
         self.hud_until = None;
         // Stop presenting before the window is hidden: the join is what
         // releases the swapchain, views, device and context, and Present on a
@@ -1922,7 +2091,13 @@ impl App {
             .as_ref()
             .map_or("", |t| t.title.as_str())
             .to_string();
-        let key = (self.lyrics_generation, self.lyrics.is_some(), title.clone());
+        let timing = self.render_mode().unwrap_or(timing::RenderMode::Forced);
+        let key = (
+            self.lyrics_generation,
+            self.lyrics.is_some(),
+            title.clone(),
+            timing.key(),
+        );
         if self.d3d_doc_dirty || self.d3d_doc_key.as_ref() != Some(&key) {
             self.d3d_doc_dirty = false;
             self.d3d_doc_key = Some(key);
@@ -1931,6 +2106,7 @@ impl App {
                 doc_gen: self.d3d_doc_gen,
                 track_gen: self.lyrics_generation,
                 lyrics: self.lyrics.clone().map(std::sync::Arc::new),
+                timing,
                 title,
             });
         }
@@ -1984,6 +2160,13 @@ impl App {
             onset_peak,
             bass_energy,
             palette: self.d3d_palette,
+            theme: self.theme as u32,
+            controls_until_ms: self.bar.until_ms,
+            controls_flags: if self.bar.hidden {
+                d3d::CONTROLS_HIDDEN
+            } else {
+                0
+            },
         });
     }
     /// Returns whether any motion is still in flight.
@@ -1998,17 +2181,22 @@ impl App {
         let held_at_end = self.playback_log.held_at_end();
         let hud = self.hud_now(now);
         let hud_arg = hud.as_ref().map(|(text, alpha)| (text.as_str(), *alpha));
+        let mode = self.render_mode().unwrap_or(timing::RenderMode::Forced);
+        let bar_visible = self.bar.visible(self.now_ms());
 
         let painted = self.full.paint(
             self.hwnd_full,
             self.lyrics.as_ref(),
             self.lyrics_generation,
+            mode,
+            themes::theme(self.theme),
             at_ms,
             is_playing,
             held_at_end,
             self.full_reduced,
             title,
             hud_arg,
+            bar_visible,
         );
         // The M3 lyric trace used to die at the band: frame() returns before
         // the band's paint. Same gate and same format here, so fullscreen
@@ -2072,11 +2260,13 @@ impl App {
             .as_ref()
             .zip(line)
             .and_then(|(l, i)| l.next_index(i));
-        self.trace_lyric(t, position_ms, at_ms, sel, drawn, fill, next, &text);
+        let mode = self.render_mode().map_or("line", |m| m.label());
+        self.trace_lyric(t, position_ms, at_ms, sel, drawn, fill, next, &text, mode);
     }
 
-    /// One `[trace] lyric` line, the M3 format byte for byte. The gate lives in
-    /// `LyricTrace`, so the band and the fullscreen surface behave the same.
+    /// One `[trace] lyric` line, the M3 format byte for byte plus the additive
+    /// `mode` field. The gate lives in `LyricTrace`, so the band and the
+    /// fullscreen surface behave the same.
     #[allow(clippy::too_many_arguments)]
     fn trace_lyric(
         &self,
@@ -2088,6 +2278,7 @@ impl App {
         fill: f32,
         next: Option<usize>,
         text: &str,
+        mode: &str,
     ) {
         trace(&lyric_trace_line(
             t,
@@ -2100,6 +2291,7 @@ impl App {
             text,
             self.lyric_offset,
             self.track_offset,
+            mode,
         ));
     }
 
@@ -2415,16 +2607,28 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_LBUTTONDOWN => {
             let app = app_ptr(hwnd);
-            if !app.is_null() && hwnd != (*app).hwnd_full {
+            if !app.is_null() {
                 let (cx, cy) = client_point(lparam);
-                (*app).on_lbutton_down(cx, cy);
+                if hwnd == (*app).hwnd_full {
+                    if (*app).fullscreen {
+                        (*app).on_fullscreen_click(cx, cy);
+                    }
+                } else {
+                    (*app).on_lbutton_down(cx, cy);
+                }
             }
             0
         }
         WM_MOUSEMOVE => {
             let app = app_ptr(hwnd);
-            if !app.is_null() && hwnd != (*app).hwnd_full {
-                if (*app).scrubbing {
+            if !app.is_null() {
+                if hwnd == (*app).hwnd_full {
+                    // Movement is what brings the control bar back; while it
+                    // is explicitly hidden this is a no-op.
+                    if (*app).fullscreen {
+                        (*app).on_fullscreen_pointer();
+                    }
+                } else if (*app).scrubbing {
                     let (cx, _) = client_point(lparam);
                     (*app).on_drag(cx);
                 } else {
@@ -2432,6 +2636,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
             }
             0
+        }
+        WM_SETCURSOR => {
+            // In fullscreen the pointer is the bar's: an arrow while the
+            // controls are up, nothing while they are hidden.
+            let app = app_ptr(hwnd);
+            if !app.is_null() && hwnd == (*app).hwnd_full && (*app).fullscreen {
+                let visible = (*app).bar.visible((*app).now_ms());
+                let cursor = if visible {
+                    LoadCursorW(ptr::null_mut(), IDC_ARROW)
+                } else {
+                    ptr::null_mut()
+                };
+                SetCursor(cursor);
+                1
+            } else {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
         }
         WM_HOTKEY => {
             let app = app_ptr(hwnd);
@@ -2461,6 +2682,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_KEYDOWN => {
             let app = app_ptr(hwnd);
             if !app.is_null() && hwnd == (*app).hwnd_full && (*app).fullscreen {
+                // Any key brings the bar back (unless H just hid it, below).
+                (*app).on_fullscreen_pointer();
                 // Only the fullscreen surface takes these: the band is a
                 // no-activate widget and never has the keyboard.
                 match wparam as u16 {
@@ -2469,6 +2692,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     // US-style). `]` adds, showing the lyric earlier.
                     VK_OEM_4 => (*app).nudge_offset(-hud::NUDGE_MS),
                     VK_OEM_6 => (*app).nudge_offset(hud::NUDGE_MS),
+                    // The control bar's keys, none of them already bound.
+                    VK_T => (*app).controls_action(controls::Action::CycleTheme),
+                    VK_M => (*app).controls_action(controls::Action::ToggleTiming),
+                    VK_H => (*app).controls_action(controls::Action::ToggleHidden),
                     _ => {}
                 }
             }
@@ -3816,12 +4043,28 @@ mod tests {
             text,
             0.0,
             0.0,
+            "word",
         );
         assert!(
             out.starts_with("lyric t=1000 raw=1500 g=0 r=0 eff=1500 sel=0 drawn=0 fill="),
             "{out}"
         );
-        assert!(out.ends_with(" text=\"one\""), "{out}");
+        assert!(out.ends_with(" text=\"one\" mode=word"), "{out}");
+    }
+
+    /// The language invariant reaches the trace too: the text field carries
+    /// the source string unchanged, in whatever script it was written.
+    #[test]
+    fn the_lyric_trace_keeps_the_text_verbatim() {
+        let text = "മോഹം പൂത്തേൻ നെഞ്ചിന്നുള്ളിൽ മഴ പോലെ";
+        let out = lyric_trace_line(1, 2.0, 3, 0, 0, 0.5, None, text, 0.0, 0.0, "line");
+        assert!(out.contains(text), "{out}");
+        assert!(out.ends_with(" mode=line"), "{out}");
+        // Latin is untouched too, never transliterated into or out of.
+        let latin = "Moham Poothen Nenchinnullil Mazha Pole";
+        let out = lyric_trace_line(1, 2.0, 3, 0, 0, 0.5, None, latin, 0.0, 0.0, "word");
+        assert!(out.contains(latin), "{out}");
+        assert!(out.ends_with(" mode=word"), "{out}");
     }
 
     #[test]

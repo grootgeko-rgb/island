@@ -39,9 +39,10 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1Image,
-    ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
-    D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_ROUNDED_RECT,
+    ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_ALIASED,
+    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
+    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_NONE,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCompile, D3DCOMPILE_OPTIMIZATION_LEVEL3};
 use windows::Win32::Graphics::Direct3D::{
@@ -85,6 +86,7 @@ use crate::fullscreen::{
     draw_order, drawn_width, fit_font_size, font_floor, trail_pen, trail_pen_alpha, trail_points,
     wrap_two_lines, FrameRing, MAX_WIDTH_FRACTION, TRAIL_PENS, TRAIL_STEPS, TRAIL_WIDTH,
 };
+use crate::themes::NamedTheme;
 
 /// How long the UI thread waits for a new render thread to report init. The
 /// normal case is tens of milliseconds; this only bounds a stuck driver.
@@ -149,6 +151,14 @@ pub struct Snapshot {
     /// the UI thread from the album art (or the Mist fallback). All zeros is
     /// "not published yet" and the renderer uses Mist.
     pub palette: [u32; 4],
+    /// Named fullscreen theme index (`themes::THEMES`).
+    pub theme: u32,
+    /// Control bar deadline on the process clock; 0 when it was never shown.
+    /// The render thread compares it with its own `t`, so the bar expires
+    /// without a timer or a republish.
+    pub controls_until_ms: u64,
+    /// Control bar flags: bit 0 = explicitly hidden with H.
+    pub controls_flags: u32,
 }
 
 /// A single-writer, multi-reader seqlock over [`Snapshot`].
@@ -174,10 +184,15 @@ pub struct SnapshotCell {
     onset_peak: AtomicU32,
     bass_energy: AtomicU32,
     palette: [AtomicU32; 4],
+    theme: AtomicU32,
+    controls_until: AtomicU64,
+    controls_flags: AtomicU32,
 }
 
 const FLAG_PLAYING: u32 = 1;
 const FLAG_HELD_AT_END: u32 = 2;
+/// The control bar was explicitly hidden with H.
+pub const CONTROLS_HIDDEN: u32 = 1;
 
 impl SnapshotCell {
     pub const fn new() -> Self {
@@ -202,6 +217,9 @@ impl SnapshotCell {
                 AtomicU32::new(0),
                 AtomicU32::new(0),
             ],
+            theme: AtomicU32::new(0),
+            controls_until: AtomicU64::new(0),
+            controls_flags: AtomicU32::new(0),
         }
     }
 
@@ -242,6 +260,11 @@ impl SnapshotCell {
         for (slot, stop) in self.palette.iter().zip(snap.palette) {
             slot.store(stop, Ordering::Relaxed);
         }
+        self.theme.store(snap.theme, Ordering::Relaxed);
+        self.controls_until
+            .store(snap.controls_until_ms, Ordering::Relaxed);
+        self.controls_flags
+            .store(snap.controls_flags, Ordering::Relaxed);
         self.seq.store(seq.wrapping_add(2), Ordering::Release);
     }
 
@@ -275,6 +298,9 @@ impl SnapshotCell {
                 self.palette[2].load(Ordering::Relaxed),
                 self.palette[3].load(Ordering::Relaxed),
             ];
+            let theme = self.theme.load(Ordering::Relaxed);
+            let controls_until_ms = self.controls_until.load(Ordering::Relaxed);
+            let controls_flags = self.controls_flags.load(Ordering::Relaxed);
             fence(Ordering::Acquire);
             if self.seq.load(Ordering::Relaxed) == before {
                 return Snapshot {
@@ -295,6 +321,9 @@ impl SnapshotCell {
                     onset_peak,
                     bass_energy,
                     palette,
+                    theme,
+                    controls_until_ms,
+                    controls_flags,
                 };
             }
             std::hint::spin_loop();
@@ -322,6 +351,8 @@ pub struct Document {
     /// Lyrics generation at the time of the store, the track trace's `key=`.
     pub track_gen: u64,
     pub lyrics: Option<Arc<Lyrics>>,
+    /// The timing plane resolved for this document (word / forced / line).
+    pub timing: crate::timing::RenderMode,
     pub title: String,
 }
 
@@ -522,9 +553,16 @@ struct Presenter {
     /// is no per-draw allocation.
     brush: ID2D1SolidColorBrush,
     ink: D2D1_COLOR_F,
+    /// The named theme's accent, for the line-timing karaoke fill.
+    accent: D2D1_COLOR_F,
+    /// The theme index the frame was drawn with, for overlay colours.
+    theme_index: usize,
     /// The offset pill's translucent backing, drawn straight onto the back
     /// buffer only while the pill fades.
     hud_bg: ID2D1SolidColorBrush,
+    /// The control bar's pill and hairline, recoloured per theme per draw.
+    bar_bg: ID2D1SolidColorBrush,
+    bar_border: ID2D1SolidColorBrush,
     bitmap_props: D2D1_BITMAP_PROPERTIES1,
     /// Target properties of the text layer: premultiplied alpha, drawable.
     layer_props: D2D1_BITMAP_PROPERTIES1,
@@ -593,6 +631,11 @@ struct TextKey {
     /// settle, not the quantized one, so it must be part of the key: otherwise
     /// a layer painted with the trail could be reused after it should be gone.
     trail: bool,
+    /// Named theme: it decides the ink, so a theme change is a new picture.
+    theme: u32,
+    /// Line-timing karaoke fill of the active unit, quantized to 1/256. Only
+    /// set in line mode; the word and forced planes never fill a whole unit.
+    fill: Option<u32>,
 }
 
 /// Opacity steps for the scene-cache key: 1/32 is far below the ~1 % an eye
@@ -717,6 +760,30 @@ impl Presenter {
             )
         }
         .map_err(|err| format!("CreateSolidColorBrush(hud): {err}"))?;
+        let bar_bg = unsafe {
+            d2d.CreateSolidColorBrush(
+                &D2D1_COLOR_F {
+                    r: 0x1b as f32 / 255.0,
+                    g: 0x1b as f32 / 255.0,
+                    b: 0x20 as f32 / 255.0,
+                    a: 1.0,
+                },
+                None,
+            )
+        }
+        .map_err(|err| format!("CreateSolidColorBrush(bar bg): {err}"))?;
+        let bar_border = unsafe {
+            d2d.CreateSolidColorBrush(
+                &D2D1_COLOR_F {
+                    r: 0x36 as f32 / 255.0,
+                    g: 0x36 as f32 / 255.0,
+                    b: 0x3d as f32 / 255.0,
+                    a: 1.0,
+                },
+                None,
+            )
+        }
+        .map_err(|err| format!("CreateSolidColorBrush(bar border): {err}"))?;
         let bitmap_props = D2D1_BITMAP_PROPERTIES1 {
             pixelFormat: D2D1_PIXEL_FORMAT {
                 format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -748,7 +815,16 @@ impl Presenter {
             text,
             brush,
             ink,
+            accent: D2D1_COLOR_F {
+                r: 0xa7 as f32 / 255.0,
+                g: 0x8a as f32 / 255.0,
+                b: 0xcb as f32 / 255.0,
+                a: 1.0,
+            },
+            theme_index: 0,
             hud_bg,
+            bar_bg,
+            bar_border,
             bitmap_props,
             layer_props,
             size,
@@ -966,6 +1042,7 @@ impl Presenter {
         cy: f32,
         w: i32,
         h: i32,
+        at: u64,
     ) -> Result<(), String> {
         let bitmap = self.layer.as_ref().ok_or("no text layer")?.bitmap.clone();
         // Transparent, not the Mist base: the layer carries ink and coverage,
@@ -995,9 +1072,12 @@ impl Presenter {
             }
         }
         // At most four units, faintest first, so the centre is painted last
-        // and stays crisp.
+        // and stays crisp. In line timing the active line carries the karaoke
+        // fraction; the others are whole units.
+        let fill = active_fill(doc, phase, at);
         for &(index, alpha) in draw_order(window.items())[..window.len()].iter() {
-            self.draw_unit(doc, index, cam, cx, cy, w, h, alpha);
+            let unit_fill = (Some(index) == phase.index()).then_some(fill).flatten();
+            self.draw_unit(doc, index, cam, cx, cy, w, h, alpha, unit_fill);
         }
         if let Some(message) = message {
             let px = (h as f32 / 24.0).clamp(18.0, 40.0);
@@ -1044,6 +1124,7 @@ impl Presenter {
         buffer: &ID3D11Texture2D,
         offset_ms: f64,
         alpha: f32,
+        lift: f32,
     ) -> Result<(), String> {
         let surface: IDXGISurface = buffer
             .cast()
@@ -1061,9 +1142,10 @@ impl Presenter {
         let tw = self.text.measure(&label, px as i32, weight) as f32;
         let (pw, ph) = (tw + px * 1.8, px * 1.9);
         let cx = w * 0.5;
-        // Above the track title / Esc line, which sits at h - 30.
+        // Above the track title / Esc line, which sits at h - 30, and above the
+        // control bar when that is up.
         let chrome = (h / 60.0).clamp(12.0, 36.0);
-        let cy = h - 30.0 - chrome - 26.0 - ph * 0.5;
+        let cy = h - 30.0 - chrome - 26.0 - ph * 0.5 - lift;
         let pill = D2D1_ROUNDED_RECT {
             rect: D2D_RECT_F {
                 left: cx - pw * 0.5,
@@ -1074,17 +1156,83 @@ impl Presenter {
             radiusX: ph * 0.5,
             radiusY: ph * 0.5,
         };
+        let theme = crate::themes::theme(self.theme_index);
+        let ink = d2d_color(theme.hud_text);
         unsafe {
             self.d2d.SetTarget(&bitmap);
             self.d2d.BeginDraw();
             self.hud_bg.SetOpacity(alpha);
             self.d2d.FillRoundedRectangle(&pill, &self.hud_bg);
         }
-        self.draw_text(&label, cx, cy, px, weight, alpha, true);
+        self.draw_text_in(&label, cx, cy, px, weight, alpha, true, ink);
         let end = unsafe { self.d2d.EndDraw(None, None) };
         unsafe { self.d2d.SetTarget(None::<&ID2D1Image>) };
         drop(bitmap);
         end.map_err(|err| format!("EndDraw(hud): {err}"))
+    }
+
+    /// The control bar, drawn straight onto the back buffer like the offset
+    /// pill: only while visible, so the steady frame pays nothing and the text
+    /// layer cache is untouched. The brushes belong to the session.
+    fn draw_controls(
+        &mut self,
+        buffer: &ID3D11Texture2D,
+        theme: &NamedTheme,
+        timing: Option<&str>,
+    ) -> Result<(), String> {
+        let surface: IDXGISurface = buffer
+            .cast()
+            .map_err(|err| format!("IDXGISurface(controls): {err}"))?;
+        let bitmap = unsafe {
+            self.d2d
+                .CreateBitmapFromDxgiSurface(&surface, Some(&self.bitmap_props))
+        }
+        .map_err(|err| format!("CreateBitmapFromDxgiSurface(controls): {err}"))?;
+        let (w, h) = (self.size.0 as i32, self.size.1 as i32);
+        let labels = crate::controls::labels(theme.name, timing);
+        let refs: Vec<(crate::controls::Action, &str)> =
+            labels.iter().map(|(a, s)| (*a, s.as_str())).collect();
+        let mut measure = |s: &str, px: i32| self.text.measure(s, px, 600) as f32;
+        let buttons = crate::controls::layout(w, h, &refs, &mut measure);
+        let px = crate::controls::font_px(h);
+        unsafe {
+            self.d2d.SetTarget(&bitmap);
+            self.d2d.BeginDraw();
+            self.bar_bg.SetColor(&d2d_color(theme.hud_bg));
+            self.bar_border.SetColor(&d2d_color(theme.hud_border));
+        }
+        for ((_, text), (_, rect)) in labels.iter().zip(buttons) {
+            let pill = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: rect.x,
+                    top: rect.y,
+                    right: rect.right(),
+                    bottom: rect.bottom(),
+                },
+                radiusX: rect.h * 0.5,
+                radiusY: rect.h * 0.5,
+            };
+            unsafe {
+                self.d2d.FillRoundedRectangle(&pill, &self.bar_bg);
+                self.d2d
+                    .DrawRoundedRectangle(&pill, &self.bar_border, 1.0, None);
+            }
+            let ink = d2d_color(theme.hud_text);
+            self.draw_text_in(
+                text,
+                rect.mid_x(),
+                rect.mid_y(),
+                px as f32,
+                600,
+                1.0,
+                true,
+                ink,
+            );
+        }
+        let end = unsafe { self.d2d.EndDraw(None, None) };
+        unsafe { self.d2d.SetTarget(None::<&ID2D1Image>) };
+        drop(bitmap);
+        end.map_err(|err| format!("EndDraw(controls): {err}"))
     }
 
     /// The no-snapshot frame: just the clear colour, never a fabricated lyric.
@@ -1123,6 +1271,17 @@ impl Presenter {
     ) -> Result<bool, String> {
         let (w, h) = (self.size.0 as i32, self.size.1 as i32);
         let (cx, cy) = (w as f32 * 0.5, h as f32 * 0.5);
+
+        // The named theme decides the ink, the accent and the base colour. Its
+        // values are used exactly: only the album-art palette is clamped.
+        let theme = crate::themes::theme(snap.theme as usize);
+        self.theme_index = snap.theme as usize;
+        self.ink = d2d_color(theme.text);
+        self.accent = d2d_color(theme.accent);
+        self.bg = d2d_color(theme.base());
+        // The bar's deadline is absolute on the process clock: it expires here
+        // without a timer, a thread or a republish.
+        let bar_visible = snap.controls_until_ms > t && snap.controls_flags & CONTROLS_HIDDEN == 0;
 
         // The same decisions the GDI painter makes, from the same pure model.
         let mut phase = MotionPhase::Idle;
@@ -1179,6 +1338,8 @@ impl Presenter {
             len: window.len(),
             message,
             trail,
+            theme: snap.theme,
+            fill: active_fill(doc, phase, at).map(|f| (f * 256.0).round() as u32),
         };
         // The backdrop's inputs, advanced on the render thread's own clock:
         // drift on wall time (never the playback clock), the ripple from the
@@ -1219,20 +1380,29 @@ impl Presenter {
                 .is_some_and(|drawn| drawn.elapsed() < ANIM_REDRAW_GAP);
         let hit = cached || capped;
         if !hit {
-            self.draw_text_layer(doc, phase, cam, window, message, cx, cy, w, h)?;
+            self.draw_text_layer(doc, phase, cam, window, message, cx, cy, w, h, at)?;
             self.scene = Some(key);
             self.last_draw = Some(Instant::now());
         }
         self.composite_layer(&buffer)?;
         // The pill is an overlay, not part of the cached layer: it is D2D'd
         // onto the back buffer only while it fades, so the text cache key
-        // stays exactly what the lyrics are.
+        // stays exactly what the lyrics are. When the control bar is up, the
+        // pill moves above it.
+        let lift = if bar_visible {
+            crate::controls::bar_height(h) + 10.0
+        } else {
+            0.0
+        };
         let hud_left = snap.hud_until_ms.saturating_sub(t);
         if hud_left > 0 {
             let alpha = crate::hud::alpha(hud_left);
             if alpha > 0.0 {
-                self.draw_hud(&buffer, snap.hud_offset_ms as f64, alpha)?;
+                self.draw_hud(&buffer, snap.hud_offset_ms as f64, alpha, lift)?;
             }
+        }
+        if bar_visible {
+            self.draw_controls(&buffer, theme, doc.timing.timing_label())?;
         }
         drop(buffer);
 
@@ -1259,6 +1429,7 @@ impl Presenter {
                 &text,
                 snap.lyric_offset as f64,
                 snap.track_offset as f64,
+                doc.timing.label(),
             ));
         }
         // The snapshot carries every onset the UI thread has consumed: the
@@ -1288,6 +1459,7 @@ impl Presenter {
         screen_w: i32,
         screen_h: i32,
         alpha: f32,
+        fill: Option<f32>,
     ) {
         let Some(lyrics) = doc.lyrics.as_deref() else {
             return;
@@ -1338,10 +1510,47 @@ impl Presenter {
                 // The two line centres sit half a line above and below the
                 // unit centre, so the block stays centered on the plane point.
                 let half = size as f32 * 0.5;
-                self.draw_text(&first, sx, sy - half, size as f32, 700, alpha, true);
-                self.draw_text(&second, sx, sy + half, size as f32, 700, alpha, true);
+                let w1 = self.text.measure(&first, size as i32, 700) as f32;
+                let w2 = self.text.measure(&second, size as i32, 700) as f32;
+                match fill {
+                    Some(f) => {
+                        let widths = [w1, w2];
+                        let f1 = crate::fullscreen::row_fill(f, &widths, 0);
+                        let f2 = crate::fullscreen::row_fill(f, &widths, 1);
+                        self.draw_text_fill(
+                            &first,
+                            sx,
+                            sy - half,
+                            size as f32,
+                            700,
+                            alpha,
+                            true,
+                            f1,
+                        );
+                        self.draw_text_fill(
+                            &second,
+                            sx,
+                            sy + half,
+                            size as f32,
+                            700,
+                            alpha,
+                            true,
+                            f2,
+                        );
+                    }
+                    None => {
+                        self.draw_text(&first, sx, sy - half, size as f32, 700, alpha, true);
+                        self.draw_text(&second, sx, sy + half, size as f32, 700, alpha, true);
+                    }
+                }
             }
-            None => self.draw_text(text, sx, sy, size as f32, 700, alpha, true),
+            None => match fill {
+                Some(f) => {
+                    let width = self.text.measure(text, size as i32, 700) as f32;
+                    self.draw_text_fill(text, sx, sy, size as f32, 700, alpha, true, f * width);
+                }
+                None => self.draw_text(text, sx, sy, size as f32, 700, alpha, true),
+            },
         }
     }
 
@@ -1400,7 +1609,8 @@ impl Presenter {
         }
     }
 
-    /// Draw one run. `x` is the anchor, `y` the vertical centre.
+    /// Draw one run in the theme ink. `x` is the anchor, `y` the vertical
+    /// centre.
     #[allow(clippy::too_many_arguments)]
     fn draw_text(
         &mut self,
@@ -1411,6 +1621,23 @@ impl Presenter {
         weight: i32,
         opacity: f32,
         center: bool,
+    ) {
+        let ink = self.ink;
+        self.draw_text_in(text, x, y, px, weight, opacity, center, ink);
+    }
+
+    /// Draw one run in an explicit colour.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text_in(
+        &mut self,
+        text: &str,
+        x: f32,
+        y: f32,
+        px: f32,
+        weight: i32,
+        opacity: f32,
+        center: bool,
+        color: D2D1_COLOR_F,
     ) {
         if text.is_empty() {
             return;
@@ -1426,7 +1653,7 @@ impl Presenter {
         let x = if center { x - metrics.width * 0.5 } else { x };
         let y = y - metrics.height * 0.5;
         unsafe {
-            self.brush.SetColor(&self.ink);
+            self.brush.SetColor(&color);
             self.brush.SetOpacity(opacity);
             self.d2d.DrawTextLayout(
                 Vector2 { X: x, Y: y },
@@ -1435,6 +1662,50 @@ impl Presenter {
                 D2D1_DRAW_TEXT_OPTIONS_NONE,
             );
         }
+    }
+
+    /// Draw one run karaoke-filled: the whole run dim, the sung prefix at full
+    /// strength in the theme accent. `filled` is the sung width in pixels from
+    /// the run's left edge, so the caller can sweep a wrapped unit row by row.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text_fill(
+        &mut self,
+        text: &str,
+        x: f32,
+        y: f32,
+        px: f32,
+        weight: i32,
+        opacity: f32,
+        center: bool,
+        filled: f32,
+    ) {
+        let ink = self.ink;
+        self.draw_text_in(text, x, y, px, weight, opacity * 0.5, center, ink);
+        if filled <= 0.0 {
+            return;
+        }
+        let px_round = px.round().max(8.0) as i32;
+        let Some(layout) = self.text.layout(text, px_round, weight) else {
+            return;
+        };
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        unsafe {
+            let _ = layout.GetMetrics(&mut metrics);
+        };
+        let left = if center { x - metrics.width * 0.5 } else { x };
+        let rect = D2D_RECT_F {
+            left,
+            top: y - metrics.height,
+            right: left + filled,
+            bottom: y + metrics.height,
+        };
+        unsafe {
+            self.d2d
+                .PushAxisAlignedClip(&rect, D2D1_ANTIALIAS_MODE_ALIASED);
+        }
+        let accent = self.accent;
+        self.draw_text_in(text, x, y, px, weight, opacity, center, accent);
+        unsafe { self.d2d.PopAxisAlignedClip() };
     }
 
     /// Truncate `text` on an ellipsis so it cannot run into the Esc hint.
@@ -1585,6 +1856,25 @@ fn palette_or_mist(p: [u32; 4]) -> [u32; 4] {
     } else {
         p
     }
+}
+
+/// An sRGB triple as a D2D colour.
+fn d2d_color(c: [u8; 3]) -> D2D1_COLOR_F {
+    D2D1_COLOR_F {
+        r: c[0] as f32 / 255.0,
+        g: c[1] as f32 / 255.0,
+        b: c[2] as f32 / 255.0,
+        a: 1.0,
+    }
+}
+
+/// The karaoke fraction of the active unit when the plane is line timing, or
+/// `None` for the word and forced planes (their units are whole words).
+fn active_fill(doc: &DocCache, phase: MotionPhase, at: u64) -> Option<f32> {
+    if doc.timing != crate::timing::RenderMode::Line {
+        return None;
+    }
+    phase.index().map(|index| doc.track.unit_fill(index, at))
 }
 
 fn blob_bytes(blob: &ID3DBlob) -> &[u8] {
@@ -2074,6 +2364,8 @@ struct DocCache {
     track_gen: u64,
     title: String,
     lyrics: Option<Arc<Lyrics>>,
+    /// The timing plane this document was built as.
+    timing: crate::timing::RenderMode,
     track: motion::Track,
     /// The surface the plane's word widths were measured on. A resize rebuilds
     /// them: positions are a function of the drawn extents.
@@ -2103,13 +2395,13 @@ impl DocCache {
         self.track_gen = doc.track_gen;
         self.title = doc.title.clone();
         self.lyrics = doc.lyrics.clone();
+        self.timing = doc.timing;
         self.size = size;
+        let (synth, line_spans) = self.timing.plane_flags();
         self.track = match self.lyrics.as_deref() {
-            Some(lyrics) if lyrics.is_synced() => motion::Track::from_lyrics_measured(
-                lyrics,
-                crate::fullscreen::word_synth_enabled(),
-                measure,
-            ),
+            Some(lyrics) if lyrics.is_synced() => {
+                motion::Track::from_lyrics_measured_mode(lyrics, synth, line_spans, measure)
+            }
             _ => motion::Track::default(),
         };
         // The GDI TrackCache's line, from the same inputs. Only one of the two
@@ -2118,11 +2410,13 @@ impl DocCache {
             && std::env::var_os("ISLAND_TRACE").is_some()
         {
             crate::trace(&format!(
-                "fullscreen track key={} units={} word_timed={} synth={}",
+                "fullscreen track key={} units={} word_timed={} synth={} line_units={} mode={}",
                 self.track_gen,
                 self.track.len(),
                 self.track.is_word_timed(),
-                self.track.is_synthesized()
+                self.track.is_synthesized(),
+                self.track.is_line_units(),
+                self.timing.label()
             ));
         }
     }
@@ -2222,6 +2516,9 @@ mod tests {
             onset_peak: i as f32,
             bass_energy: i as f32,
             palette: [i as u32; 4],
+            theme: (i % 3) as u32,
+            controls_until_ms: i * 11,
+            controls_flags: (i % 2) as u32,
         }
     }
 
@@ -2277,6 +2574,9 @@ mod tests {
             assert_eq!(snap.onset_peak, snap.at_ms as f32);
             assert_eq!(snap.bass_energy, snap.at_ms as f32);
             assert_eq!(snap.palette, [snap.at_ms as u32; 4]);
+            assert_eq!(snap.theme, (snap.at_ms % 3) as u32);
+            assert_eq!(snap.controls_until_ms, snap.at_ms * 11);
+            assert_eq!(snap.controls_flags, (snap.at_ms % 2) as u32);
             assert_eq!(snap.is_playing, snap.at_ms % 2 == 0);
             assert_eq!(snap.held_at_end, snap.at_ms % 4 < 2);
             reads += 1;
@@ -2369,6 +2669,8 @@ mod tests {
             len: 1,
             message: None,
             trail: false,
+            theme: 0,
+            fill: None,
         };
         let active = MotionPhase::Active {
             index: 3,
@@ -2384,11 +2686,13 @@ mod tests {
             len,
             message,
             trail,
+            theme,
+            fill,
         } = key;
         // Every field is text state: nothing of the backdrop is in here.
         assert_eq!(
-            (doc_gen, size, len, message, trail),
-            (7, (1920, 1080), 1, None, false)
+            (doc_gen, size, len, message, trail, theme, fill),
+            (7, (1920, 1080), 1, None, false, 0, None)
         );
         assert_eq!(phase, active);
         assert_eq!(items[0], (3, 0.5));
@@ -2476,6 +2780,7 @@ mod tests {
             doc_gen: 1,
             track_gen: 2,
             lyrics: None,
+            timing: crate::timing::RenderMode::Forced,
             title: "first".into(),
         });
         let read = cell.load().expect("a document");
@@ -2488,6 +2793,7 @@ mod tests {
             doc_gen: 3,
             track_gen: 4,
             lyrics: None,
+            timing: crate::timing::RenderMode::Line,
             title: "second".into(),
         });
         let doc = reader.join().unwrap();

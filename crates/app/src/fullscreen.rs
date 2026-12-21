@@ -20,38 +20,49 @@ use std::ffi::c_void;
 use std::ptr;
 use std::time::{Duration, Instant};
 
+use crate::controls;
+use crate::themes::NamedTheme;
+use crate::timing::RenderMode;
+
 use windows_sys::Win32::Foundation::{COLORREF, HWND, RECT, SIZE};
 use windows_sys::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, FillRect,
-    GetDC, GetStockObject, GetTextExtentPoint32W, LineTo, MoveToEx, ReleaseDC, RoundRect,
-    SelectObject, SetBkMode, SetTextColor, StretchDIBits, TextOutW, ValidateRect, BITMAPINFO,
-    BLACK_PEN, DIB_RGB_COLORS, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, HPEN, NULL_PEN, PS_SOLID,
-    SRCCOPY, TRANSPARENT,
+    GetDC, GetStockObject, GetTextExtentPoint32W, IntersectClipRect, LineTo, MoveToEx, ReleaseDC,
+    RestoreDC, RoundRect, SaveDC, SelectObject, SetBkMode, SetTextColor, StretchDIBits, TextOutW,
+    ValidateRect, BITMAPINFO, BLACK_PEN, DEFAULT_GUI_FONT, DIB_RGB_COLORS, HBITMAP, HBRUSH, HDC,
+    HFONT, HGDIOBJ, HPEN, NULL_PEN, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetClientRect, SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION,
 };
 
-/// The surface the motion is drawn on: near-black, the same family as the card.
-const BG: (u8, u8, u8) = (0x0b, 0x0b, 0x0e);
-/// The fully-lit word.
+/// The default page background, used until a theme is applied.
+const BG: (u8, u8, u8) = (0x0b, 0x0c, 0x10);
+/// The default ink, used until a theme is applied.
 const INK: (u8, u8, u8) = (0xfa, 0xfa, 0xff);
+/// The unsung remainder of a line in line timing: the same ink, dimmed.
+const UNSUNG: f32 = 0.5;
 
 /// Text is drawn opaque, so an "alpha" is just a blend towards the background.
-fn shade(alpha: f32) -> COLORREF {
-    blended(INK, alpha)
+fn shade_of(alpha: f32, ink: (u8, u8, u8), bg: (u8, u8, u8)) -> COLORREF {
+    blended(ink, alpha, bg)
 }
 
 /// `rgb` laid over the flat background at `alpha`: GDI has no per-draw alpha,
 /// so a fade is exactly a blend towards what is already behind it.
-fn blended(rgb: (u8, u8, u8), alpha: f32) -> COLORREF {
+fn blended(rgb: (u8, u8, u8), alpha: f32, bg: (u8, u8, u8)) -> COLORREF {
     let a = alpha.clamp(0.0, 1.0);
     let mix = |f: u8, b: u8| (f as f32 * a + b as f32 * (1.0 - a)).round() as u32;
-    mix(rgb.0, BG.0) | (mix(rgb.1, BG.1) << 8) | (mix(rgb.2, BG.2) << 16)
+    mix(rgb.0, bg.0) | (mix(rgb.1, bg.1) << 8) | (mix(rgb.2, bg.2) << 16)
 }
 
 fn solid(rgb: (u8, u8, u8)) -> COLORREF {
     rgb.0 as u32 | ((rgb.1 as u32) << 8) | ((rgb.2 as u32) << 16)
+}
+
+/// An sRGB triple as the tuple the GDI helpers take.
+fn rgb(c: [u8; 3]) -> (u8, u8, u8) {
+    (c[0], c[1], c[2])
 }
 
 /// Whether Windows is set to reduce animations. `SPI_GETCLIENTAREAANIMATION`
@@ -87,9 +98,10 @@ struct FontSlot {
 /// for them is correct.
 #[derive(Default)]
 struct TrackCache {
-    /// The document identity plus the surface it was measured on: word
-    /// positions depend on the ladder-sized widths, so a resize rebuilds.
-    key: Option<(u64, (i32, i32))>,
+    /// The document identity plus the surface it was measured on and the
+    /// timing mode it was built for: word positions depend on the ladder-sized
+    /// widths, and line timing changes the units themselves.
+    key: Option<(u64, (i32, i32), RenderMode)>,
     track: motion::Track,
     /// How many times the plane was built. A dev counter, not state; the unit
     /// test uses it to prove the cache really hits.
@@ -102,27 +114,32 @@ pub(crate) fn word_synth_enabled() -> bool {
 }
 
 impl TrackCache {
-    /// Build the plane for `lyrics` at `size`, measuring every unit with
-    /// `measure`, unless this document was already built for this surface.
+    /// Build the plane for `lyrics` at `size` in `mode`, measuring every unit
+    /// with `measure`, unless this document was already built for this surface
+    /// and mode.
     fn ensure(
         &mut self,
         key: u64,
+        mode: RenderMode,
         lyrics: &Lyrics,
         size: (i32, i32),
         measure: &mut dyn FnMut(&str) -> f32,
     ) {
-        if self.key == Some((key, size)) {
+        if self.key == Some((key, size, mode)) {
             return;
         }
-        self.key = Some((key, size));
-        self.track = motion::Track::from_lyrics_measured(lyrics, word_synth_enabled(), measure);
+        self.key = Some((key, size, mode));
+        let (synth, line_spans) = mode.plane_flags();
+        self.track = motion::Track::from_lyrics_measured_mode(lyrics, synth, line_spans, measure);
         self.builds += 1;
         if std::env::var_os("ISLAND_TRACE").is_some() {
             crate::trace(&format!(
-                "fullscreen track key={key} units={} word_timed={} synth={}",
+                "fullscreen track key={key} units={} word_timed={} synth={} line_units={} mode={}",
                 self.track.len(),
                 self.track.is_word_timed(),
-                self.track.is_synthesized()
+                self.track.is_synthesized(),
+                self.track.is_line_units(),
+                mode.label()
             ));
         }
     }
@@ -346,6 +363,15 @@ pub(crate) fn draw_order(items: &[(usize, f32)]) -> [(usize, f32); motion::Visib
     order
 }
 
+/// The sung width of one row of a multi-row unit: the fill sweeps the rows in
+/// reading order as one continuous run. `widths` are all rows, `row` this one.
+pub(crate) fn row_fill(f: f32, widths: &[f32], row: usize) -> f32 {
+    let total: f32 = widths.iter().sum();
+    let before: f32 = widths[..row.min(widths.len())].iter().sum();
+    let width = widths.get(row).copied().unwrap_or(0.0);
+    (f.clamp(0.0, 1.0) * total - before).clamp(0.0, width)
+}
+
 // --- light trail -----------------------------------------------------------
 
 /// Trail pens, brightest first. The GDI painter and the D2D renderer share the
@@ -526,6 +552,12 @@ pub struct Fullscreen {
     last_paint: Option<Instant>,
     /// The flat backdrop for reduced motion: the Mist palette's dark end.
     mist_bg: HBRUSH,
+    /// The named theme the pens, brushes and ink currently belong to.
+    theme_key: Option<(u8, u8, u8, u8, u8, u8)>,
+    /// Base backdrop and ink of that theme.
+    bg_rgb: (u8, u8, u8),
+    ink: (u8, u8, u8),
+    accent: (u8, u8, u8),
 }
 
 impl Fullscreen {
@@ -542,7 +574,13 @@ impl Fullscreen {
                 crate::mist::BASE[2],
             )));
             let pens = (0..TRAIL_PENS)
-                .map(|step| CreatePen(PS_SOLID, TRAIL_WIDTH as i32, shade(trail_pen_alpha(step))))
+                .map(|step| {
+                    CreatePen(
+                        PS_SOLID,
+                        TRAIL_WIDTH as i32,
+                        shade_of(trail_pen_alpha(step), INK, BG),
+                    )
+                })
                 .collect();
             Self {
                 dc,
@@ -563,6 +601,10 @@ impl Fullscreen {
                 drift: 0.0,
                 last_paint: None,
                 mist_bg,
+                theme_key: None,
+                bg_rgb: BG,
+                ink: INK,
+                accent: (0xa7, 0x8a, 0xcb),
             }
         }
     }
@@ -582,6 +624,54 @@ impl Fullscreen {
             self.bitmap = bitmap;
         }
         self.size = (w, h);
+    }
+
+    /// Adopt a named theme: its backdrop, ink and accent. GDI objects are
+    /// recreated only when the theme actually changes, and the pens carry the
+    /// theme's ink so the trail matches the text.
+    fn apply_theme(&mut self, theme: &NamedTheme) {
+        let base = theme.base();
+        let key = (
+            base[0],
+            base[1],
+            base[2],
+            theme.text[0],
+            theme.text[1],
+            theme.text[2],
+        );
+        if self.theme_key == Some(key) {
+            return;
+        }
+        self.theme_key = Some(key);
+        self.bg_rgb = rgb(base);
+        self.ink = rgb(theme.text);
+        self.accent = rgb(theme.accent);
+        let (ink, bg) = (rgb(theme.trail()), self.bg_rgb);
+        unsafe {
+            let brush = CreateSolidBrush(solid(bg));
+            DeleteObject(self.bg);
+            self.bg = brush;
+            let mist = CreateSolidBrush(solid(bg));
+            DeleteObject(self.mist_bg);
+            self.mist_bg = mist;
+            for pen in &self.pens {
+                DeleteObject(*pen);
+            }
+            self.pens = (0..TRAIL_PENS)
+                .map(|step| {
+                    CreatePen(
+                        PS_SOLID,
+                        TRAIL_WIDTH as i32,
+                        shade_of(trail_pen_alpha(step), ink, bg),
+                    )
+                })
+                .collect();
+        }
+    }
+
+    /// The theme's ink at `alpha`, over its backdrop.
+    fn shade(&self, alpha: f32) -> COLORREF {
+        shade_of(alpha, self.ink, self.bg_rgb)
     }
 
     fn font(&mut self, px: i32, weight: i32) -> HFONT {
@@ -657,6 +747,11 @@ impl Fullscreen {
     /// whole unit fits the 0.72 safe width, with no horizontal-only
     /// compression, so glyphs keep their aspect ratio. A multi-word line may
     /// wrap to two centered lines once even the floor cannot fit it.
+    ///
+    /// `fill` is line timing's karaoke fraction for the active line: the unit
+    /// is drawn as one layout, the sung prefix in the theme accent. It is
+    /// `None` for every other unit and for word/forced timing, whose units are
+    /// already whole words.
     #[allow(clippy::too_many_arguments)]
     fn draw_unit(
         &mut self,
@@ -669,6 +764,7 @@ impl Fullscreen {
         screen_w: i32,
         screen_h: i32,
         alpha: f32,
+        fill: Option<f32>,
     ) {
         let (px, py) = track.point(index);
         let sx = cx + (px - cam.x);
@@ -700,10 +796,90 @@ impl Fullscreen {
                 // The two line centres sit half a line above and below the
                 // unit centre, so the block stays centered on the plane point.
                 let half = size as f32 * 0.5;
-                self.draw(&first, sx, sy - half, size as f32, 700, shade(alpha), true);
-                self.draw(&second, sx, sy + half, size as f32, 700, shade(alpha), true);
+                let w1 = self.measure(&first, size as i32, 700).0 as f32;
+                let w2 = self.measure(&second, size as i32, 700).0 as f32;
+                match fill {
+                    Some(f) => {
+                        let widths = [w1, w2];
+                        self.draw_filled(&first, sx, sy - half, size as f32, f, &widths, 0, alpha);
+                        self.draw_filled(&second, sx, sy + half, size as f32, f, &widths, 1, alpha);
+                    }
+                    None => {
+                        self.draw(
+                            &first,
+                            sx,
+                            sy - half,
+                            size as f32,
+                            700,
+                            self.shade(alpha),
+                            true,
+                        );
+                        self.draw(
+                            &second,
+                            sx,
+                            sy + half,
+                            size as f32,
+                            700,
+                            self.shade(alpha),
+                            true,
+                        );
+                    }
+                }
             }
-            None => self.draw(text, sx, sy, size as f32, 700, shade(alpha), true),
+            None => match fill {
+                Some(f) => {
+                    let width = self.measure(text, size as i32, 700).0 as f32;
+                    self.draw_filled(text, sx, sy, size as f32, f, &[width], 0, alpha)
+                }
+                None => self.draw(text, sx, sy, size as f32, 700, self.shade(alpha), true),
+            },
+        }
+    }
+
+    /// One row of a karaoke-filled unit: the row is drawn dim, then its sung
+    /// prefix is clipped and drawn in the accent. `widths` are all rows of the
+    /// unit, so the fill sweeps them in reading order, and `row` is this one.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_filled(
+        &mut self,
+        text: &str,
+        x: f32,
+        y: f32,
+        px: f32,
+        f: f32,
+        widths: &[f32],
+        row: usize,
+        alpha: f32,
+    ) {
+        // Unsung first: the whole row, dim.
+        self.draw(
+            text,
+            x,
+            y,
+            px,
+            700,
+            shade_of(alpha * UNSUNG, self.ink, self.bg_rgb),
+            true,
+        );
+        let filled = row_fill(f, widths, row);
+        if filled <= 0.0 {
+            return;
+        }
+        let (tw, _) = self.measure(text, px.round() as i32, 700);
+        let left = x - tw as f32 * 0.5;
+        let cut = left + filled;
+        let accent = blended(self.accent, alpha, self.bg_rgb);
+        unsafe {
+            let saved = SaveDC(self.dc);
+            IntersectClipRect(
+                self.dc,
+                left.floor() as i32,
+                0,
+                cut.ceil() as i32,
+                self.size.1,
+            );
+            self.draw(text, x, y, px, 700, accent, true);
+            RestoreDC(self.dc, saved);
         }
     }
 
@@ -758,6 +934,69 @@ impl Fullscreen {
         out
     }
 
+    /// Which control-bar button is under this point, laid out exactly as the
+    /// painter lays it out. `w`/`h` are the surface size: the caller knows the
+    /// screen even before the first frame.
+    pub fn control_hit(
+        &mut self,
+        w: i32,
+        h: i32,
+        x: f32,
+        y: f32,
+        theme_name: &str,
+        timing: Option<&str>,
+    ) -> Option<controls::Action> {
+        let labels = controls::labels(theme_name, timing);
+        let refs: Vec<(controls::Action, &str)> =
+            labels.iter().map(|(a, s)| (*a, s.as_str())).collect();
+        let mut measure = |s: &str, px: i32| self.measure(s, px, 600).0 as f32;
+        let buttons = controls::layout(w, h, &refs, &mut measure);
+        controls::hit(&buttons, x, y)
+    }
+
+    /// The control bar: a row of pills, drawn only while it is up. Its brushes
+    /// and pen are created and deleted inside this draw, and its fonts are
+    /// dropped with the session (`release`).
+    fn draw_controls(&mut self, theme: &NamedTheme, timing: Option<&str>) {
+        let (w, h) = self.size;
+        let labels = controls::labels(theme.name, timing);
+        let refs: Vec<(controls::Action, &str)> =
+            labels.iter().map(|(a, s)| (*a, s.as_str())).collect();
+        let mut measure = |s: &str, px: i32| self.measure(s, px, 600).0 as f32;
+        let buttons = controls::layout(w, h, &refs, &mut measure);
+        let px = controls::font_px(h) as f32;
+        for ((_, text), (_, rect)) in labels.iter().zip(buttons) {
+            unsafe {
+                let brush = CreateSolidBrush(solid(rgb(theme.hud_bg)));
+                let pen = CreatePen(PS_SOLID, 1, solid(rgb(theme.hud_border)));
+                let prev_brush = SelectObject(self.dc, brush);
+                let prev_pen = SelectObject(self.dc, pen);
+                RoundRect(
+                    self.dc,
+                    rect.x.round() as i32,
+                    rect.y.round() as i32,
+                    rect.right().round() as i32,
+                    rect.bottom().round() as i32,
+                    rect.h.round() as i32,
+                    rect.h.round() as i32,
+                );
+                SelectObject(self.dc, prev_brush);
+                SelectObject(self.dc, prev_pen);
+                DeleteObject(brush);
+                DeleteObject(pen);
+            }
+            self.draw(
+                text,
+                rect.mid_x(),
+                rect.mid_y(),
+                px,
+                600,
+                solid(rgb(theme.hud_text)),
+                true,
+            );
+        }
+    }
+
     /// Free the back buffer. Called when fullscreen closes: the surface is
     /// transient, and an 8 MB DIB parked for the rest of the process would be a
     /// footprint regression for a feature that is not even on screen.
@@ -773,6 +1012,17 @@ impl Fullscreen {
         self.ripple_amp = 0.0;
         self.drift = 0.0;
         self.last_paint = None;
+        // Fonts belong to the session too: the bar's labels create them while
+        // it is open, and Esc gives every GDI handle back.
+        unsafe {
+            SelectObject(self.dc, GetStockObject(DEFAULT_GUI_FONT));
+            for slot in self.fonts.drain(..) {
+                if !slot.handle.is_null() {
+                    DeleteObject(slot.handle);
+                }
+            }
+        }
+        self.font = None;
         if !self.bitmap.is_null() {
             unsafe {
                 SelectObject(self.dc, self.prev);
@@ -790,18 +1040,23 @@ impl Fullscreen {
 
     /// Paint one frame. The returned phase is what the trace reports; the
     /// in-flight flag keeps the frame timer fast until the motion settles.
+    /// `mode` is the resolved timing plane, `theme` the named look, and
+    /// `bar_visible` whether the controls bar is up.
     #[allow(clippy::too_many_arguments)]
     pub fn paint(
         &mut self,
         hwnd: HWND,
         lyrics: Option<&Lyrics>,
         lyrics_key: u64,
+        mode: RenderMode,
+        theme: &NamedTheme,
         at_ms: u64,
         is_playing: bool,
         held_at_end: bool,
         reduced: bool,
         title: &str,
         hud: Option<(&str, f32)>,
+        bar_visible: bool,
     ) -> Painted {
         let now = Instant::now();
         let dt = crate::mist::paint_dt(self.last_paint, now);
@@ -815,6 +1070,7 @@ impl Fullscreen {
             return Painted::idle();
         }
         self.ensure(w, h);
+        self.apply_theme(theme);
 
         let full = RECT {
             left: 0,
@@ -841,7 +1097,7 @@ impl Fullscreen {
                 // The cache is moved out so the measurer can borrow `self`
                 // (fonts, DC) while the plane is built; then it goes back.
                 let mut cache = std::mem::take(&mut self.track);
-                cache.ensure(lyrics_key, lyrics, (w, h), &mut |text| {
+                cache.ensure(lyrics_key, mode, lyrics, (w, h), &mut |text| {
                     self.unit_width(text, w, h)
                 });
                 self.track = cache;
@@ -885,8 +1141,14 @@ impl Fullscreen {
                     // At most four units, faintest first, so the centre is
                     // painted last.
                     let window = track.visible_words(at_ms, phase, cam.settled);
+                    let centre = phase.index();
                     for &(index, alpha) in draw_order(window.items())[..window.len()].iter() {
-                        self.draw_unit(&track, lyrics, index, cam, cx, cy, w, h, alpha);
+                        // Line timing sweeps the active line as one continuous
+                        // fill; every other unit, and both word/forced timing,
+                        // is a whole-word draw.
+                        let fill = (mode == RenderMode::Line && Some(index) == centre)
+                            .then(|| track.unit_fill(index, at_ms));
+                        self.draw_unit(&track, lyrics, index, cam, cx, cy, w, h, alpha, fill);
                     }
                     self.track.track = track;
                 }
@@ -897,14 +1159,14 @@ impl Fullscreen {
 
         if let Some(message) = message {
             let px = (h as f32 / 24.0).clamp(18.0, 40.0);
-            self.draw(message, cx, cy, px, 400, shade(0.45), true);
+            self.draw(message, cx, cy, px, 400, self.shade(0.45), true);
         }
 
         // No chrome on the window; name the track and the way out.
         let chrome = (h / 60).clamp(12, 36) as f32;
         let y = h as f32 - 30.0;
         let title = self.fit(title, chrome as i32, w as f32 - 220.0);
-        self.draw(&title, 32.0, y, chrome, 400, shade(0.32), false);
+        self.draw(&title, 32.0, y, chrome, 400, self.shade(0.32), false);
         let (tw, _) = self.measure("Esc  close", chrome as i32, 400);
         self.draw(
             "Esc  close",
@@ -912,13 +1174,19 @@ impl Fullscreen {
             y,
             chrome,
             400,
-            shade(0.32),
+            self.shade(0.32),
             false,
         );
 
-        // The offset pill: bottom-centre, above the track line. Its alpha is
-        // already faded by the caller (or pinned under reduced motion), and
-        // GDI gets that alpha by blending towards the background.
+        // The offset pill: bottom-centre, above the track line and above the
+        // control bar when that is up. Its alpha is already faded by the
+        // caller (or pinned under reduced motion), and GDI gets that alpha by
+        // blending towards the background.
+        let lift = if bar_visible {
+            controls::bar_height(h) + 10.0
+        } else {
+            0.0
+        };
         if let Some((text, alpha)) = hud {
             if alpha > 0.01 {
                 let px = (h / 50).clamp(14, 40);
@@ -929,9 +1197,10 @@ impl Fullscreen {
                 let pw = tw + pad_x * 2;
                 let ph = th + pad_y * 2;
                 let x = (w - pw) / 2;
-                let top = h - 30 - chrome as i32 - 26 - ph;
+                let top = h - 30 - chrome as i32 - 26 - ph - lift as i32;
                 unsafe {
-                    let brush = CreateSolidBrush(blended((0x12, 0x12, 0x18), alpha * 0.85));
+                    let brush =
+                        CreateSolidBrush(blended((0x12, 0x12, 0x18), alpha * 0.85, self.bg_rgb));
                     let pen = GetStockObject(NULL_PEN);
                     let prev_brush = SelectObject(self.dc, brush);
                     let prev_pen = SelectObject(self.dc, pen);
@@ -946,10 +1215,16 @@ impl Fullscreen {
                     top as f32 + ph as f32 * 0.5,
                     px as f32,
                     weight,
-                    blended(INK, alpha),
+                    blended(self.ink, alpha, self.bg_rgb),
                     true,
                 );
             }
+        }
+
+        // The control bar: only while it is up, and every GDI object it needs
+        // is created and deleted inside this draw.
+        if bar_visible {
+            self.draw_controls(theme, mode.timing_label());
         }
 
         unsafe {
@@ -1059,22 +1334,48 @@ mod tests {
         let mut cache = TrackCache::default();
         let a = doc("[00:01.00]one two\n[00:03.00]three\n");
         let mut measure = |t: &str| t.chars().count() as f32 * 90.0;
-        cache.ensure(7, &a, (1920, 1080), &mut measure);
+        cache.ensure(7, RenderMode::Forced, &a, (1920, 1080), &mut measure);
         assert_eq!(cache.builds, 1);
         // LineSync synthesizes words by default: "one", "two", "three".
         assert_eq!(cache.track.len(), 3);
         assert!(!cache.track.is_word_timed());
         assert!(cache.track.is_synthesized());
-        cache.ensure(7, &a, (1920, 1080), &mut measure);
+        cache.ensure(7, RenderMode::Forced, &a, (1920, 1080), &mut measure);
         assert_eq!(cache.builds, 1, "the same key must hit the cache");
         // Widths are surface-dependent: the same document on a new size is a
         // new plane.
-        cache.ensure(7, &a, (3840, 2160), &mut measure);
+        cache.ensure(7, RenderMode::Forced, &a, (3840, 2160), &mut measure);
         assert_eq!(cache.builds, 2, "a resize rebuilds the plane");
+        // The timing mode is part of the identity: line timing is other units.
+        cache.ensure(7, RenderMode::Line, &a, (1920, 1080), &mut measure);
+        assert_eq!(cache.builds, 3, "a timing change rebuilds the plane");
+        assert_eq!(cache.track.len(), 2, "one unit per line");
+        assert!(cache.track.is_line_units());
         let b = doc("[00:05.00]other\n");
-        cache.ensure(8, &b, (1920, 1080), &mut measure);
-        assert_eq!(cache.builds, 3, "a new key is a new document");
+        cache.ensure(8, RenderMode::Line, &b, (1920, 1080), &mut measure);
+        assert_eq!(cache.builds, 4, "a new key is a new document");
         assert_eq!(cache.track.len(), 1);
+    }
+
+    /// The fill sweeps a wrapped unit's rows in reading order, never past a
+    /// row's own width.
+    #[test]
+    fn a_wrapped_fill_crosses_rows_in_order() {
+        let widths = [100.0, 50.0];
+        assert_eq!(row_fill(0.0, &widths, 0), 0.0);
+        assert_eq!(row_fill(0.0, &widths, 1), 0.0);
+        // Half of 150 px ends halfway through the first row.
+        assert_eq!(row_fill(0.5, &widths, 0), 75.0);
+        assert_eq!(row_fill(0.5, &widths, 1), 0.0);
+        // Two thirds exactly finishes row 0.
+        assert_eq!(row_fill(100.0 / 150.0, &widths, 0), 100.0);
+        assert_eq!(row_fill(100.0 / 150.0, &widths, 1), 0.0);
+        // Past it, the second row continues.
+        assert_eq!(row_fill(0.9, &widths, 0), 100.0);
+        assert!((row_fill(0.9, &widths, 1) - 35.0).abs() < 1e-4);
+        assert_eq!(row_fill(1.0, &widths, 1), 50.0);
+        // Out of range clamps rather than indexing.
+        assert_eq!(row_fill(1.0, &widths, 9), 0.0);
     }
 
     #[test]
@@ -1082,7 +1383,7 @@ mod tests {
         let mut cache = TrackCache::default();
         let l = doc("[00:01.00]we let the evening say the rest\n");
         let mut measure = |t: &str| t.chars().count() as f32 * 90.0;
-        cache.ensure(42, &l, (1920, 1080), &mut measure);
+        cache.ensure(42, RenderMode::Forced, &l, (1920, 1080), &mut measure);
         assert!(!cache.track.is_word_timed());
         assert!(cache.track.is_synthesized());
         let sel = cache.track.active(1_000).unwrap().index;
