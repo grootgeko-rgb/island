@@ -15,9 +15,13 @@
 //! uncontended except on the frame that reloads it.
 //!
 //! The background is the liquid displacement shader of 3.4, compiled at
-//! runtime and drawn as a fullscreen triangle before the D2D lyric pass.
+//! runtime and drawn as a fullscreen triangle every frame. Since 3.4b the
+//! D2D lyric pass is its own offscreen layer, cached on the text state and
+//! composited over the backdrop by a second fullscreen triangle: the backdrop
+//! animates every vsync, the text does not, so only the backdrop is redrawn
+//! per frame.
 
-use std::ffi::c_void;
+use std::ffi::{c_void, CStr};
 use std::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -30,11 +34,11 @@ use island_core::motion::{self, MotionPhase};
 use windows::core::{Interface, BOOL, PCSTR, PCWSTR};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_OPEN,
-    D2D1_PIXEL_FORMAT,
+    D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_HOLLOW,
+    D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1Image,
+    D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1Image,
     ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
     D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
     D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
@@ -47,11 +51,14 @@ use windows::Win32::Graphics::Direct3D::{
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11BlendState, ID3D11Buffer, ID3D11ClassLinkage, ID3D11DepthStencilView,
     ID3D11Device, ID3D11DeviceContext, ID3D11InputLayout, ID3D11PixelShader, ID3D11RasterizerState,
-    ID3D11RenderTargetView, ID3D11Texture2D, ID3D11VertexShader, D3D11_BIND_CONSTANT_BUFFER,
-    D3D11_BLEND_DESC, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BLEND_ZERO, D3D11_BUFFER_DESC,
-    D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-    D3D11_CULL_NONE, D3D11_FILL_SOLID, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_WRITE_DISCARD,
-    D3D11_RASTERIZER_DESC, D3D11_RENDER_TARGET_BLEND_DESC, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
+    ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D,
+    ID3D11VertexShader, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE,
+    D3D11_BLEND_OP_ADD, D3D11_BLEND_ZERO, D3D11_BUFFER_DESC, D3D11_COLOR_WRITE_ENABLE_ALL,
+    D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_CULL_NONE, D3D11_FILL_SOLID, D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_MAPPED_SUBRESOURCE,
+    D3D11_MAP_WRITE_DISCARD, D3D11_RASTERIZER_DESC, D3D11_RENDER_TARGET_BLEND_DESC,
+    D3D11_SAMPLER_DESC, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP,
     D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT,
 };
 use windows::Win32::Graphics::DirectWrite::{
@@ -499,22 +506,25 @@ struct Presenter {
     brush: ID2D1SolidColorBrush,
     ink: D2D1_COLOR_F,
     bitmap_props: D2D1_BITMAP_PROPERTIES1,
+    /// Target properties of the text layer: premultiplied alpha, drawable.
+    layer_props: D2D1_BITMAP_PROPERTIES1,
     size: (u32, u32),
     bg: D2D1_COLOR_F,
     /// Ladder rung and wrap per track unit, valid for `fit_gen`/`fit_size`.
     fits: Vec<Option<UnitFit>>,
     fit_gen: u64,
     fit_size: (u32, u32),
-    /// The last drawn frame, kept in a plain texture: an unchanged frame is a
-    /// `CopyResource` instead of another D2D pass.
-    last: Option<ID3D11Texture2D>,
-    last_size: (u32, u32),
-    /// Inputs of the frame in `last`; equal means it can be reused.
-    scene: Option<SceneKey>,
-    /// When `last` was drawn, for the redraw cap.
+    /// The offscreen text/trail layer. D2D paints it only when the text state
+    /// changes; the composite pass lays it over the backdrop every frame.
+    layer: Option<TextLayer>,
+    /// Inputs of the layer's content; equal means it can be reused.
+    scene: Option<TextKey>,
+    /// When the layer was last painted, for the redraw cap.
     last_draw: Option<Instant>,
     /// The liquid background pipeline, compiled when the session starts.
     liquid: Liquid,
+    /// The text-layer composite pipeline, compiled when the session starts.
+    composite: Composite,
     /// Wall-clock ms of the last onset the render thread saw, and its peak.
     /// The onset arrives in a snapshot (polled at 500 ms); the phase advances
     /// from here by wall time, exactly as the position does.
@@ -522,15 +532,28 @@ struct Presenter {
     ripple_amp: f32,
 }
 
-/// Everything that changes the drawn picture in 3.3b. The clock and the karaoke
+/// The offscreen text/trail layer: a premultiplied BGRA render target that D2D
+/// paints and the composite pass samples.
+struct TextLayer {
+    srv: ID3D11ShaderResourceView,
+    bitmap: ID2D1Bitmap1,
+    size: (u32, u32),
+}
+
+/// Everything that changes the drawn text picture. The clock and the karaoke
 /// fill are deliberately absent: neither reaches the pixels here.
+///
+/// The backdrop's inputs (drift, ripple phase, bass) are deliberately absent
+/// too: the liquid pass draws them every frame, and only this key decides
+/// whether the text layer is repainted. Re-adding one would put the per-frame
+/// D2D redraw back (3.4's CPU regression).
 ///
 /// The continuous inputs are quantized before they enter the key (see
 /// [`q_phase`] and [`q_cam`]): the cache only has to distinguish pictures the
 /// eye can tell apart, and live playback moves the camera a few pixels per
 /// vsync.
-#[derive(PartialEq)]
-struct SceneKey {
+#[derive(PartialEq, Debug)]
+struct TextKey {
     doc_gen: u64,
     size: (u32, u32),
     phase: MotionPhase,
@@ -540,15 +563,8 @@ struct SceneKey {
     message: Option<&'static str>,
     /// Whether the light trail is drawn. It is gated on the exact camera
     /// settle, not the quantized one, so it must be part of the key: otherwise
-    /// a frame drawn with the trail could be reused after it should be gone.
+    /// a layer painted with the trail could be reused after it should be gone.
     trail: bool,
-    /// The liquid backdrop's time and beat inputs. Without them the ripple
-    /// freezes on any frame whose other inputs are unchanged; `drift` moves
-    /// every frame, so in practice the cache misses every frame and the
-    /// 13 ms redraw cap is what keeps a 144 Hz display at ~72 Hz.
-    drift: f32,
-    ripple_phase: f32,
-    bass_energy: f32,
 }
 
 /// Opacity steps for the scene-cache key: 1/32 is far below the ~1 % an eye
@@ -643,6 +659,7 @@ impl Presenter {
         // A shader that does not compile is a hard init error: the caller
         // falls back to the GDI painter, never to a blank background.
         let liquid = Liquid::new(&device)?;
+        let composite = Composite::new(&device)?;
         let base = crate::mist::BASE;
         let bg = D2D1_COLOR_F {
             r: base[0] as f32 / 255.0,
@@ -668,6 +685,17 @@ impl Presenter {
             bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
             ..Default::default()
         };
+        // The text layer keeps its alpha: the backdrop shows through it.
+        let layer_props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+            ..Default::default()
+        };
         Ok(Self {
             hwnd,
             swap,
@@ -679,16 +707,17 @@ impl Presenter {
             brush,
             ink,
             bitmap_props,
+            layer_props,
             size,
             bg,
             fits: Vec::new(),
             fit_gen: u64::MAX,
             fit_size: (0, 0),
-            last: None,
-            last_size: (0, 0),
+            layer: None,
             scene: None,
             last_draw: None,
             liquid,
+            composite,
             ripple_start_ms: None,
             ripple_amp: 0.0,
         })
@@ -780,9 +809,9 @@ impl Presenter {
         unsafe { self.swap.GetBuffer(0) }.map_err(|err| format!("GetBuffer: {err}"))
     }
 
-    /// The D3D half of a frame: the liquid shader into the swapchain buffer.
-    /// The pass unbinds the render target and flushes before returning, so
-    /// the D2D pass that follows composites over it in order.
+    /// The background half of a frame: the liquid shader into the swapchain
+    /// buffer, every frame. The pass unbinds the render target and flushes, so
+    /// the composite that follows is ordered after it.
     fn draw_liquid(&mut self, buffer: &ID3D11Texture2D, frame: LiquidFrame) -> Result<(), String> {
         let aspect = self.size.0 as f32 / self.size.1.max(1) as f32;
         // This renderer never runs under reduced motion (want_d3d is false
@@ -799,13 +828,64 @@ impl Presenter {
             .draw(&self.device, &self.context, buffer, params, self.size)
     }
 
-    /// Draw the scene into `buffer`: the D3D liquid background first, then the
-    /// D2D trail and text over it. Only this path pays for `BeginDraw`/
-    /// `EndDraw` and text shaping.
+    /// Create the offscreen text layer, or recreate it after a resize. A fresh
+    /// layer has no content, so the text key and the redraw clock are dropped
+    /// with it: the next frame must paint, not composite an empty layer.
+    fn ensure_layer(&mut self) -> Result<(), String> {
+        if self.layer.as_ref().is_some_and(|l| l.size == self.size) {
+            return Ok(());
+        }
+        self.layer = None;
+        self.scene = None;
+        self.last_draw = None;
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: self.size.0,
+            Height: self.size.1,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut texture: Option<ID3D11Texture2D> = None;
+        unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut texture)) }
+            .map_err(|err| format!("CreateTexture2D(text layer): {err}"))?;
+        let texture = texture.ok_or("CreateTexture2D(text layer): none")?;
+        let mut srv: Option<ID3D11ShaderResourceView> = None;
+        unsafe {
+            self.device
+                .CreateShaderResourceView(&texture, None, Some(&mut srv))
+        }
+        .map_err(|err| format!("CreateShaderResourceView(text layer): {err}"))?;
+        let srv = srv.ok_or("CreateShaderResourceView(text layer): none")?;
+        let surface: IDXGISurface = texture
+            .cast()
+            .map_err(|err| format!("IDXGISurface(text layer): {err}"))?;
+        let bitmap = unsafe {
+            self.d2d
+                .CreateBitmapFromDxgiSurface(&surface, Some(&self.layer_props))
+        }
+        .map_err(|err| format!("CreateBitmapFromDxgiSurface(text layer): {err}"))?;
+        self.layer = Some(TextLayer {
+            srv,
+            bitmap,
+            size: self.size,
+        });
+        Ok(())
+    }
+
+    /// Paint the trail and text into the layer. Only this path pays for D2D's
+    /// `BeginDraw`/`EndDraw` and text shaping, and only when the text state
+    /// changed: the backdrop is not an input here.
     #[allow(clippy::too_many_arguments)]
-    fn draw_scene(
+    fn draw_text_layer(
         &mut self,
-        buffer: &ID3D11Texture2D,
         doc: &DocCache,
         phase: MotionPhase,
         cam: motion::Camera,
@@ -815,21 +895,19 @@ impl Presenter {
         cy: f32,
         w: i32,
         h: i32,
-        liquid: LiquidFrame,
     ) -> Result<(), String> {
-        self.draw_liquid(buffer, liquid)?;
-        let surface: IDXGISurface = buffer
-            .cast()
-            .map_err(|err| format!("IDXGISurface: {err}"))?;
-        let bitmap = unsafe {
-            self.d2d
-                .CreateBitmapFromDxgiSurface(&surface, Some(&self.bitmap_props))
-        }
-        .map_err(|err| format!("CreateBitmapFromDxgiSurface: {err}"))?;
+        let bitmap = self.layer.as_ref().ok_or("no text layer")?.bitmap.clone();
+        // Transparent, not the Mist base: the layer carries ink and coverage,
+        // and the composite puts it over whatever the backdrop drew.
+        let clear = D2D1_COLOR_F {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.0,
+        };
         unsafe { self.d2d.SetTarget(&bitmap) };
         unsafe { self.d2d.BeginDraw() };
-        // No Clear here: BeginDraw does not clear the target, and the D3D pass
-        // already owns every pixel. Clearing would wipe the liquid backdrop.
+        unsafe { self.d2d.Clear(Some(&clear)) };
 
         // The trail is the camera's move, under the arriving word: same
         // Active/FadingOut gate as 2.1. Reduced motion never reaches this
@@ -872,39 +950,16 @@ impl Presenter {
 
         let end = unsafe { self.d2d.EndDraw(None, None) };
         unsafe { self.d2d.SetTarget(None::<&ID2D1Image>) };
-        drop(bitmap);
-        end.map_err(|err| format!("EndDraw: {err}"))
+        end.map_err(|err| format!("EndDraw(text layer): {err}"))
     }
 
-    /// Keep a copy of the frame just drawn, so unchanged frames can restore it
-    /// instead of re-running D2D (whose `EndDraw` flush is the expensive part).
-    fn capture(&mut self, buffer: &ID3D11Texture2D) -> Result<(), String> {
-        let mut desc = D3D11_TEXTURE2D_DESC::default();
-        unsafe { buffer.GetDesc(&mut desc) };
-        if self.last.is_none() || self.last_size != (desc.Width, desc.Height) {
-            desc.Usage = D3D11_USAGE_DEFAULT;
-            desc.BindFlags = 0;
-            desc.CPUAccessFlags = 0;
-            desc.MiscFlags = 0;
-            let mut texture: Option<ID3D11Texture2D> = None;
-            unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut texture)) }
-                .map_err(|err| format!("CreateTexture2D: {err}"))?;
-            self.last = texture;
-            self.last_size = (desc.Width, desc.Height);
-        }
-        if let Some(last) = &self.last {
-            unsafe { self.context.CopyResource(last, buffer) };
-        }
-        Ok(())
-    }
-
-    /// Put the last drawn frame back on the back buffer. A flip-discard
-    /// swapchain hands out a different buffer each Present, so an unchanged
-    /// frame still has to be written somewhere before it is presented.
-    fn restore(&self, buffer: &ID3D11Texture2D) -> Result<(), String> {
-        let last = self.last.as_ref().ok_or("no cached frame")?;
-        unsafe { self.context.CopyResource(buffer, last) };
-        Ok(())
+    /// Lay the cached text layer over the backdrop already in `buffer`.
+    fn composite_layer(&self, buffer: &ID3D11Texture2D) -> Result<(), String> {
+        let Some(layer) = &self.layer else {
+            return Ok(());
+        };
+        self.composite
+            .draw(&self.device, &self.context, buffer, &layer.srv, self.size)
     }
 
     /// The no-snapshot frame: just the clear colour, never a fabricated lyric.
@@ -976,10 +1031,11 @@ impl Presenter {
             message = Some(NO_LYRICS);
         }
 
-        // A frame only changes when its drawn inputs do, quantized to what the
-        // eye can resolve: the document, the surface, the phase, the camera and
-        // the text window (which carries the per-unit alphas). The clock and the
-        // karaoke fill are not drawn in 3.3b, so they do not invalidate it.
+        // The text layer only changes when its drawn inputs do, quantized to
+        // what the eye can resolve: the document, the surface, the phase, the
+        // camera and the text window (which carries the per-unit alphas). The
+        // clock and the karaoke fill are not drawn, so they do not invalidate
+        // it, and neither does the backdrop: that is drawn every frame.
         let mut items = [(0usize, 0.0f32); motion::VisibleWindow::MAX];
         for (slot, &(index, alpha)) in items.iter_mut().zip(window.items()) {
             *slot = (index, q_alpha(alpha, SCENE_ALPHA_STEPS));
@@ -989,9 +1045,19 @@ impl Presenter {
             MotionPhase::Active { .. } | MotionPhase::FadingOut { .. }
         ) && cam.settled < 1.0
             && phase.index().is_some_and(|index| index > 0);
+        let key = TextKey {
+            doc_gen: doc.doc_gen,
+            size: self.size,
+            phase: q_phase(phase),
+            cam: q_cam(cam),
+            items,
+            len: window.len(),
+            message,
+            trail,
+        };
         // The backdrop's inputs, advanced on the render thread's own clock:
         // drift on wall time (never the playback clock), the ripple from the
-        // last onset the snapshot carried, and the published bass energy.
+        // last onset the snapshot carried.
         let drift = drift_at(t);
         if snap.beat_seq != *last_beat {
             *last_beat = snap.beat_seq;
@@ -1003,53 +1069,36 @@ impl Presenter {
             // A finished ripple is exactly zero, not a tiny tail forever.
             self.ripple_amp = 0.0;
         }
-        let bass_energy = if snap.bass_energy.is_finite() {
-            snap.bass_energy.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let key = SceneKey {
-            doc_gen: doc.doc_gen,
-            size: self.size,
-            phase: q_phase(phase),
-            cam: q_cam(cam),
-            items,
-            len: window.len(),
-            message,
-            trail,
-            drift,
-            ripple_phase,
-            bass_energy,
-        };
+        self.ensure_layer()?;
         let buffer = self.back_buffer()?;
-        let cached = self.scene.as_ref() == Some(&key) && self.last.is_some();
-        // The redraw cap: the liquid backdrop moves every frame (drift is
-        // wall time), so in this path something is always animating and the
-        // 3.3c cap applies to every frame. It bounds redraws at ~72 Hz on a
-        // 144 Hz display and never triggers at 60 Hz. A capped frame restores
-        // the previous drawing; the next one redraws with the exact position,
-        // so the trajectory never changes.
+        // The backdrop is never cached: the shader's time moves every frame,
+        // and a cached backdrop would freeze the drift and the ripple.
+        self.draw_liquid(
+            &buffer,
+            LiquidFrame {
+                palette: palette_or_mist(snap.palette),
+                drift,
+                ripple_phase,
+                bass_amp: self.ripple_amp,
+            },
+        )?;
+        let cached = self.scene.as_ref() == Some(&key) && self.layer.is_some();
+        // The redraw cap bounds how often the text layer is repainted while it
+        // keeps changing (a reveal, a fade, camera travel). A capped frame
+        // composites the previous layer; the next one paints the exact state,
+        // so the trajectory never changes. At 144 Hz it halves the D2D cost;
+        // at 60 Hz it never triggers.
         let capped = !cached
             && self
                 .last_draw
                 .is_some_and(|drawn| drawn.elapsed() < ANIM_REDRAW_GAP);
         let hit = cached || capped;
-        if hit {
-            self.restore(&buffer)?;
-        } else {
-            let liquid = LiquidFrame {
-                palette: palette_or_mist(snap.palette),
-                drift,
-                ripple_phase,
-                bass_amp: self.ripple_amp,
-            };
-            self.draw_scene(
-                &buffer, doc, phase, cam, window, message, cx, cy, w, h, liquid,
-            )?;
-            self.capture(&buffer)?;
+        if !hit {
+            self.draw_text_layer(doc, phase, cam, window, message, cx, cy, w, h)?;
             self.scene = Some(key);
             self.last_draw = Some(Instant::now());
         }
+        self.composite_layer(&buffer)?;
         drop(buffer);
 
         // The lyric trace describes what was drawn, exactly like the GDI path.
@@ -1306,6 +1355,10 @@ impl Presenter {
 /// only): a compile error fails the session, and the GDI painter takes over.
 const LIQUID_HLSL: &str = include_str!("shaders/liquid.hlsl");
 
+/// The composite shader, compiled with the liquid pair: it samples the text
+/// layer over the backdrop.
+const COMPOSITE_HLSL: &str = include_str!("shaders/composite.hlsl");
+
 /// One frame of backdrop inputs, all advanced on the render thread.
 #[derive(Clone, Copy)]
 struct LiquidFrame {
@@ -1409,14 +1462,30 @@ fn blob_text(blob: &ID3DBlob) -> String {
 
 /// Compile one entry point of [`LIQUID_HLSL`] with D3DCompile.
 fn compile_stage(entry: &'static [u8], target: &'static [u8]) -> Result<ID3DBlob, String> {
-    let src = LIQUID_HLSL.as_bytes();
+    compile_source(LIQUID_HLSL.as_bytes(), c"liquid.hlsl", entry, target)
+}
+
+/// Compile one entry point of [`COMPOSITE_HLSL`] with D3DCompile.
+fn compile_composite_stage(
+    entry: &'static [u8],
+    target: &'static [u8],
+) -> Result<ID3DBlob, String> {
+    compile_source(COMPOSITE_HLSL.as_bytes(), c"composite.hlsl", entry, target)
+}
+
+fn compile_source(
+    src: &[u8],
+    file: &CStr,
+    entry: &'static [u8],
+    target: &'static [u8],
+) -> Result<ID3DBlob, String> {
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     let result = unsafe {
         D3DCompile(
             src.as_ptr() as *const c_void,
             src.len(),
-            PCSTR::from_raw(c"liquid.hlsl".as_ptr() as *const u8),
+            PCSTR::from_raw(file.as_ptr() as *const u8),
             None,
             None::<&ID3DInclude>,
             PCSTR::from_raw(entry.as_ptr()),
@@ -1436,6 +1505,39 @@ fn compile_stage(entry: &'static [u8], target: &'static [u8]) -> Result<ID3DBlob
             )
         })
         .and_then(|()| code.ok_or_else(|| "D3DCompile: no bytecode".to_string()))
+}
+
+/// The rasterizer every fullscreen triangle wants: solid fill, no culling, no
+/// depth, no scissor.
+fn fullscreen_raster(device: &ID3D11Device) -> Result<ID3D11RasterizerState, String> {
+    let desc = D3D11_RASTERIZER_DESC {
+        FillMode: D3D11_FILL_SOLID,
+        CullMode: D3D11_CULL_NONE,
+        FrontCounterClockwise: BOOL(0),
+        DepthBias: 0,
+        DepthBiasClamp: 0.0,
+        SlopeScaledDepthBias: 0.0,
+        DepthClipEnable: BOOL(1),
+        ScissorEnable: BOOL(0),
+        MultisampleEnable: BOOL(0),
+        AntialiasedLineEnable: BOOL(0),
+    };
+    let mut raster: Option<ID3D11RasterizerState> = None;
+    unsafe { device.CreateRasterizerState(&desc, Some(&mut raster)) }
+        .map_err(|err| format!("CreateRasterizerState: {err}"))?;
+    raster.ok_or_else(|| "CreateRasterizerState: none".to_string())
+}
+
+/// The viewport a fullscreen pass covers.
+fn fullscreen_viewport(size: (u32, u32)) -> D3D11_VIEWPORT {
+    D3D11_VIEWPORT {
+        TopLeftX: 0.0,
+        TopLeftY: 0.0,
+        Width: size.0 as f32,
+        Height: size.1 as f32,
+        MinDepth: 0.0,
+        MaxDepth: 1.0,
+    }
 }
 
 /// The liquid backdrop pipeline: shader pair, constant buffer and the one
@@ -1483,21 +1585,7 @@ impl Liquid {
         unsafe { device.CreateBuffer(&desc, None, Some(&mut cbuffer)) }
             .map_err(|err| format!("CreateBuffer(constant): {err}"))?;
         // One triangle covers the screen; no culling, no depth, no scissor.
-        let raster_desc = D3D11_RASTERIZER_DESC {
-            FillMode: D3D11_FILL_SOLID,
-            CullMode: D3D11_CULL_NONE,
-            FrontCounterClockwise: BOOL(0),
-            DepthBias: 0,
-            DepthBiasClamp: 0.0,
-            SlopeScaledDepthBias: 0.0,
-            DepthClipEnable: BOOL(1),
-            ScissorEnable: BOOL(0),
-            MultisampleEnable: BOOL(0),
-            AntialiasedLineEnable: BOOL(0),
-        };
-        let mut raster: Option<ID3D11RasterizerState> = None;
-        unsafe { device.CreateRasterizerState(&raster_desc, Some(&mut raster)) }
-            .map_err(|err| format!("CreateRasterizerState: {err}"))?;
+        let raster = fullscreen_raster(device)?;
         // Opaque: no blending, every channel written. The factors are the
         // identity even though blending is off: a zeroed descriptor carries
         // invalid D3D11_BLEND values and the AMD driver then drops the draw.
@@ -1523,7 +1611,7 @@ impl Liquid {
             vs: vs.ok_or("CreateVertexShader: none")?,
             ps: ps.ok_or("CreatePixelShader: none")?,
             cbuffer: cbuffer.ok_or("CreateBuffer: none")?,
-            raster: raster.ok_or("CreateRasterizerState: none")?,
+            raster,
             blend: blend.ok_or("CreateBlendState: none")?,
         })
     }
@@ -1562,14 +1650,7 @@ impl Liquid {
             context.Unmap(&self.cbuffer, 0);
 
             context.OMSetRenderTargets(Some(&[Some(rtv)]), None::<&ID3D11DepthStencilView>);
-            context.RSSetViewports(Some(&[D3D11_VIEWPORT {
-                TopLeftX: 0.0,
-                TopLeftY: 0.0,
-                Width: size.0 as f32,
-                Height: size.1 as f32,
-                MinDepth: 0.0,
-                MaxDepth: 1.0,
-            }]));
+            context.RSSetViewports(Some(&[fullscreen_viewport(size)]));
             context.RSSetState(&self.raster);
             context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             // The VS takes only SV_VertexID: there is nothing to describe.
@@ -1585,6 +1666,117 @@ impl Liquid {
             context.Draw(3, 0);
             // D2D draws on the same surface next: the RTV must not stay bound,
             // and the commands must be in order before D2D's own batch.
+            context.OMSetRenderTargets(None, None::<&ID3D11DepthStencilView>);
+            context.Flush();
+        }
+        Ok(())
+    }
+}
+
+/// The text-layer composite: one fullscreen triangle that samples the layer
+/// and blends it, premultiplied, over the liquid backdrop.
+struct Composite {
+    vs: ID3D11VertexShader,
+    ps: ID3D11PixelShader,
+    sampler: ID3D11SamplerState,
+    raster: ID3D11RasterizerState,
+    blend: ID3D11BlendState,
+}
+
+impl Composite {
+    fn new(device: &ID3D11Device) -> Result<Self, String> {
+        let vs_code = compile_composite_stage(b"VSMain\0", b"vs_5_0\0")?;
+        let ps_code = compile_composite_stage(b"PSMain\0", b"ps_5_0\0")?;
+        let mut vs: Option<ID3D11VertexShader> = None;
+        let mut ps: Option<ID3D11PixelShader> = None;
+        unsafe {
+            device.CreateVertexShader(
+                blob_bytes(&vs_code),
+                None::<&ID3D11ClassLinkage>,
+                Some(&mut vs),
+            )
+        }
+        .map_err(|err| format!("CreateVertexShader(composite): {err}"))?;
+        unsafe {
+            device.CreatePixelShader(
+                blob_bytes(&ps_code),
+                None::<&ID3D11ClassLinkage>,
+                Some(&mut ps),
+            )
+        }
+        .map_err(|err| format!("CreatePixelShader(composite): {err}"))?;
+        let sampler_desc = D3D11_SAMPLER_DESC {
+            Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+            AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+            MipLODBias: 0.0,
+            MaxAnisotropy: 1,
+            ComparisonFunc: D3D11_COMPARISON_NEVER,
+            BorderColor: [0.0; 4],
+            MinLOD: 0.0,
+            MaxLOD: f32::MAX,
+        };
+        let mut sampler: Option<ID3D11SamplerState> = None;
+        unsafe { device.CreateSamplerState(&sampler_desc, Some(&mut sampler)) }
+            .map_err(|err| format!("CreateSamplerState: {err}"))?;
+        let raster = fullscreen_raster(device)?;
+        // Premultiplied source-over: the layer carries ink already multiplied
+        // by coverage, so ONE + INV_SRC_ALPHA is the whole rule.
+        let premultiplied = D3D11_RENDER_TARGET_BLEND_DESC {
+            BlendEnable: BOOL(1),
+            SrcBlend: D3D11_BLEND_ONE,
+            DestBlend: D3D11_BLEND_INV_SRC_ALPHA,
+            BlendOp: D3D11_BLEND_OP_ADD,
+            SrcBlendAlpha: D3D11_BLEND_ONE,
+            DestBlendAlpha: D3D11_BLEND_INV_SRC_ALPHA,
+            BlendOpAlpha: D3D11_BLEND_OP_ADD,
+            RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
+        };
+        let blend_desc = D3D11_BLEND_DESC {
+            AlphaToCoverageEnable: BOOL(0),
+            IndependentBlendEnable: BOOL(0),
+            RenderTarget: [premultiplied; 8],
+        };
+        let mut blend: Option<ID3D11BlendState> = None;
+        unsafe { device.CreateBlendState(&blend_desc, Some(&mut blend)) }
+            .map_err(|err| format!("CreateBlendState(composite): {err}"))?;
+        Ok(Self {
+            vs: vs.ok_or("CreateVertexShader(composite): none")?,
+            ps: ps.ok_or("CreatePixelShader(composite): none")?,
+            sampler: sampler.ok_or("CreateSamplerState: none")?,
+            raster,
+            blend: blend.ok_or("CreateBlendState(composite): none")?,
+        })
+    }
+
+    /// Draw the layer over `buffer`, leaving the context unbound and flushed.
+    fn draw(
+        &self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        buffer: &ID3D11Texture2D,
+        layer: &ID3D11ShaderResourceView,
+        size: (u32, u32),
+    ) -> Result<(), String> {
+        let mut rtv: Option<ID3D11RenderTargetView> = None;
+        unsafe { device.CreateRenderTargetView(buffer, None, Some(&mut rtv)) }
+            .map_err(|err| format!("CreateRenderTargetView(composite): {err}"))?;
+        let rtv = rtv.ok_or("CreateRenderTargetView(composite): none")?;
+        unsafe {
+            context.OMSetRenderTargets(Some(&[Some(rtv)]), None::<&ID3D11DepthStencilView>);
+            context.RSSetViewports(Some(&[fullscreen_viewport(size)]));
+            context.RSSetState(&self.raster);
+            context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            context.IASetInputLayout(None::<&ID3D11InputLayout>);
+            context.VSSetShader(&self.vs, None);
+            context.PSSetShader(&self.ps, None);
+            context.PSSetShaderResources(0, Some(&[Some(layer.clone())]));
+            context.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+            context.OMSetBlendState(&self.blend, None, u32::MAX);
+            context.Draw(3, 0);
+            // Leave nothing bound for the next pass or Present.
+            context.PSSetShaderResources(0, Some(&[None]));
             context.OMSetRenderTargets(None, None::<&ID3D11DepthStencilView>);
             context.Flush();
         }
@@ -2021,6 +2213,125 @@ mod tests {
         assert_eq!(q_phase(MotionPhase::Idle), MotionPhase::Idle);
     }
 
+    /// The 3.4b split: the text layer is keyed on the text state alone. The
+    /// backdrop advancing (drift, ripple phase, bass) must never repaint it,
+    /// while a text change must. The exhaustive destructure is the guard:
+    /// adding a backdrop field to `TextKey` stops this test compiling.
+    #[test]
+    fn the_text_layer_key_ignores_the_backdrop() {
+        let cam = motion::Camera {
+            x: 100.0,
+            y: 50.0,
+            settled: 0.5,
+        };
+        let mut items = [(0usize, 0.0f32); motion::VisibleWindow::MAX];
+        items[0] = (3, 0.5);
+        let text = |phase| TextKey {
+            doc_gen: 7,
+            size: (1920, 1080),
+            phase,
+            cam,
+            items,
+            len: 1,
+            message: None,
+            trail: false,
+        };
+        let active = MotionPhase::Active {
+            index: 3,
+            alpha: 0.5,
+        };
+        let key = text(active);
+        let TextKey {
+            doc_gen,
+            size,
+            phase,
+            cam,
+            items,
+            len,
+            message,
+            trail,
+        } = key;
+        // Every field is text state: nothing of the backdrop is in here.
+        assert_eq!(
+            (doc_gen, size, len, message, trail),
+            (7, (1920, 1080), 1, None, false)
+        );
+        assert_eq!(phase, active);
+        assert_eq!(items[0], (3, 0.5));
+        assert_eq!(cam.x, 100.0);
+
+        // Two frames a second apart: drift advanced, a ripple mid-ring, loud
+        // bass and a new palette. The backdrop did change...
+        let still = LiquidFrame {
+            palette: [1, 2, 3, 4],
+            drift: 0.0,
+            ripple_phase: 1.0,
+            bass_amp: 0.0,
+        };
+        let moving = LiquidFrame {
+            palette: [9, 8, 7, 6],
+            drift: 2.5,
+            ripple_phase: 0.2,
+            bass_amp: 0.9,
+        };
+        assert_ne!(still.drift, moving.drift);
+        assert_ne!(still.ripple_phase, moving.ripple_phase);
+        assert_ne!(still.bass_amp, moving.bass_amp);
+        // ...but the layer's key did not: same text, same layer.
+        assert_eq!(key, text(active));
+
+        // Every text input still invalidates it.
+        assert_ne!(
+            key,
+            text(MotionPhase::Active {
+                index: 4,
+                alpha: 0.5
+            })
+        );
+        assert_ne!(
+            key,
+            TextKey {
+                cam: motion::Camera { x: 101.0, ..cam },
+                ..text(active)
+            }
+        );
+        assert_ne!(
+            key,
+            TextKey {
+                items: [(4, 0.5); motion::VisibleWindow::MAX],
+                ..text(active)
+            }
+        );
+        assert_ne!(
+            key,
+            TextKey {
+                trail: true,
+                ..text(active)
+            }
+        );
+        assert_ne!(
+            key,
+            TextKey {
+                message: Some(NO_TIMED),
+                ..text(active)
+            }
+        );
+        assert_ne!(
+            key,
+            TextKey {
+                doc_gen: 8,
+                ..text(active)
+            }
+        );
+        assert_ne!(
+            key,
+            TextKey {
+                size: (1280, 720),
+                ..text(active)
+            }
+        );
+    }
+
     /// The non-Copy handoff: the latest document is always the one loaded,
     /// and a reader on another thread sees a complete document.
     #[test]
@@ -2110,6 +2421,14 @@ mod tests {
         compile_stage(b"PSMain\0", b"ps_5_0\0").expect("pixel shader");
     }
 
+    /// The composite shader compiles against the same real compiler: a broken
+    /// one fails the session (GDI fallback), so the tests must catch it.
+    #[test]
+    fn the_composite_shader_compiles() {
+        compile_composite_stage(b"VSMain\0", b"vs_5_0\0").expect("vertex shader");
+        compile_composite_stage(b"PSMain\0", b"ps_5_0\0").expect("pixel shader");
+    }
+
     /// The whole liquid pass on a real device, read back: the shader, the
     /// constant buffer, the states and the fullscreen triangle all have to work
     /// together before a single pixel changes. Skips without a D3D11 device.
@@ -2185,6 +2504,101 @@ mod tests {
         unsafe { context.Unmap(&staging, 0) };
         assert!(lit > 0, "the liquid pass drew nothing");
         assert!(max > 20, "the liquid pass drew black (max {max})");
+    }
+
+    /// The composite pass on a real device, read back: a premultiplied
+    /// half-transparent red layer over opaque blue has to land exactly on the
+    /// source-over result, which exercises the sampler, the SRV and the blend
+    /// state together. Skips without a D3D11 device.
+    #[test]
+    fn the_composite_blends_the_text_layer_over_the_backdrop() {
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_USAGE_STAGING,
+        };
+        let Ok((device, context)) = create_device() else {
+            eprintln!("skipping: no D3D11 hardware device");
+            return;
+        };
+        let composite = Composite::new(&device).expect("pipeline");
+        let size = (64u32, 36u32);
+        let make = |bind: u32| {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: size.0,
+                Height: size.1,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: bind,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut texture: Option<ID3D11Texture2D> = None;
+            unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture)) }.expect("texture");
+            texture.expect("texture")
+        };
+        let rtv = |texture: &ID3D11Texture2D| {
+            let mut view: Option<ID3D11RenderTargetView> = None;
+            unsafe { device.CreateRenderTargetView(texture, None, Some(&mut view)) }.expect("rtv");
+            view.expect("rtv")
+        };
+        let backdrop = make(D3D11_BIND_RENDER_TARGET.0 as u32);
+        let layer = make((D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32);
+        // Opaque blue backdrop; half-transparent red text, premultiplied as
+        // D2D leaves it on a transparent layer.
+        unsafe { context.ClearRenderTargetView(&rtv(&backdrop), &[0.0, 0.0, 1.0, 1.0]) };
+        unsafe { context.ClearRenderTargetView(&rtv(&layer), &[0.5, 0.0, 0.0, 0.5]) };
+        let mut srv: Option<ID3D11ShaderResourceView> = None;
+        unsafe { device.CreateShaderResourceView(&layer, None, Some(&mut srv)) }.expect("srv");
+        let srv = srv.expect("srv");
+        composite
+            .draw(&device, &context, &backdrop, &srv, size)
+            .expect("draw");
+
+        // Read back through a staging copy.
+        let stage_desc = D3D11_TEXTURE2D_DESC {
+            Width: size.0,
+            Height: size.1,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+        };
+        let mut staging: Option<ID3D11Texture2D> = None;
+        unsafe { device.CreateTexture2D(&stage_desc, None, Some(&mut staging)) }.expect("staging");
+        let staging = staging.expect("staging");
+        unsafe { context.CopyResource(&staging, &backdrop) };
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe { context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }.expect("map");
+        let row =
+            unsafe { std::slice::from_raw_parts(mapped.pData as *const u8, size.0 as usize * 4) };
+        let px = [
+            row[0] as f32 / 255.0,
+            row[1] as f32 / 255.0,
+            row[2] as f32 / 255.0,
+            row[3] as f32 / 255.0,
+        ];
+        unsafe { context.Unmap(&staging, 0) };
+        // BGRA: source (0.5, 0, 0, 0.5) over destination (0, 0, 1, 1) is
+        // (0.5, 0, 0.5, 1) in RGBA, i.e. B=0.5 G=0 R=0.5 A=1.
+        let expect = [0.5, 0.0, 0.5, 1.0];
+        for (i, (got, want)) in px.iter().zip(expect).enumerate() {
+            assert!(
+                (got - want).abs() <= 2.0 / 255.0,
+                "channel {i}: {px:?} != {expect:?}"
+            );
+        }
     }
 
     /// Reduced motion sends a still, dark gradient: no drift, no ripple, no
