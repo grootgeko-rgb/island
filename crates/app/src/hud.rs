@@ -43,6 +43,18 @@ pub fn effective_ms(position_ms: f64, lyric_offset: f64, track_offset: f64) -> u
     (position_ms + lyric_offset + track_offset).max(0.0) as u64
 }
 
+/// The stored-offset delta for a tray lyric command, or `None` for any other
+/// command. The one mapping: the offset is added to the lyric clock, so
+/// "earlier" is a positive delta. The tray labels and the HUD pill both read
+/// this convention, and a test pins it so a sign cannot silently invert again.
+pub fn tray_delta(command: usize) -> Option<f64> {
+    match command {
+        crate::tray::CMD_LYRIC_EARLIER => Some(100.0),
+        crate::tray::CMD_LYRIC_LATER => Some(-100.0),
+        _ => None,
+    }
+}
+
 /// Pill text. The number is the stored offset; the word is what the viewer
 /// sees, so a bare "+25" can never be read as "later".
 pub fn label(offset_ms: f64) -> String {
@@ -97,5 +109,19 @@ mod tests {
         assert!((alpha(FADE_MS / 2) - 0.5).abs() < 0.01); // halfway out
         assert_eq!(alpha(0), 0.0);
         assert_eq!(alpha(u64::MAX), 1.0);
+    }
+
+    #[test]
+    fn tray_offset_commands_map_to_their_stored_deltas() {
+        use crate::tray::{CMD_LYRIC_EARLIER, CMD_LYRIC_LATER};
+        assert_eq!(tray_delta(CMD_LYRIC_EARLIER), Some(100.0));
+        assert_eq!(tray_delta(CMD_LYRIC_LATER), Some(-100.0));
+        assert_eq!(tray_delta(0), None);
+        assert_eq!(tray_delta(crate::tray::CMD_LYRIC_RESET), None);
+        // The direction the HUD promises: a positive delta advances the lyric
+        // clock (earlier), a negative one delays it (later).
+        let at = effective_ms(1_000.0, 0.0, 0.0);
+        assert!(effective_ms(1_000.0, 0.0, tray_delta(CMD_LYRIC_EARLIER).unwrap()) > at);
+        assert!(effective_ms(1_000.0, 0.0, tray_delta(CMD_LYRIC_LATER).unwrap()) < at);
     }
 }

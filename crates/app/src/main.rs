@@ -1606,9 +1606,13 @@ impl App {
             }
             // The menu's "earlier" is +100: the offset is added to the lyric
             // clock, so a positive value shows the line sooner (the 3.5 HUD
-            // spells the same convention out).
-            tray::CMD_LYRIC_EARLIER => self.adjust_offset(100.0),
-            tray::CMD_LYRIC_LATER => self.adjust_offset(-100.0),
+            // spells the same convention out). The mapping lives in `hud` so
+            // it is pinned by a test.
+            tray::CMD_LYRIC_EARLIER | tray::CMD_LYRIC_LATER => {
+                if let Some(delta) = hud::tray_delta(cmd) {
+                    self.adjust_offset(delta);
+                }
+            }
             tray::CMD_LYRIC_RESET => self.adjust_offset(-self.track_offset),
             tray::CMD_LYRIC_REFRESH => {
                 // Forget what was loaded and what was asked for; the next sync
