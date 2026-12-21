@@ -23,9 +23,10 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{COLORREF, HWND, RECT, SIZE};
 use windows_sys::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, FillRect,
-    GetDC, GetStockObject, GetTextExtentPoint32W, LineTo, MoveToEx, ReleaseDC, SelectObject,
-    SetBkMode, SetTextColor, StretchDIBits, TextOutW, ValidateRect, BITMAPINFO, BLACK_PEN,
-    DIB_RGB_COLORS, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, HPEN, PS_SOLID, SRCCOPY, TRANSPARENT,
+    GetDC, GetStockObject, GetTextExtentPoint32W, LineTo, MoveToEx, ReleaseDC, RoundRect,
+    SelectObject, SetBkMode, SetTextColor, StretchDIBits, TextOutW, ValidateRect, BITMAPINFO,
+    BLACK_PEN, DIB_RGB_COLORS, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, HPEN, NULL_PEN, PS_SOLID,
+    SRCCOPY, TRANSPARENT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetClientRect, SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION,
@@ -38,9 +39,15 @@ const INK: (u8, u8, u8) = (0xfa, 0xfa, 0xff);
 
 /// Text is drawn opaque, so an "alpha" is just a blend towards the background.
 fn shade(alpha: f32) -> COLORREF {
+    blended(INK, alpha)
+}
+
+/// `rgb` laid over the flat background at `alpha`: GDI has no per-draw alpha,
+/// so a fade is exactly a blend towards what is already behind it.
+fn blended(rgb: (u8, u8, u8), alpha: f32) -> COLORREF {
     let a = alpha.clamp(0.0, 1.0);
     let mix = |f: u8, b: u8| (f as f32 * a + b as f32 * (1.0 - a)).round() as u32;
-    mix(INK.0, BG.0) | (mix(INK.1, BG.1) << 8) | (mix(INK.2, BG.2) << 16)
+    mix(rgb.0, BG.0) | (mix(rgb.1, BG.1) << 8) | (mix(rgb.2, BG.2) << 16)
 }
 
 fn solid(rgb: (u8, u8, u8)) -> COLORREF {
@@ -794,6 +801,7 @@ impl Fullscreen {
         held_at_end: bool,
         reduced: bool,
         title: &str,
+        hud: Option<(&str, f32)>,
     ) -> Painted {
         let now = Instant::now();
         let dt = crate::mist::paint_dt(self.last_paint, now);
@@ -907,6 +915,42 @@ impl Fullscreen {
             shade(0.32),
             false,
         );
+
+        // The offset pill: bottom-centre, above the track line. Its alpha is
+        // already faded by the caller (or pinned under reduced motion), and
+        // GDI gets that alpha by blending towards the background.
+        if let Some((text, alpha)) = hud {
+            if alpha > 0.01 {
+                let px = (h / 50).clamp(14, 40);
+                let weight = 600;
+                let (tw, th) = self.measure(text, px, weight);
+                let pad_x = (px as f32 * 0.9) as i32;
+                let pad_y = (px as f32 * 0.45) as i32;
+                let pw = tw + pad_x * 2;
+                let ph = th + pad_y * 2;
+                let x = (w - pw) / 2;
+                let top = h - 30 - chrome as i32 - 26 - ph;
+                unsafe {
+                    let brush = CreateSolidBrush(blended((0x12, 0x12, 0x18), alpha * 0.85));
+                    let pen = GetStockObject(NULL_PEN);
+                    let prev_brush = SelectObject(self.dc, brush);
+                    let prev_pen = SelectObject(self.dc, pen);
+                    RoundRect(self.dc, x, top, x + pw, top + ph, ph, ph);
+                    SelectObject(self.dc, prev_brush);
+                    SelectObject(self.dc, prev_pen);
+                    DeleteObject(brush);
+                }
+                self.draw(
+                    text,
+                    w as f32 * 0.5,
+                    top as f32 + ph as f32 * 0.5,
+                    px as f32,
+                    weight,
+                    blended(INK, alpha),
+                    true,
+                );
+            }
+        }
 
         unsafe {
             let window = GetDC(hwnd);

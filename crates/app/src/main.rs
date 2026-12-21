@@ -27,6 +27,7 @@ mod beat;
 mod build_info;
 mod d3d;
 mod fullscreen;
+mod hud;
 mod json;
 mod lyrics;
 mod mist;
@@ -67,7 +68,7 @@ use windows_sys::Win32::UI::HiDpi::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, UnregisterHotKey, MOD_ALT, MOD_CONTROL,
-    VK_ESCAPE, VK_SPACE,
+    VK_ESCAPE, VK_OEM_4, VK_OEM_6, VK_SPACE,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -656,6 +657,10 @@ struct App {
     track_offset: f64,
     /// Identity of the recording `track_offset` belongs to.
     track_offset_key: String,
+    /// The offset pill: until when it stays up, and the value it shows. Kept
+    /// here for the GDI painter and published to the D3D render thread.
+    hud_until: Option<Instant>,
+    hud_offset: f64,
     /// Last lyric line traced as `(selected, drawn)`, and when, so the 20 Hz
     /// band does not flood the trace: a line change is logged at once and a
     /// steady reading every 250 ms. Shared with the fullscreen surface, which
@@ -788,6 +793,8 @@ impl App {
                 lyric_offset: opts.lyric_offset,
                 track_offset: 0.0,
                 track_offset_key: String::new(),
+                hud_until: None,
+                hud_offset: 0.0,
                 lyric_trace: LyricTrace::default(),
                 script: opts.script,
                 want_visible: true,
@@ -893,7 +900,7 @@ impl App {
         // The offset is applied here, not to the clock: it is a correction for
         // the listener's output latency, so the bar keeps telling the truth
         // about the track while the words land on the beat they are sung to.
-        let at_ms = (position_ms + self.lyric_offset + self.track_offset).max(0.0) as u64;
+        let at_ms = hud::effective_ms(position_ms, self.lyric_offset, self.track_offset);
         let (lyric_text, lyric_next, lyric_fill);
         let mut lyric_sel = None;
         if let Some(demo) = self.lyric.as_mut() {
@@ -1023,6 +1030,12 @@ impl App {
         let now = Instant::now();
         let dt = now.duration_since(self.last_tick).as_secs_f32().min(0.05);
         self.last_tick = now;
+        // The pill is timed, not spring-driven: when its deadline passes, one
+        // more paint takes it off the surface.
+        if self.hud_until.is_some_and(|until| until <= now) {
+            self.hud_until = None;
+            self.dirty = true;
+        }
 
         let expand_target = if self.open { 1.0 } else { 0.0 };
         let shown_target = if self.want_visible { 1.0 } else { 0.0 };
@@ -1038,7 +1051,7 @@ impl App {
                 // thread has nothing to paint and must not re-arm the timer.
                 return;
             }
-            if moving || !self.painted || self.dirty || self.presenting() {
+            if moving || !self.painted || self.dirty || self.presenting() || self.hud_active(now) {
                 self.dirty = false;
                 let paint_start = Instant::now();
                 let in_flight = self.paint_full(now);
@@ -1048,7 +1061,7 @@ impl App {
                 // at 60 Hz repainting the same paused frame.
                 if let Some(ms) = tick_ms(
                     true,
-                    self.presenting(),
+                    self.presenting() || self.hud_active(now),
                     in_flight,
                     moving,
                     self.full_reduced,
@@ -1267,6 +1280,8 @@ impl App {
     fn sync_lyrics(&mut self) {
         // The demo loop is the lyric line in demo mode; nothing to look up.
         if self.lyric.is_some() {
+            // The per-track offset still follows the (demo) track.
+            self.ensure_offset_key();
             return;
         }
         if let Some(sidecar) = self.sidecar.as_ref() {
@@ -1612,15 +1627,53 @@ impl App {
     /// from the track metadata, so the correction follows the recording across
     /// restarts and is not shared with a different cut of the same song.
     fn adjust_offset(&mut self, delta: f64) {
+        self.ensure_offset_key();
         if self.track_offset_key.is_empty() {
             return;
         }
-        self.track_offset = (self.track_offset + delta).clamp(-30_000.0, 30_000.0);
+        let next = (self.track_offset + delta).clamp(-30_000.0, 30_000.0);
+        self.set_offset(next);
+    }
+
+    /// `[` / `]` in fullscreen: a 25 ms step. The sign is the stored one: `]`
+    /// adds, which advances the lyric clock and shows the line earlier.
+    fn nudge_offset(&mut self, delta: f64) {
+        self.ensure_offset_key();
+        if self.track_offset_key.is_empty() {
+            return;
+        }
+        let next = hud::nudged(self.track_offset, delta);
+        self.set_offset(next);
+    }
+
+    /// Load the current recording's offset if the poll has not done it yet.
+    /// `sync_lyrics` returns early in demo mode, so a nudge there would
+    /// otherwise have no recording to belong to.
+    fn ensure_offset_key(&mut self) {
+        if !self.track_offset_key.is_empty() {
+            return;
+        }
+        if let Some(t) = self.snap.track.as_ref() {
+            let key = lyrics::offset_key(&t.artist, &t.title, t.duration_ms);
+            self.track_offset_key = key.clone();
+            self.track_offset = lyrics::load_offset(&key);
+        }
+    }
+
+    /// Store, persist and announce one offset, and raise the pill. The value
+    /// is already clamped by the caller's range.
+    fn set_offset(&mut self, ms: f64) {
+        self.track_offset = ms.clamp(-30_000.0, 30_000.0);
         lyrics::save_offset(&self.track_offset_key, self.track_offset);
         println!(
             "[lyrics] offset {:+}ms for {}",
             self.track_offset, self.track_offset_key
         );
+        self.hud_offset = self.track_offset;
+        self.hud_until = Some(Instant::now() + Duration::from_millis(hud::TOTAL_MS));
+        // The render thread only reads published snapshots: without this the
+        // new offset and the pill would wait for the next unrelated publish.
+        self.publish_snapshot(Instant::now());
         self.dirty = true;
     }
 
@@ -1778,6 +1831,8 @@ impl App {
         trace("fullscreen close");
         // Esc promises the collapsed state, not whatever the card was before.
         self.open = false;
+        // The pill belongs to the surface that showed it.
+        self.hud_until = None;
         // Stop presenting before the window is hidden: the join is what
         // releases the swapchain, views, device and context, and Present on a
         // hidden window is the one path that could spin.
@@ -1873,7 +1928,7 @@ impl App {
             });
         }
         let position_ms = self.position_ms(now);
-        let at_ms = (position_ms + self.lyric_offset + self.track_offset).max(0.0) as u64;
+        let at_ms = hud::effective_ms(position_ms, self.lyric_offset, self.track_offset);
         let mut beat_seq = self.d3d_beat_seq;
         let mut onset_peak = 0.0;
         let mut bass_energy = 0.0;
@@ -1907,6 +1962,13 @@ impl App {
             published_ms: self.t_start.elapsed().as_millis() as u64,
             lyric_offset: self.lyric_offset as f32,
             track_offset: self.track_offset as f32,
+            // The pill's deadline on the same clock the renderer reads `t`
+            // from, so it can fade at its own 144 Hz without republishing.
+            hud_until_ms: self
+                .hud_until
+                .map(|until| until.saturating_duration_since(self.t_start).as_millis() as u64)
+                .unwrap_or(0),
+            hud_offset_ms: self.hud_offset as f32,
             is_playing: self.clock.is_running(),
             held_at_end: self.playback_log.held_at_end(),
             track_gen: self.lyrics_generation,
@@ -1920,13 +1982,15 @@ impl App {
     /// Returns whether any motion is still in flight.
     fn paint_full(&mut self, now: Instant) -> bool {
         let position_ms = self.position_ms(now);
-        let at_ms = (position_ms + self.lyric_offset + self.track_offset).max(0.0) as u64;
+        let at_ms = hud::effective_ms(position_ms, self.lyric_offset, self.track_offset);
         let title = self.snap.track.as_ref().map_or("", |t| t.title.as_str());
         // The clock's own state, not the player's claim: `at_ms` comes from it,
         // and `paint` already uses the same predicate for the band. The end
         // hold is the one case where "not running" is not "paused".
         let is_playing = self.clock.is_running();
         let held_at_end = self.playback_log.held_at_end();
+        let hud = self.hud_now(now);
+        let hud_arg = hud.as_ref().map(|(text, alpha)| (text.as_str(), *alpha));
 
         let painted = self.full.paint(
             self.hwnd_full,
@@ -1937,12 +2001,36 @@ impl App {
             held_at_end,
             self.full_reduced,
             title,
+            hud_arg,
         );
         // The M3 lyric trace used to die at the band: frame() returns before
         // the band's paint. Same gate and same format here, so fullscreen
         // motion is observable under ISLAND_TRACE=1 too.
         self.trace_fullscreen_lyric(position_ms, at_ms, painted.phase, painted.line);
         painted.in_flight
+    }
+
+    /// Whether the offset pill is still up.
+    fn hud_active(&self, now: Instant) -> bool {
+        self.hud_until.is_some_and(|until| until > now)
+    }
+
+    /// The pill's text and opacity right now, for the GDI painter. The D3D
+    /// presenter gets the deadline through the snapshot and fades itself.
+    fn hud_now(&self, now: Instant) -> Option<(String, f32)> {
+        let until = self.hud_until?;
+        let remaining = until.saturating_duration_since(now).as_millis() as u64;
+        if remaining == 0 {
+            return None;
+        }
+        // Reduced motion keeps the pill but drops the fade: it is a reading,
+        // not an animation.
+        let alpha = if self.full_reduced {
+            1.0
+        } else {
+            hud::alpha(remaining)
+        };
+        Some((hud::label(self.hud_offset), alpha))
     }
 
     /// Trace what the fullscreen surface actually drew.
@@ -2365,12 +2453,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_KEYDOWN => {
             let app = app_ptr(hwnd);
-            if !app.is_null()
-                && hwnd == (*app).hwnd_full
-                && wparam == VK_ESCAPE as usize
-                && (*app).fullscreen
-            {
-                (*app).close_fullscreen();
+            if !app.is_null() && hwnd == (*app).hwnd_full && (*app).fullscreen {
+                // Only the fullscreen surface takes these: the band is a
+                // no-activate widget and never has the keyboard.
+                match wparam as u16 {
+                    VK_ESCAPE => (*app).close_fullscreen(),
+                    // `[` = VK_OEM_4, `]` = VK_OEM_6 on this layout (en-IN,
+                    // US-style). `]` adds, showing the lyric earlier.
+                    VK_OEM_4 => (*app).nudge_offset(-hud::NUDGE_MS),
+                    VK_OEM_6 => (*app).nudge_offset(hud::NUDGE_MS),
+                    _ => {}
+                }
             }
             0
         }

@@ -35,13 +35,13 @@ use windows::core::{Interface, BOOL, PCSTR, PCWSTR};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_HOLLOW,
-    D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
+    D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1Image,
     ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
     D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
-    D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCompile, D3DCOMPILE_OPTIMIZATION_LEVEL3};
 use windows::Win32::Graphics::Direct3D::{
@@ -128,6 +128,12 @@ pub struct Snapshot {
     pub published_ms: u64,
     pub lyric_offset: f32,
     pub track_offset: f32,
+    /// When the offset pill disappears, on the process clock (`t_start`
+    /// timeline); 0 means it was never raised.
+    pub hud_until_ms: u64,
+    /// The offset the pill shows, pinned at press time: a track change under
+    /// the pill cannot relabel it.
+    pub hud_offset_ms: f32,
     pub is_playing: bool,
     pub held_at_end: bool,
     /// Lyrics generation: moves when the lyric document is replaced.
@@ -159,6 +165,8 @@ pub struct SnapshotCell {
     published_ms: AtomicU64,
     lyric_offset: AtomicU32,
     track_offset: AtomicU32,
+    hud_until: AtomicU64,
+    hud_offset: AtomicU32,
     flags: AtomicU32,
     track_gen: AtomicU64,
     doc_gen: AtomicU64,
@@ -180,6 +188,8 @@ impl SnapshotCell {
             published_ms: AtomicU64::new(0),
             lyric_offset: AtomicU32::new(0),
             track_offset: AtomicU32::new(0),
+            hud_until: AtomicU64::new(0),
+            hud_offset: AtomicU32::new(0),
             flags: AtomicU32::new(0),
             track_gen: AtomicU64::new(0),
             doc_gen: AtomicU64::new(0),
@@ -211,6 +221,9 @@ impl SnapshotCell {
             .store(snap.lyric_offset.to_bits(), Ordering::Relaxed);
         self.track_offset
             .store(snap.track_offset.to_bits(), Ordering::Relaxed);
+        self.hud_until.store(snap.hud_until_ms, Ordering::Relaxed);
+        self.hud_offset
+            .store(snap.hud_offset_ms.to_bits(), Ordering::Relaxed);
         let mut flags = 0;
         if snap.is_playing {
             flags |= FLAG_PLAYING;
@@ -248,6 +261,8 @@ impl SnapshotCell {
             let published_ms = self.published_ms.load(Ordering::Relaxed);
             let lyric_offset = f32::from_bits(self.lyric_offset.load(Ordering::Relaxed));
             let track_offset = f32::from_bits(self.track_offset.load(Ordering::Relaxed));
+            let hud_until_ms = self.hud_until.load(Ordering::Relaxed);
+            let hud_offset_ms = f32::from_bits(self.hud_offset.load(Ordering::Relaxed));
             let flags = self.flags.load(Ordering::Relaxed);
             let track_gen = self.track_gen.load(Ordering::Relaxed);
             let doc_gen = self.doc_gen.load(Ordering::Relaxed);
@@ -270,6 +285,8 @@ impl SnapshotCell {
                     published_ms,
                     lyric_offset,
                     track_offset,
+                    hud_until_ms,
+                    hud_offset_ms,
                     is_playing: flags & FLAG_PLAYING != 0,
                     held_at_end: flags & FLAG_HELD_AT_END != 0,
                     track_gen,
@@ -505,6 +522,9 @@ struct Presenter {
     /// is no per-draw allocation.
     brush: ID2D1SolidColorBrush,
     ink: D2D1_COLOR_F,
+    /// The offset pill's translucent backing, drawn straight onto the back
+    /// buffer only while the pill fades.
+    hud_bg: ID2D1SolidColorBrush,
     bitmap_props: D2D1_BITMAP_PROPERTIES1,
     /// Target properties of the text layer: premultiplied alpha, drawable.
     layer_props: D2D1_BITMAP_PROPERTIES1,
@@ -683,6 +703,20 @@ impl Presenter {
         };
         let brush = unsafe { d2d.CreateSolidColorBrush(&ink, None) }
             .map_err(|err| format!("CreateSolidColorBrush: {err}"))?;
+        // The pill sits over the lyrics; a dark translucent backing keeps the
+        // text legible without hiding the line behind it.
+        let hud_bg = unsafe {
+            d2d.CreateSolidColorBrush(
+                &D2D1_COLOR_F {
+                    r: 0.02,
+                    g: 0.02,
+                    b: 0.03,
+                    a: 0.72,
+                },
+                None,
+            )
+        }
+        .map_err(|err| format!("CreateSolidColorBrush(hud): {err}"))?;
         let bitmap_props = D2D1_BITMAP_PROPERTIES1 {
             pixelFormat: D2D1_PIXEL_FORMAT {
                 format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -714,6 +748,7 @@ impl Presenter {
             text,
             brush,
             ink,
+            hud_bg,
             bitmap_props,
             layer_props,
             size,
@@ -998,6 +1033,60 @@ impl Presenter {
         self.composite.draw(&self.context, &rtv, &srv, self.size)
     }
 
+    /// The offset pill, drawn straight onto the back buffer with D2D.
+    ///
+    /// It runs only while the pill is up (1.5 s after a keypress), so the
+    /// steady frame pays nothing and the cached text layer is never
+    /// invalidated by it. `EndDraw` is the frame's last submission before
+    /// Present.
+    fn draw_hud(
+        &mut self,
+        buffer: &ID3D11Texture2D,
+        offset_ms: f64,
+        alpha: f32,
+    ) -> Result<(), String> {
+        let surface: IDXGISurface = buffer
+            .cast()
+            .map_err(|err| format!("IDXGISurface(hud): {err}"))?;
+        let bitmap = unsafe {
+            self.d2d
+                .CreateBitmapFromDxgiSurface(&surface, Some(&self.bitmap_props))
+        }
+        .map_err(|err| format!("CreateBitmapFromDxgiSurface(hud): {err}"))?;
+        let label = crate::hud::label(offset_ms);
+        let (w, h) = (self.size.0 as f32, self.size.1 as f32);
+        // A step up from the chrome line, so the pill reads at a glance.
+        let px = (h / 50.0).clamp(14.0, 40.0);
+        let weight = 600;
+        let tw = self.text.measure(&label, px as i32, weight) as f32;
+        let (pw, ph) = (tw + px * 1.8, px * 1.9);
+        let cx = w * 0.5;
+        // Above the track title / Esc line, which sits at h - 30.
+        let chrome = (h / 60.0).clamp(12.0, 36.0);
+        let cy = h - 30.0 - chrome - 26.0 - ph * 0.5;
+        let pill = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: cx - pw * 0.5,
+                top: cy - ph * 0.5,
+                right: cx + pw * 0.5,
+                bottom: cy + ph * 0.5,
+            },
+            radiusX: ph * 0.5,
+            radiusY: ph * 0.5,
+        };
+        unsafe {
+            self.d2d.SetTarget(&bitmap);
+            self.d2d.BeginDraw();
+            self.hud_bg.SetOpacity(alpha);
+            self.d2d.FillRoundedRectangle(&pill, &self.hud_bg);
+        }
+        self.draw_text(&label, cx, cy, px, weight, alpha, true);
+        let end = unsafe { self.d2d.EndDraw(None, None) };
+        unsafe { self.d2d.SetTarget(None::<&ID2D1Image>) };
+        drop(bitmap);
+        end.map_err(|err| format!("EndDraw(hud): {err}"))
+    }
+
     /// The no-snapshot frame: just the clear colour, never a fabricated lyric.
     fn render_empty(&mut self) -> Result<(), String> {
         self.scene = None;
@@ -1135,6 +1224,16 @@ impl Presenter {
             self.last_draw = Some(Instant::now());
         }
         self.composite_layer(&buffer)?;
+        // The pill is an overlay, not part of the cached layer: it is D2D'd
+        // onto the back buffer only while it fades, so the text cache key
+        // stays exactly what the lyrics are.
+        let hud_left = snap.hud_until_ms.saturating_sub(t);
+        if hud_left > 0 {
+            let alpha = crate::hud::alpha(hud_left);
+            if alpha > 0.0 {
+                self.draw_hud(&buffer, snap.hud_offset_ms as f64, alpha)?;
+            }
+        }
         drop(buffer);
 
         // The lyric trace describes what was drawn, exactly like the GDI path.
@@ -2113,6 +2212,8 @@ mod tests {
             published_ms: i * 3,
             lyric_offset: i as f32,
             track_offset: -(i as f32),
+            hud_until_ms: i * 7,
+            hud_offset_ms: (i as f32) * 0.5,
             is_playing: i % 2 == 0,
             held_at_end: i % 4 < 2,
             track_gen: i,
@@ -2170,6 +2271,8 @@ mod tests {
             assert_eq!(snap.doc_gen, snap.at_ms * 5);
             assert_eq!(snap.lyric_offset, snap.at_ms as f32);
             assert_eq!(snap.track_offset, -(snap.at_ms as f32));
+            assert_eq!(snap.hud_until_ms, snap.at_ms * 7);
+            assert_eq!(snap.hud_offset_ms, (snap.at_ms as f32) * 0.5);
             assert_eq!(snap.beat_seq, snap.at_ms as u32);
             assert_eq!(snap.onset_peak, snap.at_ms as f32);
             assert_eq!(snap.bass_energy, snap.at_ms as f32);
