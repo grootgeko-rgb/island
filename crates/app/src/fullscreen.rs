@@ -27,10 +27,10 @@ use crate::timing::RenderMode;
 use windows_sys::Win32::Foundation::{COLORREF, HWND, RECT, SIZE};
 use windows_sys::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, FillRect,
-    GetDC, GetStockObject, GetTextExtentPoint32W, IntersectClipRect, LineTo, MoveToEx, ReleaseDC,
-    RestoreDC, RoundRect, SaveDC, SelectObject, SetBkMode, SetTextColor, StretchDIBits, TextOutW,
-    ValidateRect, BITMAPINFO, BLACK_PEN, DEFAULT_GUI_FONT, DIB_RGB_COLORS, HBITMAP, HBRUSH, HDC,
-    HFONT, HGDIOBJ, HPEN, NULL_PEN, PS_SOLID, SRCCOPY, TRANSPARENT,
+    GetDC, GetStockObject, GetTextExtentPoint32W, LineTo, MoveToEx, ReleaseDC, RoundRect,
+    SelectObject, SetBkMode, SetTextColor, StretchDIBits, TextOutW, ValidateRect, BITMAPINFO,
+    BLACK_PEN, DEFAULT_GUI_FONT, DIB_RGB_COLORS, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, HPEN,
+    NULL_PEN, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetClientRect, SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION,
@@ -40,8 +40,6 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 const BG: (u8, u8, u8) = (0x0b, 0x0c, 0x10);
 /// The default ink, used until a theme is applied.
 const INK: (u8, u8, u8) = (0xfa, 0xfa, 0xff);
-/// The unsung remainder of a line in line timing: the same ink, dimmed.
-const UNSUNG: f32 = 0.5;
 
 /// Text is drawn opaque, so an "alpha" is just a blend towards the background.
 fn shade_of(alpha: f32, ink: (u8, u8, u8), bg: (u8, u8, u8)) -> COLORREF {
@@ -192,8 +190,9 @@ impl FrameRing {
 
     /// Record one painted frame. Every `FRAME_SAMPLES` frames, narrate the
     /// window: median and p99 frame time and delivery interval, CPU share and
-    /// working set.
-    pub(crate) fn record(&mut self, elapsed: Duration) {
+    /// working set. `theme` is the active named theme index, appended so a
+    /// switch is visible in the same line.
+    pub(crate) fn record(&mut self, elapsed: Duration, theme: usize) {
         let now = Instant::now();
         let cpu = crate::process_cpu_100ns();
         let (start, cpu_start) = *self.window.get_or_insert((now, cpu));
@@ -223,12 +222,13 @@ impl FrameRing {
                 self.hits as f64 / total as f64
             };
             crate::trace(&format!(
-                "fullscreen frame p50={:.2} p99={:.2} cpu={:.1} ws={:.1} cache={:.2}",
+                "fullscreen frame p50={:.2} p99={:.2} cpu={:.1} ws={:.1} cache={:.2} theme={}",
                 percentile(&sorted, 0.50),
                 percentile(&sorted, 0.99),
                 cpu_pct,
                 ws_mb,
-                cache
+                cache,
+                theme
             ));
             // The interval is its own line: delivery cadence, not draw cost.
             crate::trace(&format!(
@@ -363,15 +363,6 @@ pub(crate) fn draw_order(items: &[(usize, f32)]) -> [(usize, f32); motion::Visib
     order
 }
 
-/// The sung width of one row of a multi-row unit: the fill sweeps the rows in
-/// reading order as one continuous run. `widths` are all rows, `row` this one.
-pub(crate) fn row_fill(f: f32, widths: &[f32], row: usize) -> f32 {
-    let total: f32 = widths.iter().sum();
-    let before: f32 = widths[..row.min(widths.len())].iter().sum();
-    let width = widths.get(row).copied().unwrap_or(0.0);
-    (f.clamp(0.0, 1.0) * total - before).clamp(0.0, width)
-}
-
 // --- light trail -----------------------------------------------------------
 
 /// Trail pens, brightest first. The GDI painter and the D2D renderer share the
@@ -433,6 +424,9 @@ pub struct Painted {
     pub line: Option<usize>,
     /// Any motion still in flight (camera travel, cross-fade, pre-roll).
     pub in_flight: bool,
+    /// Line mode's teleprompter progress, `0..=1`, for the trace's additive
+    /// `scroll=` field. `None` for the word and forced planes.
+    pub scroll: Option<f32>,
 }
 
 impl Painted {
@@ -441,6 +435,7 @@ impl Painted {
             phase: motion::MotionPhase::Idle,
             line: None,
             in_flight: false,
+            scroll: None,
         }
     }
 }
@@ -453,6 +448,24 @@ fn in_flight(phase: motion::MotionPhase, cam: motion::Camera) -> bool {
             phase,
             motion::MotionPhase::PreRoll { .. } | motion::MotionPhase::FadingOut { .. }
         )
+}
+
+/// Whether the light trail is drawn this frame: it belongs to the word plane's
+/// camera move, never to the line teleprompter, and reduced motion drops it.
+pub(crate) fn trail_visible(
+    mode: RenderMode,
+    phase: motion::MotionPhase,
+    settled: f32,
+    reduced: bool,
+) -> bool {
+    mode != RenderMode::Line
+        && !reduced
+        && settled < 1.0
+        && matches!(
+            phase,
+            motion::MotionPhase::Active { .. } | motion::MotionPhase::FadingOut { .. }
+        )
+        && phase.index().is_some_and(|index| index > 0)
 }
 
 /// The 240x135 Mist backdrop: one reusable DIB, its header (StretchDIBits
@@ -489,10 +502,18 @@ impl MistSurface {
     /// Render the small buffer, then stretch it over the whole back buffer.
     /// `SRCCOPY` with the DC's default `COLORONCOLOR` stretch mode: nearest
     /// pixel, no halftone averaging.
-    fn paint(&mut self, dc: HDC, w: i32, h: i32, drift: f32, ripple: Option<(f32, f32)>) -> bool {
+    fn paint(
+        &mut self,
+        dc: HDC,
+        w: i32,
+        h: i32,
+        drift: f32,
+        ripple: Option<(f32, f32)>,
+        palette: &[[u8; 3]; 4],
+    ) -> bool {
         let len = crate::mist::WIDTH * crate::mist::HEIGHT * 4;
         let buf = unsafe { std::slice::from_raw_parts_mut(self.bits, len) };
-        self.mist.render(buf, drift, ripple);
+        self.mist.render(buf, drift, ripple, palette);
         unsafe {
             StretchDIBits(
                 dc,
@@ -550,14 +571,17 @@ pub struct Fullscreen {
     drift: f32,
     /// When the previous fullscreen frame was painted, for the frame delta.
     last_paint: Option<Instant>,
-    /// The flat backdrop for reduced motion: the Mist palette's dark end.
+    /// The flat backdrop for reduced motion: the active theme's dark end.
     mist_bg: HBRUSH,
-    /// The named theme the pens, brushes and ink currently belong to.
-    theme_key: Option<(u8, u8, u8, u8, u8, u8)>,
+    /// The named theme the pens, brushes, palette and ink currently belong to.
+    theme_key: Option<usize>,
+    /// The active theme index, echoed in the frame trace.
+    theme_index: usize,
+    /// Four gradient stops of that theme: the plasma's palette.
+    palette: [[u8; 3]; 4],
     /// Base backdrop and ink of that theme.
     bg_rgb: (u8, u8, u8),
     ink: (u8, u8, u8),
-    accent: (u8, u8, u8),
 }
 
 impl Fullscreen {
@@ -602,9 +626,10 @@ impl Fullscreen {
                 last_paint: None,
                 mist_bg,
                 theme_key: None,
+                theme_index: 0,
+                palette: crate::themes::THEMES[0].gradient,
                 bg_rgb: BG,
                 ink: INK,
-                accent: (0xa7, 0x8a, 0xcb),
             }
         }
     }
@@ -626,27 +651,28 @@ impl Fullscreen {
         self.size = (w, h);
     }
 
-    /// Adopt a named theme: its backdrop, ink and accent. GDI objects are
-    /// recreated only when the theme actually changes, and the pens carry the
-    /// theme's ink so the trail matches the text.
-    fn apply_theme(&mut self, theme: &NamedTheme) {
-        let base = theme.base();
-        let key = (
-            base[0],
-            base[1],
-            base[2],
-            theme.text[0],
-            theme.text[1],
-            theme.text[2],
-        );
-        if self.theme_key == Some(key) {
+    /// Adopt a named theme: its full four-stop backdrop gradient, ink and the
+    /// pens that carry the ink. GDI objects are recreated only when the theme
+    /// actually changes.
+    ///
+    /// The gradient is the whole point: the named look is the shader's palette,
+    /// not just its darkest stop used as a flat background. The plasma indexes
+    /// this palette exactly the same way, and the liquid/orb colours
+    /// are these same stops.
+    fn apply_theme(&mut self, index: usize, theme: &NamedTheme) {
+        if self.theme_key == Some(index) {
             return;
         }
-        self.theme_key = Some(key);
-        self.bg_rgb = rgb(base);
+        self.theme_key = Some(index);
+        self.theme_index = index;
+        self.palette = theme.gradient;
+        self.bg_rgb = rgb(theme.base());
         self.ink = rgb(theme.text);
-        self.accent = rgb(theme.accent);
         let (ink, bg) = (rgb(theme.trail()), self.bg_rgb);
+        crate::trace(&format!(
+            "fullscreen theme index={index} name={} stop0=#{:02x}{:02x}{:02x}",
+            theme.name, self.palette[0][0], self.palette[0][1], self.palette[0][2]
+        ));
         unsafe {
             let brush = CreateSolidBrush(solid(bg));
             DeleteObject(self.bg);
@@ -747,11 +773,6 @@ impl Fullscreen {
     /// whole unit fits the 0.72 safe width, with no horizontal-only
     /// compression, so glyphs keep their aspect ratio. A multi-word line may
     /// wrap to two centered lines once even the floor cannot fit it.
-    ///
-    /// `fill` is line timing's karaoke fraction for the active line: the unit
-    /// is drawn as one layout, the sung prefix in the theme accent. It is
-    /// `None` for every other unit and for word/forced timing, whose units are
-    /// already whole words.
     #[allow(clippy::too_many_arguments)]
     fn draw_unit(
         &mut self,
@@ -764,13 +785,41 @@ impl Fullscreen {
         screen_w: i32,
         screen_h: i32,
         alpha: f32,
-        fill: Option<f32>,
     ) {
         let (px, py) = track.point(index);
-        let sx = cx + (px - cam.x);
-        let sy = cy + (py - cam.y);
+        self.draw_unit_at(
+            track,
+            lyrics,
+            index,
+            cx + (px - cam.x),
+            cy + (py - cam.y),
+            screen_w,
+            screen_h,
+            alpha,
+        );
+    }
+
+    /// Draw one unit centred on an explicit surface point. Line mode places
+    /// the teleprompter slots this way: horizontal centre fixed, vertical
+    /// offset from the scroll, never from the camera.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_unit_at(
+        &mut self,
+        track: &motion::Track,
+        lyrics: &Lyrics,
+        index: usize,
+        sx: f32,
+        sy: f32,
+        screen_w: i32,
+        screen_h: i32,
+        alpha: f32,
+    ) {
         // Cull before rasterising: the ribbon runs off screen within a verse.
-        if sx < -screen_w as f32 * 0.5 || sx > screen_w as f32 * 1.5 || sy < -cy || sy > cy * 3.0 {
+        if sx < -screen_w as f32 * 0.5
+            || sx > screen_w as f32 * 1.5
+            || sy < -(screen_h as f32)
+            || sy > screen_h as f32 * 3.0
+        {
             return;
         }
         let text = track.text(index, lyrics);
@@ -796,90 +845,26 @@ impl Fullscreen {
                 // The two line centres sit half a line above and below the
                 // unit centre, so the block stays centered on the plane point.
                 let half = size as f32 * 0.5;
-                let w1 = self.measure(&first, size as i32, 700).0 as f32;
-                let w2 = self.measure(&second, size as i32, 700).0 as f32;
-                match fill {
-                    Some(f) => {
-                        let widths = [w1, w2];
-                        self.draw_filled(&first, sx, sy - half, size as f32, f, &widths, 0, alpha);
-                        self.draw_filled(&second, sx, sy + half, size as f32, f, &widths, 1, alpha);
-                    }
-                    None => {
-                        self.draw(
-                            &first,
-                            sx,
-                            sy - half,
-                            size as f32,
-                            700,
-                            self.shade(alpha),
-                            true,
-                        );
-                        self.draw(
-                            &second,
-                            sx,
-                            sy + half,
-                            size as f32,
-                            700,
-                            self.shade(alpha),
-                            true,
-                        );
-                    }
-                }
+                self.draw(
+                    &first,
+                    sx,
+                    sy - half,
+                    size as f32,
+                    700,
+                    self.shade(alpha),
+                    true,
+                );
+                self.draw(
+                    &second,
+                    sx,
+                    sy + half,
+                    size as f32,
+                    700,
+                    self.shade(alpha),
+                    true,
+                );
             }
-            None => match fill {
-                Some(f) => {
-                    let width = self.measure(text, size as i32, 700).0 as f32;
-                    self.draw_filled(text, sx, sy, size as f32, f, &[width], 0, alpha)
-                }
-                None => self.draw(text, sx, sy, size as f32, 700, self.shade(alpha), true),
-            },
-        }
-    }
-
-    /// One row of a karaoke-filled unit: the row is drawn dim, then its sung
-    /// prefix is clipped and drawn in the accent. `widths` are all rows of the
-    /// unit, so the fill sweeps them in reading order, and `row` is this one.
-    #[allow(clippy::too_many_arguments)]
-    fn draw_filled(
-        &mut self,
-        text: &str,
-        x: f32,
-        y: f32,
-        px: f32,
-        f: f32,
-        widths: &[f32],
-        row: usize,
-        alpha: f32,
-    ) {
-        // Unsung first: the whole row, dim.
-        self.draw(
-            text,
-            x,
-            y,
-            px,
-            700,
-            shade_of(alpha * UNSUNG, self.ink, self.bg_rgb),
-            true,
-        );
-        let filled = row_fill(f, widths, row);
-        if filled <= 0.0 {
-            return;
-        }
-        let (tw, _) = self.measure(text, px.round() as i32, 700);
-        let left = x - tw as f32 * 0.5;
-        let cut = left + filled;
-        let accent = blended(self.accent, alpha, self.bg_rgb);
-        unsafe {
-            let saved = SaveDC(self.dc);
-            IntersectClipRect(
-                self.dc,
-                left.floor() as i32,
-                0,
-                cut.ceil() as i32,
-                self.size.1,
-            );
-            self.draw(text, x, y, px, 700, accent, true);
-            RestoreDC(self.dc, saved);
+            None => self.draw(text, sx, sy, size as f32, 700, self.shade(alpha), true),
         }
     }
 
@@ -1040,8 +1025,8 @@ impl Fullscreen {
 
     /// Paint one frame. The returned phase is what the trace reports; the
     /// in-flight flag keeps the frame timer fast until the motion settles.
-    /// `mode` is the resolved timing plane, `theme` the named look, and
-    /// `bar_visible` whether the controls bar is up.
+    /// `mode` is the resolved timing plane, `theme_index`/`theme` the named
+    /// look, and `bar_visible` whether the controls bar is up.
     #[allow(clippy::too_many_arguments)]
     pub fn paint(
         &mut self,
@@ -1049,6 +1034,7 @@ impl Fullscreen {
         lyrics: Option<&Lyrics>,
         lyrics_key: u64,
         mode: RenderMode,
+        theme_index: usize,
         theme: &NamedTheme,
         at_ms: u64,
         is_playing: bool,
@@ -1070,7 +1056,7 @@ impl Fullscreen {
             return Painted::idle();
         }
         self.ensure(w, h);
-        self.apply_theme(theme);
+        self.apply_theme(theme_index, theme);
 
         let full = RECT {
             left: 0,
@@ -1122,33 +1108,43 @@ impl Fullscreen {
                         phase,
                         line: phase.index().and_then(|i| track.line(i)),
                         in_flight: in_flight(phase, cam),
+                        scroll: None,
                     };
 
-                    // The trail is the camera's move, under the arriving word.
-                    // Kept to Active/FadingOut exactly as 2.2 had it.
-                    if matches!(
-                        phase,
-                        motion::MotionPhase::Active { .. } | motion::MotionPhase::FadingOut { .. }
-                    ) && cam.settled < 1.0
-                        && !reduced
-                    {
-                        if let Some(index) = phase.index() {
-                            if index > 0 {
+                    if mode == RenderMode::Line {
+                        // The teleprompter: previous above, current centred,
+                        // next below, scrolled by the transition into the
+                        // current line. No karaoke fill and no trail: the line
+                        // is one uniform ink.
+                        let scroll = track.line_scroll(at_ms, reduced);
+                        painted.scroll = Some(scroll.progress);
+                        for slot in track.line_window(at_ms, reduced).items() {
+                            self.draw_unit_at(
+                                &track,
+                                lyrics,
+                                slot.index,
+                                cx,
+                                cy + slot.dy,
+                                w,
+                                h,
+                                slot.alpha,
+                            );
+                        }
+                    } else {
+                        // The trail is the camera's move, under the arriving word.
+                        // Kept to Active/FadingOut exactly as 2.2 had it, and
+                        // never in line mode.
+                        if trail_visible(mode, phase, cam.settled, reduced) {
+                            if let Some(index) = phase.index() {
                                 self.trail(&track, index, cam, cx, cy);
                             }
                         }
-                    }
-                    // At most four units, faintest first, so the centre is
-                    // painted last.
-                    let window = track.visible_words(at_ms, phase, cam.settled);
-                    let centre = phase.index();
-                    for &(index, alpha) in draw_order(window.items())[..window.len()].iter() {
-                        // Line timing sweeps the active line as one continuous
-                        // fill; every other unit, and both word/forced timing,
-                        // is a whole-word draw.
-                        let fill = (mode == RenderMode::Line && Some(index) == centre)
-                            .then(|| track.unit_fill(index, at_ms));
-                        self.draw_unit(&track, lyrics, index, cam, cx, cy, w, h, alpha, fill);
+                        // At most four units, faintest first, so the centre is
+                        // painted last.
+                        let window = track.visible_words(at_ms, phase, cam.settled);
+                        for &(index, alpha) in draw_order(window.items())[..window.len()].iter() {
+                            self.draw_unit(&track, lyrics, index, cam, cx, cy, w, h, alpha);
+                        }
                     }
                     self.track.track = track;
                 }
@@ -1270,12 +1266,14 @@ impl Fullscreen {
         let Some(surface) = &mut self.mist else {
             return false;
         };
-        surface.paint(self.dc, w, h, self.drift, ripple)
+        surface.paint(self.dc, w, h, self.drift, ripple, &self.palette)
     }
 
-    /// Record one painted frame for the `[trace] fullscreen frame` line.
-    pub fn record_frame(&mut self, elapsed: Duration) {
-        self.frames.record(elapsed);
+    /// Record one painted frame for the `[trace] fullscreen frame` line. The
+    /// theme index is echoed so a switch is visible in the log even when the
+    /// frame rate says nothing changed.
+    pub fn record_frame(&mut self, elapsed: Duration, theme_index: usize) {
+        self.frames.record(elapsed, theme_index);
     }
 
     /// The beat detector's shared state, when the session is running. The
@@ -1357,27 +1355,6 @@ mod tests {
         assert_eq!(cache.track.len(), 1);
     }
 
-    /// The fill sweeps a wrapped unit's rows in reading order, never past a
-    /// row's own width.
-    #[test]
-    fn a_wrapped_fill_crosses_rows_in_order() {
-        let widths = [100.0, 50.0];
-        assert_eq!(row_fill(0.0, &widths, 0), 0.0);
-        assert_eq!(row_fill(0.0, &widths, 1), 0.0);
-        // Half of 150 px ends halfway through the first row.
-        assert_eq!(row_fill(0.5, &widths, 0), 75.0);
-        assert_eq!(row_fill(0.5, &widths, 1), 0.0);
-        // Two thirds exactly finishes row 0.
-        assert_eq!(row_fill(100.0 / 150.0, &widths, 0), 100.0);
-        assert_eq!(row_fill(100.0 / 150.0, &widths, 1), 0.0);
-        // Past it, the second row continues.
-        assert_eq!(row_fill(0.9, &widths, 0), 100.0);
-        assert!((row_fill(0.9, &widths, 1) - 35.0).abs() < 1e-4);
-        assert_eq!(row_fill(1.0, &widths, 1), 50.0);
-        // Out of range clamps rather than indexing.
-        assert_eq!(row_fill(1.0, &widths, 9), 0.0);
-    }
-
     #[test]
     fn synthesized_trace_text_is_the_unit_word_not_the_parent_line() {
         let mut cache = TrackCache::default();
@@ -1439,6 +1416,33 @@ mod tests {
             settled
         ));
         assert!(!in_flight(motion::MotionPhase::Idle, settled));
+    }
+
+    /// Line mode never draws the word trail; the word planes keep it.
+    #[test]
+    fn line_mode_never_trails() {
+        let active = motion::MotionPhase::Active {
+            index: 3,
+            alpha: 1.0,
+        };
+        assert!(trail_visible(RenderMode::Word, active, 0.2, false));
+        assert!(trail_visible(RenderMode::Forced, active, 0.2, false));
+        assert!(
+            !trail_visible(RenderMode::Line, active, 0.2, false),
+            "the teleprompter has no camera move to trace"
+        );
+        // The other gates still apply on the word planes.
+        assert!(!trail_visible(RenderMode::Word, active, 1.0, false));
+        assert!(!trail_visible(RenderMode::Word, active, 0.2, true));
+        assert!(!trail_visible(
+            RenderMode::Word,
+            motion::MotionPhase::Active {
+                index: 0,
+                alpha: 1.0
+            },
+            0.2,
+            false
+        ));
     }
 
     /// Half the font size per character: a stand-in for GDI text extents.

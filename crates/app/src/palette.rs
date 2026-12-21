@@ -2,8 +2,16 @@
 //! dark-clamped so white lyric text keeps its contrast, with the Mist palette
 //! as the fallback when a track has no thumbnail.
 //!
+//! The named fullscreen theme (always active - the default is the first) now
+//! owns the backdrop gradient, so it overrides this artwork-derived palette at
+//! runtime. The extraction is kept, tested and allowed to be unwired rather
+//! than deleted: it is the palette the theme overrides, and a future theme-less
+//! mode would use it again.
+//!
 //! All colours are sRGB triples. The shader receives them as `0xRRGGBB`
 //! words; nothing here depends on the track, so any cover exercises it.
+
+#![allow(dead_code)]
 
 use island_core::Artwork;
 

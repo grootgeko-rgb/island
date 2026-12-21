@@ -47,6 +47,13 @@ const PAUSED_HOLD_MS: u64 = HOLD_AFTER_END_MS + FADE_OUT_MS;
 /// next unit still reads as a neighbour instead of the next lyric.
 const NEIGHBOR_FADE_MS: u64 = 1_500;
 
+/// How long the line-mode teleprompter scroll into a line takes.
+pub const LINE_SCROLL_MS: u64 = 500;
+
+/// Alpha of the line below the centre: the next-line hint, the same 0.08 the
+/// word plane gives its leading neighbour.
+const NEXT_HINT_ALPHA: f32 = 0.08;
+
 /// Forward editorial flow spacing constants (logical px).
 ///
 /// Within a line, two word centres are at least `(w_left + w_right) / 2 +
@@ -314,6 +321,74 @@ impl VisibleWindow {
         }
         self.items[self.len] = (index, alpha);
         self.len += 1;
+    }
+}
+
+/// The teleprompter's scroll at one instant, for line timing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LineScroll {
+    /// The line the stack is scrolling into: the latest line whose scroll
+    /// window has begun (`start - LOOKAHEAD_MS`).
+    pub into: usize,
+    /// Eased progress: 0 = the previous line still centred, 1 = arrived.
+    pub progress: f32,
+}
+
+/// One line of the teleprompter window.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LineSlot {
+    pub index: usize,
+    /// Offset from the screen's vertical centre, logical px: -H above, +H below.
+    pub dy: f32,
+    pub alpha: f32,
+}
+
+/// The lines one line-mode frame draws: previous above, current centred, next
+/// below. Fixed size like [`VisibleWindow`]: rebuilt every frame, never
+/// allocated.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LineWindow {
+    slots: [LineSlot; Self::MAX],
+    len: usize,
+}
+
+impl LineWindow {
+    /// Capacity: previous, current and next.
+    pub const MAX: usize = 3;
+
+    pub fn items(&self) -> &[LineSlot] {
+        &self.slots[..self.len]
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Add one slot unless it is invisible or the window is full.
+    fn push(&mut self, index: usize, dy: f32, alpha: f32) {
+        if alpha < 0.005 || self.len == self.slots.len() {
+            return;
+        }
+        self.slots[self.len] = LineSlot { index, dy, alpha };
+        self.len += 1;
+    }
+}
+
+/// How present a line still is at `at_ms` after it ended: 1 through the hold,
+/// then the 500 ms fade, then gone. The same windows `state` gives the active
+/// unit, so the teleprompter's ghost agrees with the phase machine.
+fn line_presence(end_ms: u64, at_ms: u64) -> f32 {
+    let after = at_ms.saturating_sub(end_ms);
+    if after <= HOLD_AFTER_END_MS {
+        1.0
+    } else if after <= HOLD_AFTER_END_MS + FADE_OUT_MS {
+        1.0 - (after - HOLD_AFTER_END_MS) as f32 / FADE_OUT_MS as f32
+    } else {
+        0.0
     }
 }
 
@@ -898,7 +973,11 @@ impl Track {
             } else {
                 next_start.saturating_sub(self.end_ms(center))
             };
-            Some(if gap > NEIGHBOR_FADE_MS { 0.0 } else { 0.08 })
+            Some(if gap > NEIGHBOR_FADE_MS {
+                0.0
+            } else {
+                NEXT_HINT_ALPHA
+            })
         } else {
             None
         };
@@ -921,6 +1000,88 @@ impl Track {
                     out.push(center + 1, alpha);
                 }
             }
+        }
+        out
+    }
+
+    /// The teleprompter scroll at `at_ms`: the latest line whose scroll window
+    /// has begun, and the eased progress into it.
+    ///
+    /// Each line's scroll starts 30 ms before its start (the camera's
+    /// lookahead) and runs [`LINE_SCROLL_MS`], ease-out cubic. Reduced motion
+    /// snaps at the line's start instead: same end states, no travel.
+    pub fn line_scroll(&self, at_ms: u64, reduced: bool) -> LineScroll {
+        let mut into = 0;
+        for (i, unit) in self.units.iter().enumerate() {
+            if unit.start_ms.saturating_sub(LOOKAHEAD_MS) <= at_ms {
+                into = i;
+            } else {
+                break;
+            }
+        }
+        let Some(start) = self.start_ms(into) else {
+            return LineScroll {
+                into: 0,
+                progress: 0.0,
+            };
+        };
+        let progress = if reduced {
+            if at_ms >= start {
+                1.0
+            } else {
+                0.0
+            }
+        } else {
+            ease_out(
+                at_ms.saturating_sub(start.saturating_sub(LOOKAHEAD_MS)) as f32
+                    / LINE_SCROLL_MS as f32,
+            )
+        };
+        LineScroll { into, progress }
+    }
+
+    /// The vertical teleprompter window at `at_ms`: previous line above,
+    /// current centred, next below, scrolled by the transition into the
+    /// current line. Positions are exactly `-H`, `0` and `+H` at rest, with
+    /// `H = LINE_STEP_Y`.
+    ///
+    /// The alpha of a slot is a function of its position: active at the
+    /// centre, the existing ghost at `-H`, the next hint at `+H`. A line's own
+    /// presence (its hold and 500 ms fade after its end) multiplies in, so a
+    /// finished line leaves exactly when the phase machine says it does.
+    pub fn line_window(&self, at_ms: u64, reduced: bool) -> LineWindow {
+        let mut out = LineWindow::default();
+        if self.units.is_empty() {
+            return out;
+        }
+        // Before the first line, nothing until it is a neighbour.
+        if self.active(at_ms).is_none()
+            && self.start_ms(0).unwrap_or(u64::MAX).saturating_sub(at_ms) > NEIGHBOR_FADE_MS
+        {
+            return out;
+        }
+        let LineScroll { into, progress } = self.line_scroll(at_ms, reduced);
+        let s = progress.clamp(0.0, 1.0);
+        if into >= 1 {
+            let presence = line_presence(self.end_ms(into - 1), at_ms);
+            let outgoing = 1.0 + (previous_alpha(1.0) - 1.0) * s;
+            out.push(into - 1, -LINE_STEP_Y * s, outgoing * presence);
+        }
+        let incoming = NEXT_HINT_ALPHA + (1.0 - NEXT_HINT_ALPHA) * s;
+        out.push(
+            into,
+            LINE_STEP_Y * (1.0 - s),
+            incoming * line_presence(self.end_ms(into), at_ms),
+        );
+        if into + 1 < self.len()
+            && ((s > 0.0 && s < 1.0)
+                || self
+                    .start_ms(into + 1)
+                    .unwrap_or(u64::MAX)
+                    .saturating_sub(at_ms)
+                    <= NEIGHBOR_FADE_MS)
+        {
+            out.push(into + 1, LINE_STEP_Y * (2.0 - s), NEXT_HINT_ALPHA);
         }
         out
     }
@@ -1469,6 +1630,160 @@ mod tests {
         assert_eq!(t.active(9_000).unwrap().index, 2);
         // The last line stays selected after its timestamp.
         assert_eq!(t.active(60_000).unwrap().index, 2);
+    }
+
+    /// A line-timing plane: one unit per line, no synthesis.
+    fn line_plane(lines: &str) -> Track {
+        let l = Lyrics::parse_lrc(lines).unwrap();
+        let mut measure = |t: &str| t.chars().count() as f32 * 90.0;
+        Track::from_lyrics_measured_mode(&l, false, true, &mut measure)
+    }
+
+    /// The scroll curve: starts exactly 30 ms before the line, lasts 500 ms,
+    /// monotone, clamped, ease-out cubic. Reduced motion snaps instead.
+    #[test]
+    fn the_line_scroll_starts_thirty_ms_early_and_takes_500_ms() {
+        let t = line_plane("[00:01.00]a\n[00:06.00]b\n[00:08.00]c\n");
+        assert!(t.is_line_units());
+        assert_eq!(
+            t.line_scroll(0, false),
+            LineScroll {
+                into: 0,
+                progress: 0.0
+            }
+        );
+        // 5970 = 6000 - 30: the scroll into line 1 begins exactly there. Just
+        // before it, line 0 is settled (progress 1 of its own scroll).
+        assert_eq!(
+            t.line_scroll(5_969, false),
+            LineScroll {
+                into: 0,
+                progress: 1.0
+            }
+        );
+        assert_eq!(
+            t.line_scroll(5_970, false),
+            LineScroll {
+                into: 1,
+                progress: 0.0
+            }
+        );
+        let mid = t.line_scroll(6_220, false);
+        assert_eq!(mid.into, 1);
+        assert!((mid.progress - ease_out(0.5)).abs() < 1e-6);
+        assert!(mid.progress > 0.5, "ease-out leads linear at half time");
+        assert_eq!(t.line_scroll(6_470, false).progress, 1.0);
+        assert_eq!(t.line_scroll(7_000, false).progress, 1.0);
+        // Monotone and clamped across the whole window.
+        let mut last = -1.0;
+        for at in 5_970..=6_470 {
+            let p = t.line_scroll(at, false).progress;
+            assert!((0.0..=1.0).contains(&p), "{p} out of range at {at}");
+            assert!(p >= last, "went backwards at {at}");
+            last = p;
+        }
+        // Reduced motion snaps at the start: same end states, no travel.
+        assert_eq!(t.line_scroll(5_999, true).progress, 0.0);
+        assert_eq!(t.line_scroll(6_000, true).progress, 1.0);
+    }
+
+    /// The teleprompter stack: previous at -H, current at 0, next at +H when
+    /// settled, and a continuous slide between them.
+    #[test]
+    fn the_line_window_is_a_teleprompter_stack() {
+        let t = line_plane("[00:01.00]a\n[00:06.00]b\n[00:08.00]c\n");
+        // Settled on line 1: previous at -H (the existing ghost), current at
+        // 0, next at +H (the next hint).
+        let w = t.line_window(6_500, false);
+        let slots = w.items();
+        assert_eq!(slots.len(), 3);
+        assert_eq!(
+            slots[0],
+            LineSlot {
+                index: 0,
+                dy: -LINE_STEP_Y,
+                alpha: previous_alpha(1.0)
+            }
+        );
+        assert_eq!(
+            slots[1],
+            LineSlot {
+                index: 1,
+                dy: 0.0,
+                alpha: 1.0
+            }
+        );
+        assert_eq!(
+            slots[2],
+            LineSlot {
+                index: 2,
+                dy: LINE_STEP_Y,
+                alpha: NEXT_HINT_ALPHA
+            }
+        );
+        // Mid-scroll: outgoing slides up and fades, incoming slides in and
+        // brightens. Each slot is one unit, so no fill or trail can be drawn.
+        let s = ease_out(0.5);
+        let mid = t.line_window(6_220, false);
+        let m = mid.items();
+        assert_eq!(m.len(), 3);
+        assert_eq!(m[0].index, 0);
+        assert!((m[0].dy + LINE_STEP_Y * s).abs() < 1e-4);
+        assert!((m[0].alpha - (1.0 + (previous_alpha(1.0) - 1.0) * s)).abs() < 1e-5);
+        assert_eq!(m[1].index, 1);
+        assert!((m[1].dy - LINE_STEP_Y * (1.0 - s)).abs() < 1e-4);
+        assert!(m[1].alpha > NEXT_HINT_ALPHA && m[1].alpha < 1.0);
+    }
+
+    /// No karaoke fill in line mode: the sung fraction sweeps through a line,
+    /// but the teleprompter window is a function of position only. Two
+    /// instants with very different fills have the exact same window.
+    #[test]
+    fn the_line_window_never_follows_the_karaoke_fill() {
+        let t = line_plane("[00:01.00]a\n[00:06.00]b\n[00:40.00]c\n");
+        let (early, late) = (6_600, 7_400);
+        assert!(
+            t.unit_fill(1, early) < t.unit_fill(1, late),
+            "the fill must actually move between the samples"
+        );
+        assert_eq!(
+            t.line_window(early, false),
+            t.line_window(late, false),
+            "the window must not sweep with the fill"
+        );
+        // Every slot is a whole unit at one alpha: nothing per-word to fill.
+        for slot in t.line_window(8_000, false).items() {
+            assert!(slot.alpha > 0.0 && slot.alpha <= 1.0);
+        }
+    }
+
+    /// The line below is drawn only when it is a neighbour, or once its scroll
+    /// has begun.
+    #[test]
+    fn the_next_line_appears_only_as_a_neighbour() {
+        let t = line_plane("[00:01.00]a\n[00:06.00]b\n[00:40.00]c\n");
+        // After b settles, c is 33 s away: no next slot.
+        assert_eq!(t.line_window(6_500, false).len(), 2);
+        // Within 1500 ms it shows as the +H hint.
+        let w = t.line_window(38_500, false);
+        assert_eq!(w.items().last().unwrap().index, 2);
+        assert_eq!(w.items().last().unwrap().dy, LINE_STEP_Y);
+        // At the scroll start it is the incoming line, still at +H.
+        let w = t.line_window(39_970, false);
+        assert_eq!(w.items().last().unwrap().index, 2);
+        assert_eq!(w.items().last().unwrap().dy, LINE_STEP_Y);
+    }
+
+    /// A finished line holds, fades over 500 ms and leaves; it never pops
+    /// back before the next scroll.
+    #[test]
+    fn a_finished_line_fades_out_of_the_stack() {
+        let t = line_plane("[00:01.00]a\n[00:06.00]b\n");
+        // b's end is the 4 s cap at 10 s; hold to 11.5 s.
+        assert_eq!(t.end_ms(1), 10_000);
+        assert!((t.line_window(9_000, false).items()[0].alpha - 1.0).abs() < 1e-5);
+        assert!((t.line_window(11_750, false).items()[0].alpha - 0.5).abs() < 1e-5);
+        assert!(t.line_window(12_500, false).is_empty());
     }
 
     #[test]

@@ -14,6 +14,11 @@ pub struct Theme {
     /// this compositor does not do yet — so it is one token away, not one
     /// refactor away.
     pub surface: Color,
+    /// The island body as a four-stop gradient, painted across the shape
+    /// instead of `surface` when present. The app fills it from the active
+    /// named theme, so the compact island carries the same palette as the
+    /// fullscreen surface; `None` keeps the flat `surface`.
+    pub backdrop: Option<[Color; 4]>,
     /// 1 px hairline on the shape outline. Non-negotiable on white — without it
     /// a white island disappears into a white wallpaper.
     pub surface_edge: Color,
@@ -42,6 +47,7 @@ pub fn default_accent() -> Color {
 pub fn light() -> Theme {
     Theme {
         surface: Color::rgb8(0xFF, 0xFF, 0xFF),
+        backdrop: None,
         // Bumped from 8%: on a white desktop an all-white card with a faint
         // edge reads as one flat white blob, which is exactly how the first
         // live build looked.

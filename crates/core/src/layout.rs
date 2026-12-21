@@ -78,10 +78,13 @@ pub enum Draw {
     /// `Fill` because it is the one layer that never changes once the shape has
     /// settled: the renderer caches it together with the shadow and the ring,
     /// and anything that is *not* the body can be redrawn on top of that cache.
+    /// `backdrop`, when present, is a four-stop gradient painted across the
+    /// shape instead of the flat `color` (the named-theme island surface).
     Body {
         rect: Rect,
         radii: Radii,
         color: Color,
+        backdrop: Option<[Color; 4]>,
     },
     /// 1 px outline. Load-bearing on a white island: without it the shape
     /// dissolves into a light wallpaper.
@@ -193,6 +196,7 @@ pub fn build(state: &State<'_>, theme: &Theme) -> Vec<Draw> {
         rect: outer,
         radii: Radii::all(radius),
         color: theme.surface,
+        backdrop: theme.backdrop,
     });
 
     // Artwork: circle → rounded square, on the same curve as the window.

@@ -13,16 +13,13 @@ pub const HEIGHT: usize = 135;
 /// Pixels per unit of the normalized coordinate system.
 pub const SCALE: f32 = 100.0;
 
-/// The Mist palette, dark to light.
-const PALETTE: [[u8; 3]; 4] = [
-    [0x0b, 0x0c, 0x10],
-    [0x49, 0x48, 0x78],
-    [0xa7, 0x8a, 0xcb],
-    [0xd8, 0xc2, 0xf3],
-];
+/// The default palette: the first named theme (Mist · Lilac Orbs), dark to
+/// light. The shader itself takes any four-stop palette - the active named
+/// theme's gradient - so this is only the fallback and the reduced-motion base.
+const DEFAULT_PALETTE: [[u8; 3]; 4] = crate::themes::THEMES[0].gradient;
 
-/// The solid backdrop for reduced motion: the palette's dark end.
-pub const BASE: [u8; 3] = PALETTE[0];
+/// The solid backdrop for reduced motion: the default palette's dark end.
+pub const BASE: [u8; 3] = DEFAULT_PALETTE[0];
 
 /// Drift speed, in normalized units per second (`r=t*.26`).
 pub const DRIFT_PER_SEC: f32 = 0.26;
@@ -99,12 +96,14 @@ pub fn vignette(d: f32) -> f32 {
     1.0 - 0.45 * t * t * (3.0 - 2.0 * t)
 }
 
-/// Palette lookup: `n` in band units (0..3) with linear interpolation.
-pub fn shade(n: f32) -> [u8; 3] {
+/// Palette lookup: `n` in band units (0..3) with linear interpolation. The
+/// palette is the active theme's four gradient stops, so the backdrop is the
+/// named look, not a fixed Mist.
+pub fn shade(palette: &[[u8; 3]; 4], n: f32) -> [u8; 3] {
     let l = (n * 3.0).clamp(0.0, 2.999);
     let i = l as usize;
     let f = l - i as f32;
-    let (a, b) = (PALETTE[i], PALETTE[i + 1]);
+    let (a, b) = (palette[i], palette[i + 1]);
     [
         (a[0] as f32 + (b[0] as f32 - a[0] as f32) * f).round() as u8,
         (a[1] as f32 + (b[1] as f32 - a[1] as f32) * f).round() as u8,
@@ -167,7 +166,13 @@ impl Mist {
     /// `ripple` is `(phase, amplitude)` while a ripple is alive. The ripple
     /// branch is one bool checked per pixel; it is uniform for the whole frame,
     /// so the predictor skips the exp entirely when no ripple is running.
-    pub fn render(&mut self, buf: &mut [u8], drift: f32, beat: Option<(f32, f32)>) {
+    pub fn render(
+        &mut self,
+        buf: &mut [u8],
+        drift: f32,
+        beat: Option<(f32, f32)>,
+        palette: &[[u8; 3]; 4],
+    ) {
         assert_eq!(buf.len(), self.w * self.h * 4);
         let (w, h, scale) = (self.w, self.h, self.scale);
         let (cx, cy) = (w as f32 * 0.5, h as f32 * 0.5);
@@ -202,7 +207,7 @@ impl Mist {
                 } else {
                     n
                 };
-                let [r, g, b] = shade(n);
+                let [r, g, b] = shade(palette, n);
                 let vig = vignette(d);
                 let o = i * 4;
                 buf[o] = (b as f32 * vig).round() as u8;
@@ -263,12 +268,33 @@ mod tests {
 
     #[test]
     fn the_palette_walks_from_dark_to_highlight() {
-        assert_eq!(shade(-0.5), PALETTE[0]);
-        assert_eq!(shade(0.0), PALETTE[0]);
-        assert_eq!(shade(1.0 / 3.0), PALETTE[1], "exact band boundary");
-        assert_eq!(shade(2.0 / 3.0), PALETTE[2]);
-        assert_eq!(shade(1.0), PALETTE[3]);
-        assert_eq!(shade(5.0), PALETTE[3], "clamped at the top");
+        assert_eq!(shade(&DEFAULT_PALETTE, -0.5), DEFAULT_PALETTE[0]);
+        assert_eq!(shade(&DEFAULT_PALETTE, 0.0), DEFAULT_PALETTE[0]);
+        assert_eq!(
+            shade(&DEFAULT_PALETTE, 1.0 / 3.0),
+            DEFAULT_PALETTE[1],
+            "exact band boundary"
+        );
+        assert_eq!(shade(&DEFAULT_PALETTE, 2.0 / 3.0), DEFAULT_PALETTE[2]);
+        assert_eq!(shade(&DEFAULT_PALETTE, 1.0), DEFAULT_PALETTE[3]);
+        assert_eq!(
+            shade(&DEFAULT_PALETTE, 5.0),
+            DEFAULT_PALETTE[3],
+            "clamped at the top"
+        );
+    }
+
+    /// The backdrop palette is the active theme's, not a fixed Mist: every
+    /// named theme's four stops come back exactly at the band boundaries.
+    #[test]
+    fn the_shader_reproduces_each_named_theme() {
+        for theme in crate::themes::THEMES {
+            let p = &theme.gradient;
+            for k in 0..4 {
+                assert_eq!(shade(p, k as f32 / 3.0), p[k], "{} stop {k}", theme.name);
+            }
+            assert_eq!(shade(p, 1.0), p[3], "{} top", theme.name);
+        }
     }
 
     #[test]
@@ -301,8 +327,8 @@ mod tests {
         let mut m = Mist::new(16, 9, 3.0);
         let mut a = vec![0u8; 16 * 9 * 4];
         let mut b = vec![0u8; 16 * 9 * 4];
-        m.render(&mut a, 0.4, None);
-        m.render(&mut b, 0.4, None);
+        m.render(&mut a, 0.4, None, &DEFAULT_PALETTE);
+        m.render(&mut b, 0.4, None, &DEFAULT_PALETTE);
         assert_eq!(a, b);
         for px in a.chunks_exact(4) {
             assert_eq!(px[3], 255);
@@ -317,8 +343,8 @@ mod tests {
         let mut m = Mist::new(w, h, 6.0);
         let mut plain = vec![0u8; w * h * 4];
         let mut beat = vec![0u8; w * h * 4];
-        m.render(&mut plain, 0.3, None);
-        m.render(&mut beat, 0.3, Some((0.0, 1.0)));
+        m.render(&mut plain, 0.3, None, &DEFAULT_PALETTE);
+        m.render(&mut beat, 0.3, Some((0.0, 1.0)), &DEFAULT_PALETTE);
         let delta = |buf: &[u8], x: usize, y: usize| {
             let o = (y * w + x) * 4;
             (buf[o] as i32 - plain[o] as i32).abs()
@@ -337,8 +363,8 @@ mod tests {
         let mut m = Mist::new(w, h, 4.0);
         let mut plain = vec![0u8; w * h * 4];
         let mut zero = vec![0u8; w * h * 4];
-        m.render(&mut plain, 0.9, None);
-        m.render(&mut zero, 0.9, Some((0.2, 0.0)));
+        m.render(&mut plain, 0.9, None, &DEFAULT_PALETTE);
+        m.render(&mut zero, 0.9, Some((0.2, 0.0)), &DEFAULT_PALETTE);
         assert_eq!(plain, zero);
     }
 
@@ -349,7 +375,7 @@ mod tests {
         let (w, h, scale, drift) = (9, 7, 4.0, 0.37);
         let mut m = Mist::new(w, h, scale);
         let mut buf = vec![0u8; w * h * 4];
-        m.render(&mut buf, drift, None);
+        m.render(&mut buf, drift, None, &DEFAULT_PALETTE);
         let near = |a: u8, b: u8, what: &str, x: usize, y: usize| {
             assert!(
                 (a as i32 - b as i32).abs() <= 1,
@@ -361,7 +387,7 @@ mod tests {
                 let u = (x as f32 + 0.5 - w as f32 * 0.5) / scale;
                 let v = (y as f32 + 0.5 - h as f32 * 0.5) / scale;
                 let d = (u * u + v * v).sqrt();
-                let [r, g, b] = shade(plasma(u, v, drift));
+                let [r, g, b] = shade(&DEFAULT_PALETTE, plasma(u, v, drift));
                 let vig = vignette(d);
                 let o = (y * w + x) * 4;
                 near(buf[o], (b as f32 * vig).round() as u8, "blue", x, y);

@@ -44,6 +44,42 @@ impl NamedTheme {
     pub fn trail(&self) -> [u8; 3] {
         self.text
     }
+
+    /// The four gradient stops as core colours, dark to light.
+    pub fn stops(&self) -> [island_core::geometry::Color; 4] {
+        self.gradient
+            .map(|c| island_core::geometry::Color::rgb8(c[0], c[1], c[2]))
+    }
+
+    /// The island-surface theme for this look: the compact pill and the band
+    /// take the named theme's gradient, ink and accent, exactly as the
+    /// fullscreen surface does.
+    ///
+    /// Reduced motion keeps the same tokens but flattens the body to stop 0:
+    /// a static fill, no gradient. The secondary and control alphas are
+    /// derived from the ink rather than being new colours, so the named values
+    /// stay exact.
+    pub fn island_theme(&self, reduced: bool) -> island_core::theme::Theme {
+        use island_core::geometry::Color;
+        let ink = Color::rgb8(self.text[0], self.text[1], self.text[2]);
+        let base = Color::rgb8(
+            self.gradient[0][0],
+            self.gradient[0][1],
+            self.gradient[0][2],
+        );
+        island_core::theme::Theme {
+            surface: base,
+            backdrop: (!reduced).then(|| self.stops()),
+            surface_edge: ink.with_alpha(0.16),
+            shadow: Color::BLACK.with_alpha(0.30),
+            text_primary: ink,
+            text_secondary: ink.with_alpha(0.72),
+            accent: Color::rgb8(self.accent[0], self.accent[1], self.accent[2]),
+            unsung: ink.with_alpha(0.22),
+            scrub: ink.with_alpha(0.28),
+            meter: ink.with_alpha(0.55),
+        }
+    }
 }
 
 /// The three looks, in list order.
@@ -140,6 +176,67 @@ mod tests {
         assert_eq!(mist.hud_secondary, [0xaa, 0xaa, 0xb5]);
         assert_eq!(mist.base(), [0x0b, 0x0c, 0x10]);
         assert_eq!(mist.trail(), mist.text);
+    }
+
+    /// Each named look maps to its four gradient stops: the theme is the
+    /// whole background gradient, not just its darkest stop.
+    #[test]
+    fn every_theme_maps_to_its_four_stops() {
+        let expected: [[[u8; 3]; 4]; 3] = [
+            [
+                [0x0b, 0x0c, 0x10],
+                [0x49, 0x48, 0x78],
+                [0xa7, 0x8a, 0xcb],
+                [0xd8, 0xc2, 0xf3],
+            ],
+            [
+                [0x3a, 0x5b, 0xff],
+                [0xff, 0x4f, 0x7b],
+                [0xff, 0xb8, 0x00],
+                [0xf6, 0xf1, 0xe7],
+            ],
+            [
+                [0x08, 0x09, 0x0c],
+                [0x1f, 0x3f, 0xff],
+                [0x47, 0xc6, 0xff],
+                [0xd9, 0xfb, 0xff],
+            ],
+        ];
+        for (t, want) in THEMES.iter().zip(expected) {
+            assert_eq!(t.gradient, want, "{}", t.name);
+        }
+    }
+
+    /// The compact island takes the named look exactly: gradient body, ink and
+    /// accent. Reduced motion flattens the body to stop 0.
+    #[test]
+    fn the_compact_island_takes_the_named_theme() {
+        use island_core::geometry::Color;
+        for t in THEMES {
+            let island = t.island_theme(false);
+            assert_eq!(island.backdrop, Some(t.stops()), "{}", t.name);
+            assert_eq!(
+                island.accent,
+                Color::rgb8(t.accent[0], t.accent[1], t.accent[2])
+            );
+            assert_eq!(
+                island.text_primary,
+                Color::rgb8(t.text[0], t.text[1], t.text[2])
+            );
+            assert_eq!(
+                island.surface,
+                Color::rgb8(t.gradient[0][0], t.gradient[0][1], t.gradient[0][2])
+            );
+            let reduced = t.island_theme(true);
+            assert_eq!(reduced.backdrop, None, "reduced motion is stop 0 flat");
+            assert_eq!(reduced.surface, island.surface);
+            assert_eq!(reduced.text_primary, island.text_primary);
+        }
+        // Default = the first theme.
+        assert_eq!(
+            THEMES[0].island_theme(false).backdrop,
+            Some(THEMES[0].stops())
+        );
     }
 
     #[test]

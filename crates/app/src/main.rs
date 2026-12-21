@@ -413,9 +413,8 @@ pub(crate) fn lyric_trace_fields(
 }
 
 /// One `[trace] lyric` line, the M3 format byte for byte plus the additive
-/// `mode` field. The gate lives in `LyricTrace`; this is only the shape, so
-/// both emitters (UI thread in GDI mode, render thread in D3D mode) produce
-/// identical lines.
+/// `mode` field. `scroll`, when the line plane has one, is appended as another
+/// additive field - the base format string is untouched.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn lyric_trace_line(
     t: u64,
@@ -429,12 +428,18 @@ pub(crate) fn lyric_trace_line(
     lyric_offset: f64,
     track_offset: f64,
     mode: &str,
+    scroll: Option<f32>,
 ) -> String {
-    format!(
+    let mut out = format!(
         "lyric t={t} raw={position_ms:.0} g={lyric_offset:.0} r={track_offset:.0} eff={at_ms} sel={sel} drawn={drawn} fill={fill:.3} next={} text={} mode={mode}",
         next.map_or_else(|| "-".to_string(), |i| i.to_string()),
         trace_text(text),
-    )
+    );
+    if let Some(scroll) = scroll {
+        use std::fmt::Write;
+        let _ = write!(out, " scroll={scroll:.2}");
+    }
+    out
 }
 
 /// Quote a lyric for the trace without touching its script.
@@ -520,8 +525,8 @@ fn compose_frame(
     raster: &mut text::TextRaster,
     renderer: &mut render::Renderer,
     cover: Option<&island_core::Artwork>,
+    theme: &island_core::theme::Theme,
 ) {
-    let theme = island_core::theme::light();
     let state = layout::State {
         expand: scene.expand,
         title: scene.title,
@@ -536,7 +541,7 @@ fn compose_frame(
     };
     // One draw list drives everything: shapes here, text just after. The layout
     // owns positions and colours so the two passes cannot disagree.
-    let draws = layout::build(&state, &theme);
+    let draws = layout::build(&state, theme);
 
     let show = scene.shown.clamp(0.0, 1.0);
     let lift = (1.0 - show) * 7.0;
@@ -633,11 +638,9 @@ struct App {
     /// Onset cursor for the snapshot. The GDI painter keeps its own, so the
     /// two never consume each other's onsets.
     d3d_beat_seq: u32,
-    /// Gradient stops for the liquid backdrop (`0xRRGGBB`), and the cover
-    /// identity they were derived from. Recomputed only when that identity
-    /// changes: extraction walks the whole thumbnail.
+    /// Gradient stops for the liquid backdrop (`0xRRGGBB`), from the active
+    /// named theme. Republished whenever the theme changes.
     d3d_palette: [u32; 4],
-    d3d_palette_key: Option<String>,
 
     expand: Animated,
     shown: Animated,
@@ -704,6 +707,9 @@ struct App {
     timing_mode: timing::TimingMode,
     /// The persisted named fullscreen theme, an index into `themes::THEMES`.
     theme: usize,
+    /// The `(theme, reduced)` the compact island last painted with, so a theme
+    /// change is traced once instead of every frame.
+    island_theme_key: Option<(usize, bool)>,
     /// The fullscreen control bar's visibility state.
     bar: controls::BarState,
     /// Whether the bar was visible at the last frame, so its expiry repaints
@@ -802,8 +808,7 @@ impl App {
                 d3d_doc_dirty: true,
                 d3d_failed: false,
                 d3d_beat_seq: 0,
-                d3d_palette: palette::fallback().map(palette::pack),
-                d3d_palette_key: None,
+                d3d_palette: themes::THEMES[0].gradient.map(palette::pack),
                 expand: Animated::new(0.0),
                 shown: Animated::new(0.0),
                 open: opts.selftest,
@@ -842,7 +847,8 @@ impl App {
                 hud_offset: 0.0,
                 lyric_trace: LyricTrace::default(),
                 timing_mode: settings.timing_mode,
-                theme: settings.theme,
+                theme: settings.theme % themes::THEMES.len(),
+                island_theme_key: None,
                 bar: controls::BarState::default(),
                 bar_shown: false,
                 script: opts.script,
@@ -920,6 +926,23 @@ impl App {
         // owned by `bitmap`, recreated whenever the size changes.
         let buf = unsafe { std::slice::from_raw_parts_mut(self.bits, len) };
         let now = Instant::now();
+        // The compact surface follows the same named theme and the same
+        // reduced-motion rule as the fullscreen one. Traced once per change,
+        // so a theme switch is visible in the log without flooding it.
+        let reduced = fullscreen::reduced_motion();
+        if self.island_theme_key != Some((self.theme, reduced)) {
+            self.island_theme_key = Some((self.theme, reduced));
+            let named = themes::theme(self.theme);
+            trace(&format!(
+                "island theme index={} name={} stop0=#{:02x}{:02x}{:02x} reduced={}",
+                self.theme,
+                named.name,
+                named.gradient[0][0],
+                named.gradient[0][1],
+                named.gradient[0][2],
+                reduced
+            ));
+        }
         // What the island's clock believes, not what the player's status flag
         // says: a browser's flag is wrong often enough that the transport glyph
         // and the level meter must agree with the bar that is actually moving.
@@ -1004,7 +1027,18 @@ impl App {
                     } else {
                         "line"
                     };
-                    self.trace_lyric(t, position_ms, at_ms, sel, drawn, fill, next, &text, mode);
+                    self.trace_lyric(
+                        t,
+                        position_ms,
+                        at_ms,
+                        sel,
+                        drawn,
+                        fill,
+                        next,
+                        &text,
+                        mode,
+                        None,
+                    );
                 }
             }
         } else {
@@ -1034,6 +1068,7 @@ impl App {
             &mut self.raster,
             &mut self.renderer,
             self.cover.as_ref(),
+            &themes::theme(self.theme).island_theme(reduced),
         );
 
         let (sw, _) = screen_size();
@@ -1134,7 +1169,7 @@ impl App {
                 self.dirty = false;
                 let paint_start = Instant::now();
                 let in_flight = self.paint_full(now);
-                self.full.record_frame(paint_start.elapsed());
+                self.full.record_frame(paint_start.elapsed(), self.theme);
                 self.painted = true;
                 // A frozen clock freezes the motion mid-flight too: do not spin
                 // at 60 Hz repainting the same paused frame.
@@ -2123,17 +2158,10 @@ impl App {
             bass_energy = atoms.bass_energy();
         }
         self.d3d_beat_seq = beat_seq;
-        // The backdrop palette changes with the cover, once per track: the
-        // identity the cover cache already uses, so no extra SMTC round trip.
-        let palette_key = format!("{}|{}", self.cover_key, self.cover.is_some());
-        if self.d3d_palette_key.as_deref() != Some(&palette_key) {
-            self.d3d_palette_key = Some(palette_key);
-            let stops = match &self.cover {
-                Some(art) => palette::from_artwork(art),
-                None => palette::fallback(),
-            };
-            self.d3d_palette = stops.map(palette::pack);
-        }
+        // The named theme owns the backdrop: its four stops are the liquid/orb
+        // palette, exact and unclamped. A named theme is always active (the
+        // default is the first), so it overrides the album-art-derived palette.
+        self.d3d_palette = themes::theme(self.theme).gradient.map(palette::pack);
         self.d3d_snap.store(d3d::Snapshot {
             // `store` writes the payload; a published snapshot is by
             // definition valid and the reader derives that from the sequence.
@@ -2189,6 +2217,7 @@ impl App {
             self.lyrics.as_ref(),
             self.lyrics_generation,
             mode,
+            self.theme,
             themes::theme(self.theme),
             at_ms,
             is_playing,
@@ -2201,7 +2230,13 @@ impl App {
         // The M3 lyric trace used to die at the band: frame() returns before
         // the band's paint. Same gate and same format here, so fullscreen
         // motion is observable under ISLAND_TRACE=1 too.
-        self.trace_fullscreen_lyric(position_ms, at_ms, painted.phase, painted.line);
+        self.trace_fullscreen_lyric(
+            position_ms,
+            at_ms,
+            painted.phase,
+            painted.line,
+            painted.scroll,
+        );
         painted.in_flight
     }
 
@@ -2241,6 +2276,7 @@ impl App {
         at_ms: u64,
         phase: island_core::motion::MotionPhase,
         line: Option<usize>,
+        scroll: Option<f32>,
     ) {
         use island_core::motion::MotionPhase;
         if std::env::var_os("ISLAND_TRACE").is_none() {
@@ -2261,11 +2297,23 @@ impl App {
             .zip(line)
             .and_then(|(l, i)| l.next_index(i));
         let mode = self.render_mode().map_or("line", |m| m.label());
-        self.trace_lyric(t, position_ms, at_ms, sel, drawn, fill, next, &text, mode);
+        self.trace_lyric(
+            t,
+            position_ms,
+            at_ms,
+            sel,
+            drawn,
+            fill,
+            next,
+            &text,
+            mode,
+            scroll,
+        );
     }
 
     /// One `[trace] lyric` line, the M3 format byte for byte plus the additive
-    /// `mode` field. The gate lives in `LyricTrace`, so the band and the
+    /// `mode` field, and `scroll=` only when line mode has a teleprompter
+    /// progress to report. The gate lives in `LyricTrace`, so the band and the
     /// fullscreen surface behave the same.
     #[allow(clippy::too_many_arguments)]
     fn trace_lyric(
@@ -2279,6 +2327,7 @@ impl App {
         next: Option<usize>,
         text: &str,
         mode: &str,
+        scroll: Option<f32>,
     ) {
         trace(&lyric_trace_line(
             t,
@@ -2292,6 +2341,7 @@ impl App {
             self.lyric_offset,
             self.track_offset,
             mode,
+            scroll,
         ));
     }
 
@@ -3553,6 +3603,7 @@ mod tests {
             raster,
             &mut renderer,
             cover,
+            &island_core::theme::light(),
         );
     }
 
@@ -4044,6 +4095,7 @@ mod tests {
             0.0,
             0.0,
             "word",
+            None,
         );
         assert!(
             out.starts_with("lyric t=1000 raw=1500 g=0 r=0 eff=1500 sel=0 drawn=0 fill="),
@@ -4057,14 +4109,31 @@ mod tests {
     #[test]
     fn the_lyric_trace_keeps_the_text_verbatim() {
         let text = "മോഹം പൂത്തേൻ നെഞ്ചിന്നുള്ളിൽ മഴ പോലെ";
-        let out = lyric_trace_line(1, 2.0, 3, 0, 0, 0.5, None, text, 0.0, 0.0, "line");
+        let out = lyric_trace_line(1, 2.0, 3, 0, 0, 0.5, None, text, 0.0, 0.0, "line", None);
         assert!(out.contains(text), "{out}");
         assert!(out.ends_with(" mode=line"), "{out}");
         // Latin is untouched too, never transliterated into or out of.
         let latin = "Moham Poothen Nenchinnullil Mazha Pole";
-        let out = lyric_trace_line(1, 2.0, 3, 0, 0, 0.5, None, latin, 0.0, 0.0, "word");
+        let out = lyric_trace_line(1, 2.0, 3, 0, 0, 0.5, None, latin, 0.0, 0.0, "word", None);
         assert!(out.contains(latin), "{out}");
         assert!(out.ends_with(" mode=word"), "{out}");
+        // The teleprompter progress is additive: every existing field and the
+        // format string stay exactly as they were.
+        let out = lyric_trace_line(
+            1,
+            2.0,
+            3,
+            0,
+            0,
+            0.5,
+            None,
+            text,
+            0.0,
+            0.0,
+            "line",
+            Some(0.42),
+        );
+        assert!(out.ends_with(" mode=line scroll=0.42"), "{out}");
     }
 
     #[test]
@@ -4088,6 +4157,40 @@ mod tests {
             ink > 40,
             "expected title and artist ink, found {ink} dark pixels"
         );
+    }
+
+    /// The compact island takes the active named theme: the default (Mist) is
+    /// a dark island where the light theme is white, and another theme paints
+    /// a different surface.
+    #[test]
+    fn the_compact_island_uses_the_named_theme() {
+        let mut raster = text::TextRaster::new();
+        let (w, h) = canvas(0.0);
+        let mut compose = |buf: &mut [u32], index: usize| {
+            compose_frame(
+                buf,
+                render::Surface::new(w, h, MARGIN as f32, 1.0),
+                &scene(0.0, None),
+                &mut raster,
+                &mut render::Renderer::new(),
+                None,
+                &themes::theme(index).island_theme(false),
+            );
+        };
+        let mut buf = vec![0u32; (w * h) as usize];
+        compose(&mut buf, 0);
+        // Left of the text column, above the meter lane: pure body, and on the
+        // dark end of the gradient.
+        let p = buf[((h / 2) * w + 50) as usize];
+        assert!(p >> 24 > 0, "the pill must be painted");
+        assert!(
+            ((p >> 16) & 0xFF) < 0x80,
+            "Mist is a dark island at its base, got {:#x}",
+            p
+        );
+        let mut other = vec![0u32; (w * h) as usize];
+        compose(&mut other, 1);
+        assert_ne!(buf, other, "a theme switch must change the surface");
     }
 
     #[test]

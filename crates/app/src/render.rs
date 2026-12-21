@@ -216,6 +216,16 @@ fn radius_of(radii: Radii) -> f32 {
     (radii.tl + radii.tr + radii.br + radii.bl) * 0.25
 }
 
+/// Four-stop gradient lookup: `t` in `0..=1` walks stop 0 → stop 3 with linear
+/// interpolation between neighbours, the same curve as the fullscreen shader's
+/// `gradient(n)`. Shared with the tests, which pin the exact theme colours at
+/// the band boundaries.
+pub fn sample_stops(stops: [Color; 4], t: f32) -> Color {
+    let x = t.clamp(0.0, 1.0) * 3.0;
+    let i = (x.floor() as usize).min(2);
+    stops[i].lerp(stops[i + 1], x - i as f32)
+}
+
 /// Rounded-rect helper: `rect` is already in surface coordinates. Shared with
 /// the tray icon, which is the same shape at 16-32 px.
 pub(crate) fn fill_round(
@@ -236,6 +246,44 @@ pub(crate) fn fill_round(
     spans(rect, 1.0, w, h, |x, y, sx, sy| {
         let sd = sd_round_box(sx - cx, sy - cy, hw, hh, r);
         plot(buf, w, x, y, coverage(sd) * master, color);
+    });
+}
+
+/// The compact island's theme backdrop: the same rounded rect, filled with a
+/// four-stop gradient sampled along the rect's diagonal. Stop 0 sits at the
+/// top-left corner, stop 3 at the bottom-right, so every theme colour appears
+/// exactly rather than being averaged away.
+fn fill_round_gradient(
+    buf: &mut [u32],
+    w: u32,
+    h: u32,
+    rect: Rect,
+    radii: Radii,
+    stops: [Color; 4],
+    master: f32,
+) {
+    if rect.w <= 0.0 || rect.h <= 0.0 {
+        return;
+    }
+    let (cx, cy) = (rect.mid_x(), rect.mid_y());
+    let (hw, hh) = (rect.w * 0.5, rect.h * 0.5);
+    let r = radius_of(radii);
+    spans(rect, 1.0, w, h, |x, y, sx, sy| {
+        let sd = sd_round_box(sx - cx, sy - cy, hw, hh, r);
+        let cov = coverage(sd);
+        if cov <= 0.0 {
+            return;
+        }
+        let u = ((sx - rect.x) / rect.w).clamp(0.0, 1.0);
+        let v = ((sy - rect.y) / rect.h).clamp(0.0, 1.0);
+        plot(
+            buf,
+            w,
+            x,
+            y,
+            cov * master,
+            sample_stops(stops, (u + v) * 0.5),
+        );
     });
 }
 
@@ -431,10 +479,25 @@ impl<'a> Painter<'a> {
                     plot(px, w, x, y, halo * halo * master, *color);
                 });
             }
-            Draw::Fill { rect, radii, color } | Draw::Body { rect, radii, color } => {
+            Draw::Fill { rect, radii, color } => {
                 let r = self.map(*rect);
                 let radii = self.scaled(*radii);
                 fill_round(&mut *self.px, w, h, r, radii, *color, master);
+            }
+            Draw::Body {
+                rect,
+                radii,
+                color,
+                backdrop,
+            } => {
+                let r = self.map(*rect);
+                let radii = self.scaled(*radii);
+                match backdrop {
+                    Some(stops) => {
+                        fill_round_gradient(&mut *self.px, w, h, r, radii, *stops, master)
+                    }
+                    None => fill_round(&mut *self.px, w, h, r, radii, *color, master),
+                }
             }
             Draw::Ring {
                 rect,
@@ -534,11 +597,43 @@ fn is_chrome(d: &Draw) -> bool {
     )
 }
 
+/// One FNV-1a step, used to fold the chrome's colours into its cache key.
+fn fnv(mut hash: u64, v: u32) -> u64 {
+    hash ^= v as u64;
+    hash.wrapping_mul(0x0000_0100_0000_01b3)
+}
+
+/// The chrome's identity: the body's corner radius and everything it paints
+/// (the flat fill or the four gradient stops). A theme change must miss the
+/// cache, or the previous look would be copied back over the new one.
+fn chrome_key(draws: &[Draw]) -> u64 {
+    let mut key = 0xcbf2_9ce4_8422_2325; // FNV-1a offset basis
+    for d in draws {
+        if let Draw::Body {
+            radii,
+            color,
+            backdrop,
+            ..
+        } = d
+        {
+            key = fnv(key, radii.tl.to_bits());
+            let colors = std::iter::once(*color).chain(backdrop.iter().flatten().copied());
+            for c in colors {
+                for channel in [c.r, c.g, c.b, c.a] {
+                    key = fnv(key, channel.to_bits());
+                }
+            }
+        }
+    }
+    key
+}
+
 struct Chrome {
     w: u32,
     h: u32,
-    /// Corner radius in device pixels, bit-cast: the shape's other dimension.
-    key: u32,
+    /// Corner radius, fill colour and gradient stops bit-hashed: the shape's
+    /// identity plus everything the body paints.
+    key: u64,
     px: Vec<u32>,
 }
 
@@ -597,13 +692,7 @@ impl Renderer {
         // The chrome is only reusable at rest: while the card fades or slides it
         // is composited at a different alpha and offset every frame.
         let settled = reveal.alpha >= 1.0 && reveal.lift == 0.0;
-        let key = draws
-            .iter()
-            .find_map(|d| match d {
-                Draw::Body { radii, .. } => Some(radii.tl.to_bits()),
-                _ => None,
-            })
-            .unwrap_or(0);
+        let key = chrome_key(draws);
 
         let hit = settled
             && self.cache
@@ -1190,5 +1279,119 @@ mod tests {
         let b2 = two[(60 * w2 + 1480) as usize];
         assert!((b1 >> 16) & 0xFF > 200, "1x body should be white");
         assert!((b2 >> 16) & 0xFF > 200, "2x body should be white");
+    }
+
+    /// The four-stop lookup reproduces the theme stops exactly at the band
+    /// boundaries and interpolates between neighbours.
+    #[test]
+    fn the_theme_gradient_samples_its_exact_stops() {
+        let stops = crate::themes::THEMES[0].stops();
+        for (k, want) in stops.iter().enumerate() {
+            assert_eq!(sample_stops(stops, k as f32 / 3.0), *want, "stop {k}");
+        }
+        assert_eq!(sample_stops(stops, -1.0), stops[0], "clamped low");
+        assert_eq!(sample_stops(stops, 5.0), stops[3], "clamped high");
+        assert_eq!(sample_stops(stops, 1.0 / 6.0), stops[0].lerp(stops[1], 0.5));
+    }
+
+    /// The compact body is the named theme's gradient: each pixel is the
+    /// four-stop lookup at its own diagonal position. Reduced motion is a flat
+    /// stop 0.
+    #[test]
+    fn the_compact_body_paints_the_theme_gradient() {
+        let named = &crate::themes::THEMES[0];
+        let state = layout::State {
+            expand: 0.0,
+            ..Default::default()
+        };
+        let (w, h) = (232u32, 66u32);
+        let buf = render(
+            w,
+            h,
+            &layout::build(&state, &named.island_theme(false)),
+            Reveal::SHOWN,
+        );
+        let at = |x: u32, y: u32| buf[(y * w + x) as usize];
+        let channels = |p: u32| {
+            (
+                ((p >> 16) & 0xFF) as f32 / 255.0,
+                ((p >> 8) & 0xFF) as f32 / 255.0,
+                (p & 0xFF) as f32 / 255.0,
+            )
+        };
+        // Device (x, y) maps to logical (x - margin, y - margin) inside the
+        // 200 x 34 body.
+        let check = |x: u32, y: u32| {
+            // Pixel centres, exactly as the painter samples them.
+            let (u, v) = (
+                (x as f32 + 0.5 - 16.0) / 200.0,
+                (y as f32 + 0.5 - 16.0) / 34.0,
+            );
+            let want = sample_stops(named.stops(), (u + v) * 0.5);
+            let (r, g, b) = channels(at(x, y));
+            assert!(
+                (r - want.r).abs() < 0.01 && (g - want.g).abs() < 0.01 && (b - want.b).abs() < 0.01,
+                "at {x},{y}: got {r},{g},{b}, want {want:?}"
+            );
+        };
+        check(50, 25);
+        check(150, 25);
+        // Left and right differ: it is a gradient, not one flat colour.
+        assert_ne!(at(50, 25), at(150, 25));
+        // Reduced motion: flat stop 0 everywhere inside.
+        let flat_theme = named.island_theme(true);
+        let flat = render(w, h, &layout::build(&state, &flat_theme), Reveal::SHOWN);
+        let base = flat_theme.surface;
+        for (x, y) in [(50u32, 25u32), (150, 25), (100, 20)] {
+            let (r, g, b) = channels(flat[(y * w + x) as usize]);
+            assert!(
+                (r - base.r).abs() < 0.01 && (g - base.g).abs() < 0.01 && (b - base.b).abs() < 0.01,
+                "reduced motion must be flat stop 0 at {x},{y}"
+            );
+        }
+    }
+
+    /// A theme change keeps the shape but changes the body colours: the chrome
+    /// cache must miss, or the old look would be copied back.
+    #[test]
+    fn the_chrome_cache_is_keyed_on_the_body_colours() {
+        let surface = Surface::new(232, 66, 16.0, 1.0);
+        let state = layout::State {
+            expand: 0.0,
+            ..Default::default()
+        };
+        let mut r = Renderer::cached();
+        let mut buf = vec![0u32; 232 * 66];
+        r.draw(
+            &mut buf,
+            surface,
+            &layout::build(&state, &crate::themes::THEMES[0].island_theme(false)),
+            Reveal::SHOWN,
+            None,
+        );
+        let first = r.chrome.as_ref().expect("populated").key;
+        let second = crate::themes::THEMES[1].island_theme(false);
+        let mut fresh = vec![0u32; 232 * 66];
+        draw_shapes(
+            &mut fresh,
+            232,
+            66,
+            &layout::build(&state, &second),
+            16.0,
+            Reveal::SHOWN,
+            None,
+        );
+        r.draw(
+            &mut buf,
+            surface,
+            &layout::build(&state, &second),
+            Reveal::SHOWN,
+            None,
+        );
+        assert_eq!(
+            buf, fresh,
+            "a new theme must be drawn, not copied from the cache"
+        );
+        assert_ne!(r.chrome.as_ref().expect("repopulated").key, first);
     }
 }

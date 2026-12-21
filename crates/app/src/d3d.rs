@@ -39,10 +39,9 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1Image,
-    ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_ALIASED,
-    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
-    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_NONE,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_ROUNDED_RECT,
+    ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
+    D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCompile, D3DCOMPILE_OPTIMIZATION_LEVEL3};
 use windows::Win32::Graphics::Direct3D::{
@@ -84,7 +83,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
 
 use crate::fullscreen::{
     draw_order, drawn_width, fit_font_size, font_floor, trail_pen, trail_pen_alpha, trail_points,
-    wrap_two_lines, FrameRing, MAX_WIDTH_FRACTION, TRAIL_PENS, TRAIL_STEPS, TRAIL_WIDTH,
+    trail_visible, wrap_two_lines, FrameRing, MAX_WIDTH_FRACTION, TRAIL_PENS, TRAIL_STEPS,
+    TRAIL_WIDTH,
 };
 use crate::themes::NamedTheme;
 
@@ -553,8 +553,6 @@ struct Presenter {
     /// is no per-draw allocation.
     brush: ID2D1SolidColorBrush,
     ink: D2D1_COLOR_F,
-    /// The named theme's accent, for the line-timing karaoke fill.
-    accent: D2D1_COLOR_F,
     /// The theme index the frame was drawn with, for overlay colours.
     theme_index: usize,
     /// The offset pill's translucent backing, drawn straight onto the back
@@ -633,9 +631,10 @@ struct TextKey {
     trail: bool,
     /// Named theme: it decides the ink, so a theme change is a new picture.
     theme: u32,
-    /// Line-timing karaoke fill of the active unit, quantized to 1/256. Only
-    /// set in line mode; the word and forced planes never fill a whole unit.
-    fill: Option<u32>,
+    /// Line-mode teleprompter slots `(index, dy px, alpha bits)`, quantized to
+    /// whole pixels and 1/32 alpha. Empty for the word and forced planes.
+    lines: [(usize, i32, u32); motion::LineWindow::MAX],
+    lines_len: usize,
 }
 
 /// Opacity steps for the scene-cache key: 1/32 is far below the ~1 % an eye
@@ -686,6 +685,20 @@ fn q_cam(cam: motion::Camera) -> motion::Camera {
         y: cam.y.round(),
         settled: q_alpha(cam.settled, SCENE_ALPHA_STEPS),
     }
+}
+
+/// The line-mode teleprompter slots quantized for the scene key: whole-pixel
+/// offsets and 1/32 alpha steps, exactly what the eye can resolve.
+fn q_lines(window: motion::LineWindow) -> ([(usize, i32, u32); motion::LineWindow::MAX], usize) {
+    let mut out = [(0usize, 0i32, 0u32); motion::LineWindow::MAX];
+    for (slot, item) in out.iter_mut().zip(window.items()) {
+        *slot = (
+            item.index,
+            item.dy.round() as i32,
+            q_alpha(item.alpha, SCENE_ALPHA_STEPS).to_bits(),
+        );
+    }
+    (out, window.len())
 }
 
 /// What the 2.3 ladder decided for one unit: the rung and, at the floor, the
@@ -815,12 +828,6 @@ impl Presenter {
             text,
             brush,
             ink,
-            accent: D2D1_COLOR_F {
-                r: 0xa7 as f32 / 255.0,
-                g: 0x8a as f32 / 255.0,
-                b: 0xcb as f32 / 255.0,
-                a: 1.0,
-            },
             theme_index: 0,
             hud_bg,
             bar_bg,
@@ -913,7 +920,7 @@ impl Presenter {
             if hr.0 as u32 == DXGI_STATUS_OCCLUDED {
                 std::thread::sleep(Duration::from_millis(50));
             }
-            frames.record(start.elapsed());
+            frames.record(start.elapsed(), snap.theme as usize);
         }
     }
 
@@ -1058,26 +1065,27 @@ impl Presenter {
         unsafe { self.d2d.Clear(Some(&clear)) };
 
         // The trail is the camera's move, under the arriving word: same
-        // Active/FadingOut gate as 2.1. Reduced motion never reaches this
-        // renderer (want_d3d is false for it).
-        if matches!(
-            phase,
-            MotionPhase::Active { .. } | MotionPhase::FadingOut { .. }
-        ) && cam.settled < 1.0
-        {
+        // Active/FadingOut gate as 2.1, and never in line mode - the
+        // teleprompter has no horizontal camera move to trace. Reduced motion
+        // never reaches this renderer (want_d3d is false for it).
+        if trail_visible(doc.timing, phase, cam.settled, false) {
             if let Some(index) = phase.index() {
-                if index > 0 {
-                    self.trail(doc, index, cam, cx, cy);
-                }
+                self.trail(doc, index, cam, cx, cy);
             }
         }
-        // At most four units, faintest first, so the centre is painted last
-        // and stays crisp. In line timing the active line carries the karaoke
-        // fraction; the others are whole units.
-        let fill = active_fill(doc, phase, at);
-        for &(index, alpha) in draw_order(window.items())[..window.len()].iter() {
-            let unit_fill = (Some(index) == phase.index()).then_some(fill).flatten();
-            self.draw_unit(doc, index, cam, cx, cy, w, h, alpha, unit_fill);
+        if doc.timing == crate::timing::RenderMode::Line {
+            // The teleprompter: previous above, current centred, next below,
+            // scrolled by the transition into the current line. Every slot is
+            // drawn uniformly in the theme ink: no karaoke fill, no trail.
+            for slot in doc.track.line_window(at, false).items() {
+                self.draw_unit_at(doc, slot.index, cx, cy + slot.dy, w, h, slot.alpha);
+            }
+        } else {
+            // At most four units, faintest first, so the centre is painted
+            // last and stays crisp.
+            for &(index, alpha) in draw_order(window.items())[..window.len()].iter() {
+                self.draw_unit(doc, index, cam, cx, cy, w, h, alpha);
+            }
         }
         if let Some(message) = message {
             let px = (h as f32 / 24.0).clamp(18.0, 40.0);
@@ -1274,10 +1282,16 @@ impl Presenter {
 
         // The named theme decides the ink, the accent and the base colour. Its
         // values are used exactly: only the album-art palette is clamped.
-        let theme = crate::themes::theme(snap.theme as usize);
-        self.theme_index = snap.theme as usize;
+        let theme_index = snap.theme as usize;
+        let theme = crate::themes::theme(theme_index);
+        if self.theme_index != theme_index {
+            self.theme_index = theme_index;
+            crate::trace(&format!(
+                "fullscreen theme index={theme_index} name={} stop0=#{:02x}{:02x}{:02x}",
+                theme.name, theme.gradient[0][0], theme.gradient[0][1], theme.gradient[0][2]
+            ));
+        }
         self.ink = d2d_color(theme.text);
-        self.accent = d2d_color(theme.accent);
         self.bg = d2d_color(theme.base());
         // The bar's deadline is absolute on the process clock: it expires here
         // without a timer, a thread or a republish.
@@ -1324,11 +1338,12 @@ impl Presenter {
         for (slot, &(index, alpha)) in items.iter_mut().zip(window.items()) {
             *slot = (index, q_alpha(alpha, SCENE_ALPHA_STEPS));
         }
-        let trail = matches!(
-            phase,
-            MotionPhase::Active { .. } | MotionPhase::FadingOut { .. }
-        ) && cam.settled < 1.0
-            && phase.index().is_some_and(|index| index > 0);
+        let trail = trail_visible(doc.timing, phase, cam.settled, false);
+        let (lines, lines_len) = if doc.timing == crate::timing::RenderMode::Line {
+            q_lines(doc.track.line_window(at, false))
+        } else {
+            ([(0, 0, 0); motion::LineWindow::MAX], 0)
+        };
         let key = TextKey {
             doc_gen: doc.doc_gen,
             size: self.size,
@@ -1339,7 +1354,8 @@ impl Presenter {
             message,
             trail,
             theme: snap.theme,
-            fill: active_fill(doc, phase, at).map(|f| (f * 256.0).round() as u32),
+            lines,
+            lines_len,
         };
         // The backdrop's inputs, advanced on the render thread's own clock:
         // drift on wall time (never the playback clock), the ripple from the
@@ -1418,6 +1434,10 @@ impl Presenter {
                 .as_ref()
                 .zip(line)
                 .and_then(|(l, i)| l.next_index(i));
+            // Line mode reports its teleprompter progress as the additive
+            // `scroll=` field; the word planes have none.
+            let scroll = (doc.timing == crate::timing::RenderMode::Line)
+                .then(|| doc.track.line_scroll(at, false).progress);
             crate::trace(&crate::lyric_trace_line(
                 t,
                 raw as f64,
@@ -1430,6 +1450,7 @@ impl Presenter {
                 snap.lyric_offset as f64,
                 snap.track_offset as f64,
                 doc.timing.label(),
+                scroll,
             ));
         }
         // The snapshot carries every onset the UI thread has consumed: the
@@ -1446,8 +1467,7 @@ impl Presenter {
         Ok(hit)
     }
 
-    /// Draw one plane unit at its camera-relative position, through the same
-    /// ladder and wrap as the GDI painter.
+    /// Draw one plane unit at its camera-relative position.
     #[allow(clippy::too_many_arguments)]
     fn draw_unit(
         &mut self,
@@ -1459,16 +1479,42 @@ impl Presenter {
         screen_w: i32,
         screen_h: i32,
         alpha: f32,
-        fill: Option<f32>,
+    ) {
+        let (px, py) = doc.track.point(index);
+        self.draw_unit_at(
+            doc,
+            index,
+            cx + (px - cam.x),
+            cy + (py - cam.y),
+            screen_w,
+            screen_h,
+            alpha,
+        );
+    }
+
+    /// Draw one unit centred on an explicit surface point. Line mode places
+    /// the teleprompter slots this way: horizontal centre fixed, vertical
+    /// offset from the scroll, never from the camera.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_unit_at(
+        &mut self,
+        doc: &DocCache,
+        index: usize,
+        sx: f32,
+        sy: f32,
+        screen_w: i32,
+        screen_h: i32,
+        alpha: f32,
     ) {
         let Some(lyrics) = doc.lyrics.as_deref() else {
             return;
         };
-        let (px, py) = doc.track.point(index);
-        let sx = cx + (px - cam.x);
-        let sy = cy + (py - cam.y);
         // Cull before rasterising: the ribbon runs off screen within a verse.
-        if sx < -screen_w as f32 * 0.5 || sx > screen_w as f32 * 1.5 || sy < -cy || sy > cy * 3.0 {
+        if sx < -screen_w as f32 * 0.5
+            || sx > screen_w as f32 * 1.5
+            || sy < -(screen_h as f32)
+            || sy > screen_h as f32 * 3.0
+        {
             return;
         }
         let text = doc.track.text(index, lyrics);
@@ -1510,47 +1556,10 @@ impl Presenter {
                 // The two line centres sit half a line above and below the
                 // unit centre, so the block stays centered on the plane point.
                 let half = size as f32 * 0.5;
-                let w1 = self.text.measure(&first, size as i32, 700) as f32;
-                let w2 = self.text.measure(&second, size as i32, 700) as f32;
-                match fill {
-                    Some(f) => {
-                        let widths = [w1, w2];
-                        let f1 = crate::fullscreen::row_fill(f, &widths, 0);
-                        let f2 = crate::fullscreen::row_fill(f, &widths, 1);
-                        self.draw_text_fill(
-                            &first,
-                            sx,
-                            sy - half,
-                            size as f32,
-                            700,
-                            alpha,
-                            true,
-                            f1,
-                        );
-                        self.draw_text_fill(
-                            &second,
-                            sx,
-                            sy + half,
-                            size as f32,
-                            700,
-                            alpha,
-                            true,
-                            f2,
-                        );
-                    }
-                    None => {
-                        self.draw_text(&first, sx, sy - half, size as f32, 700, alpha, true);
-                        self.draw_text(&second, sx, sy + half, size as f32, 700, alpha, true);
-                    }
-                }
+                self.draw_text(&first, sx, sy - half, size as f32, 700, alpha, true);
+                self.draw_text(&second, sx, sy + half, size as f32, 700, alpha, true);
             }
-            None => match fill {
-                Some(f) => {
-                    let width = self.text.measure(text, size as i32, 700) as f32;
-                    self.draw_text_fill(text, sx, sy, size as f32, 700, alpha, true, f * width);
-                }
-                None => self.draw_text(text, sx, sy, size as f32, 700, alpha, true),
-            },
+            None => self.draw_text(text, sx, sy, size as f32, 700, alpha, true),
         }
     }
 
@@ -1662,50 +1671,6 @@ impl Presenter {
                 D2D1_DRAW_TEXT_OPTIONS_NONE,
             );
         }
-    }
-
-    /// Draw one run karaoke-filled: the whole run dim, the sung prefix at full
-    /// strength in the theme accent. `filled` is the sung width in pixels from
-    /// the run's left edge, so the caller can sweep a wrapped unit row by row.
-    #[allow(clippy::too_many_arguments)]
-    fn draw_text_fill(
-        &mut self,
-        text: &str,
-        x: f32,
-        y: f32,
-        px: f32,
-        weight: i32,
-        opacity: f32,
-        center: bool,
-        filled: f32,
-    ) {
-        let ink = self.ink;
-        self.draw_text_in(text, x, y, px, weight, opacity * 0.5, center, ink);
-        if filled <= 0.0 {
-            return;
-        }
-        let px_round = px.round().max(8.0) as i32;
-        let Some(layout) = self.text.layout(text, px_round, weight) else {
-            return;
-        };
-        let mut metrics = DWRITE_TEXT_METRICS::default();
-        unsafe {
-            let _ = layout.GetMetrics(&mut metrics);
-        };
-        let left = if center { x - metrics.width * 0.5 } else { x };
-        let rect = D2D_RECT_F {
-            left,
-            top: y - metrics.height,
-            right: left + filled,
-            bottom: y + metrics.height,
-        };
-        unsafe {
-            self.d2d
-                .PushAxisAlignedClip(&rect, D2D1_ANTIALIAS_MODE_ALIASED);
-        }
-        let accent = self.accent;
-        self.draw_text_in(text, x, y, px, weight, opacity, center, accent);
-        unsafe { self.d2d.PopAxisAlignedClip() };
     }
 
     /// Truncate `text` on an ellipsis so it cannot run into the Esc hint.
@@ -1849,10 +1814,10 @@ fn ripple_phase_at(start_ms: Option<u64>, t_ms: u64) -> f32 {
 }
 
 /// Palette stops from the snapshot; an all-zero palette (a default snapshot)
-/// keeps the Mist fallback rather than going black.
+/// is the default theme's gradient, never black.
 fn palette_or_mist(p: [u32; 4]) -> [u32; 4] {
     if p == [0; 4] {
-        crate::palette::fallback().map(crate::palette::pack)
+        crate::themes::THEMES[0].gradient.map(crate::palette::pack)
     } else {
         p
     }
@@ -1866,15 +1831,6 @@ fn d2d_color(c: [u8; 3]) -> D2D1_COLOR_F {
         b: c[2] as f32 / 255.0,
         a: 1.0,
     }
-}
-
-/// The karaoke fraction of the active unit when the plane is line timing, or
-/// `None` for the word and forced planes (their units are whole words).
-fn active_fill(doc: &DocCache, phase: MotionPhase, at: u64) -> Option<f32> {
-    if doc.timing != crate::timing::RenderMode::Line {
-        return None;
-    }
-    phase.index().map(|index| doc.track.unit_fill(index, at))
 }
 
 fn blob_bytes(blob: &ID3DBlob) -> &[u8] {
@@ -2670,7 +2626,8 @@ mod tests {
             message: None,
             trail: false,
             theme: 0,
-            fill: None,
+            lines: [(0, 0, 0); motion::LineWindow::MAX],
+            lines_len: 0,
         };
         let active = MotionPhase::Active {
             index: 3,
@@ -2687,13 +2644,15 @@ mod tests {
             message,
             trail,
             theme,
-            fill,
+            lines,
+            lines_len,
         } = key;
         // Every field is text state: nothing of the backdrop is in here.
         assert_eq!(
-            (doc_gen, size, len, message, trail, theme, fill),
-            (7, (1920, 1080), 1, None, false, 0, None)
+            (doc_gen, size, len, message, trail, theme, lines_len),
+            (7, (1920, 1080), 1, None, false, 0, 0)
         );
+        assert_eq!(lines[0], (0, 0, 0));
         assert_eq!(phase, active);
         assert_eq!(items[0], (3, 0.5));
         assert_eq!(cam.x, 100.0);
@@ -2744,6 +2703,16 @@ mod tests {
             key,
             TextKey {
                 trail: true,
+                ..text(active)
+            }
+        );
+        // Line-mode teleprompter slots are text state too: a moved line or a
+        // changed alpha is a new picture.
+        assert_ne!(
+            key,
+            TextKey {
+                lines: [(4, 0, 0); motion::LineWindow::MAX],
+                lines_len: 1,
                 ..text(active)
             }
         );
@@ -3087,10 +3056,10 @@ mod tests {
         assert!(drift_at(60_000) > 0.0, "still moving after a minute");
     }
 
-    /// A default (unpublished) palette is Mist, never black.
+    /// A default (unpublished) palette is the default theme, never black.
     #[test]
-    fn an_unpublished_palette_is_mist() {
-        let mist = crate::palette::fallback().map(crate::palette::pack);
+    fn an_unpublished_palette_is_the_default_theme() {
+        let mist = crate::themes::THEMES[0].gradient.map(crate::palette::pack);
         assert_eq!(palette_or_mist([0; 4]), mist);
         assert_eq!(palette_or_mist([1, 2, 3, 4]), [1, 2, 3, 4]);
     }
