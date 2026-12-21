@@ -509,6 +509,14 @@ struct Presenter {
     /// Target properties of the text layer: premultiplied alpha, drawable.
     layer_props: D2D1_BITMAP_PROPERTIES1,
     size: (u32, u32),
+    /// One render-target view per swapchain back buffer, keyed by the buffer's
+    /// raw pointer. A flip-discard chain alternates two buffers, so a view is
+    /// created once per buffer instead of once per pass per frame. Emptied
+    /// before `ResizeBuffers`, which refuses to run while buffers are
+    /// referenced.
+    rtvs: Vec<(usize, ID3D11RenderTargetView)>,
+    /// The size `rtvs` was built for; a resize invalidates them.
+    rtv_size: (u32, u32),
     bg: D2D1_COLOR_F,
     /// Ladder rung and wrap per track unit, valid for `fit_gen`/`fit_size`.
     fits: Vec<Option<UnitFit>>,
@@ -709,6 +717,8 @@ impl Presenter {
             bitmap_props,
             layer_props,
             size,
+            rtvs: Vec::new(),
+            rtv_size: (0, 0),
             bg,
             fits: Vec::new(),
             fit_gen: u64::MAX,
@@ -809,9 +819,35 @@ impl Presenter {
         unsafe { self.swap.GetBuffer(0) }.map_err(|err| format!("GetBuffer: {err}"))
     }
 
+    /// The cached render-target view for `buffer`, created on first use.
+    ///
+    /// The back buffer alternates between the chain's two buffers, so keying
+    /// by the buffer's own pointer caches both without asking DXGI for an
+    /// index (the 1.x swapchain has none). The views are dropped on resize:
+    /// `ResizeBuffers` fails while anything still references a buffer.
+    fn buffer_rtv(&mut self, buffer: &ID3D11Texture2D) -> Result<ID3D11RenderTargetView, String> {
+        if self.rtv_size != self.size {
+            self.rtvs.clear();
+            self.rtv_size = self.size;
+        }
+        let key = buffer.as_raw() as usize;
+        if let Some((_, rtv)) = self.rtvs.iter().find(|(k, _)| *k == key) {
+            return Ok(rtv.clone());
+        }
+        let mut rtv: Option<ID3D11RenderTargetView> = None;
+        unsafe {
+            self.device
+                .CreateRenderTargetView(buffer, None, Some(&mut rtv))
+        }
+        .map_err(|err| format!("CreateRenderTargetView: {err}"))?;
+        let rtv = rtv.ok_or("CreateRenderTargetView: none")?;
+        self.rtvs.push((key, rtv.clone()));
+        Ok(rtv)
+    }
+
     /// The background half of a frame: the liquid shader into the swapchain
-    /// buffer, every frame. The pass unbinds the render target and flushes, so
-    /// the composite that follows is ordered after it.
+    /// buffer, every frame. The pass leaves the render target unbound; the
+    /// composite that follows is ordered after it by the same context.
     fn draw_liquid(&mut self, buffer: &ID3D11Texture2D, frame: LiquidFrame) -> Result<(), String> {
         let aspect = self.size.0 as f32 / self.size.1.max(1) as f32;
         // This renderer never runs under reduced motion (want_d3d is false
@@ -824,8 +860,8 @@ impl Presenter {
             aspect,
             false,
         );
-        self.liquid
-            .draw(&self.device, &self.context, buffer, params, self.size)
+        let rtv = self.buffer_rtv(buffer)?;
+        self.liquid.draw(&self.context, &rtv, params, self.size)
     }
 
     /// Create the offscreen text layer, or recreate it after a resize. A fresh
@@ -954,12 +990,12 @@ impl Presenter {
     }
 
     /// Lay the cached text layer over the backdrop already in `buffer`.
-    fn composite_layer(&self, buffer: &ID3D11Texture2D) -> Result<(), String> {
-        let Some(layer) = &self.layer else {
+    fn composite_layer(&mut self, buffer: &ID3D11Texture2D) -> Result<(), String> {
+        let Some(srv) = self.layer.as_ref().map(|layer| layer.srv.clone()) else {
             return Ok(());
         };
-        self.composite
-            .draw(&self.device, &self.context, buffer, &layer.srv, self.size)
+        let rtv = self.buffer_rtv(buffer)?;
+        self.composite.draw(&self.context, &rtv, &srv, self.size)
     }
 
     /// The no-snapshot frame: just the clear colour, never a fabricated lyric.
@@ -1331,6 +1367,10 @@ impl Presenter {
         if size == self.size || size.0 == 0 || size.1 == 0 {
             return;
         }
+        // ResizeBuffers refuses to run while any back-buffer reference is
+        // alive, and the cached views are exactly that.
+        self.rtvs.clear();
+        self.rtv_size = (0, 0);
         match unsafe {
             self.swap.ResizeBuffers(
                 0,
@@ -1616,20 +1656,16 @@ impl Liquid {
         })
     }
 
-    /// Draw the fullscreen triangle into `buffer` and leave the context ready
-    /// for the D2D pass: render target unbound, commands flushed.
+    /// Draw the fullscreen triangle into `rtv` and leave the render target
+    /// unbound. No flush: the following composite issues its commands on the
+    /// same context, and only the frame's last pass flushes.
     fn draw(
         &self,
-        device: &ID3D11Device,
         context: &ID3D11DeviceContext,
-        buffer: &ID3D11Texture2D,
+        rtv: &ID3D11RenderTargetView,
         params: LiquidParams,
         size: (u32, u32),
     ) -> Result<(), String> {
-        let mut rtv: Option<ID3D11RenderTargetView> = None;
-        unsafe { device.CreateRenderTargetView(buffer, None, Some(&mut rtv)) }
-            .map_err(|err| format!("CreateRenderTargetView: {err}"))?;
-        let rtv = rtv.ok_or("CreateRenderTargetView: none")?;
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         unsafe {
             context.Map(
@@ -1649,7 +1685,7 @@ impl Liquid {
             );
             context.Unmap(&self.cbuffer, 0);
 
-            context.OMSetRenderTargets(Some(&[Some(rtv)]), None::<&ID3D11DepthStencilView>);
+            context.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None::<&ID3D11DepthStencilView>);
             context.RSSetViewports(Some(&[fullscreen_viewport(size)]));
             context.RSSetState(&self.raster);
             context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -1664,10 +1700,8 @@ impl Liquid {
             // mask silently drops all writes.
             context.OMSetBlendState(&self.blend, None, u32::MAX);
             context.Draw(3, 0);
-            // D2D draws on the same surface next: the RTV must not stay bound,
-            // and the commands must be in order before D2D's own batch.
+            // The composite owns the next pass: leave no target bound.
             context.OMSetRenderTargets(None, None::<&ID3D11DepthStencilView>);
-            context.Flush();
         }
         Ok(())
     }
@@ -1750,21 +1784,18 @@ impl Composite {
         })
     }
 
-    /// Draw the layer over `buffer`, leaving the context unbound and flushed.
+    /// Draw the layer over `rtv`. This is the frame's last pass, so it is the
+    /// one place that flushes: the commands are submitted before Present
+    /// blocks at vsync.
     fn draw(
         &self,
-        device: &ID3D11Device,
         context: &ID3D11DeviceContext,
-        buffer: &ID3D11Texture2D,
+        rtv: &ID3D11RenderTargetView,
         layer: &ID3D11ShaderResourceView,
         size: (u32, u32),
     ) -> Result<(), String> {
-        let mut rtv: Option<ID3D11RenderTargetView> = None;
-        unsafe { device.CreateRenderTargetView(buffer, None, Some(&mut rtv)) }
-            .map_err(|err| format!("CreateRenderTargetView(composite): {err}"))?;
-        let rtv = rtv.ok_or("CreateRenderTargetView(composite): none")?;
         unsafe {
-            context.OMSetRenderTargets(Some(&[Some(rtv)]), None::<&ID3D11DepthStencilView>);
+            context.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None::<&ID3D11DepthStencilView>);
             context.RSSetViewports(Some(&[fullscreen_viewport(size)]));
             context.RSSetState(&self.raster);
             context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -2470,8 +2501,10 @@ mod tests {
         .map(crate::palette::pack);
         let params =
             LiquidParams::new(palette, 0.7, 0.5, 0.4, size.0 as f32 / size.1 as f32, false);
+        let mut rtv: Option<ID3D11RenderTargetView> = None;
+        unsafe { device.CreateRenderTargetView(&target, None, Some(&mut rtv)) }.expect("rtv");
         liquid
-            .draw(&device, &context, &target, params, size)
+            .draw(&context, &rtv.expect("rtv"), params, size)
             .expect("draw");
 
         // Read back through a staging copy.
@@ -2556,7 +2589,7 @@ mod tests {
         unsafe { device.CreateShaderResourceView(&layer, None, Some(&mut srv)) }.expect("srv");
         let srv = srv.expect("srv");
         composite
-            .draw(&device, &context, &backdrop, &srv, size)
+            .draw(&context, &rtv(&backdrop), &srv, size)
             .expect("draw");
 
         // Read back through a staging copy.
