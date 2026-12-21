@@ -208,8 +208,8 @@ pub fn popup(
         let toggle = wide(if expanded { "Collapse" } else { "Expand" });
         let play = wide(if playing { "Pause" } else { "Play" });
         let start = wide("Start with Windows");
-        let earlier = wide("Lyrics earlier  (-100 ms)");
-        let later = wide("Lyrics later  (+100 ms)");
+        let earlier = wide("Lyrics earlier  (+100 ms)");
+        let later = wide("Lyrics later  (-100 ms)");
         let reset = wide(&format!("Reset lyric offset  (now {lyric_offset_ms:+} ms)"));
         let refresh = wide("Refresh lyrics");
         let quit = wide("Quit");
