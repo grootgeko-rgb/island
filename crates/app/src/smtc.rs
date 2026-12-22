@@ -16,6 +16,7 @@ use crate::art;
 use crate::record::{self, Command, Observation};
 use island_core::playback::{Artwork, PlaybackSource, PlaybackState, SessionId, Snapshot, Track};
 use std::ptr;
+use std::time::{Duration, Instant};
 
 use windows::Foundation::DateTime;
 use windows::Media::Control::{
@@ -38,10 +39,14 @@ pub struct SmtcSource {
     /// Last good reading, returned when Windows has no session at all so a
     /// transient failure does not blank the island mid-song.
     last: Snapshot,
-    /// Decoded cover for the current track, fetched once per track change.
-    art: Option<Artwork>,
-    /// Identity of the track `art` belongs to.
-    art_key: String,
+    /// Decoded cover for the current track, with its retry schedule.
+    cover: CoverTracker,
+    /// Whether the session last exposed a thumbnail at all, so a thumbnail
+    /// that appears later (Chrome downloads it after the metadata) triggers an
+    /// immediate re-read instead of waiting for the schedule.
+    thumb_available: bool,
+    /// The last published timestamp already traced past the 5 s horizon.
+    traced_age: Option<f64>,
 }
 
 impl SmtcSource {
@@ -56,8 +61,9 @@ impl SmtcSource {
             manager: None,
             session: None,
             last: Snapshot::default(),
-            art: None,
-            art_key: String::new(),
+            cover: CoverTracker::default(),
+            thumb_available: false,
+            traced_age: None,
         }
     }
 
@@ -83,10 +89,11 @@ impl SmtcSource {
         // Fast path: the session we are following is still playing, so nothing
         // else can be the one making sound. This is the case on every transport
         // click and on most polls.
-        if let Some(cached) = self.session.clone() {
+        let cached = self.session.clone();
+        if let Some(cached) = cached.as_ref() {
             let status = cached.GetPlaybackInfo().and_then(|i| i.PlaybackStatus());
             match status {
-                Ok(S::Playing) => return Some(cached),
+                Ok(S::Playing) => return Some(cached.clone()),
                 Err(_) => self.session = None,
                 // Paused or stopped: another session may have taken over, which
                 // is the whole reason the enumeration exists.
@@ -115,7 +122,15 @@ impl SmtcSource {
                 handles.push(session);
             }
             if let Some(i) = first_playing(&playing) {
-                found = handles.into_iter().nth(i);
+                found = handles.get(i).cloned();
+            } else if let Some(cached) =
+                cached.filter(|cached| handles.iter().any(|handle| handle == cached))
+            {
+                // Nothing is playing: stay on the session we were following
+                // rather than jumping to whatever tab Windows calls "current".
+                // That idle tab is how a transport click ended up controlling
+                // the wrong Chrome window.
+                found = Some(cached);
             }
         }
 
@@ -194,6 +209,119 @@ fn track_key(track: Option<&Track>) -> String {
     }
 }
 
+/// Retry delays after a track change, in case the player publishes the
+/// thumbnail a moment after the metadata. Bounded: every attempt is a
+/// cross-process thumbnail read.
+const COVER_RETRY_MS: [u64; 4] = [300, 800, 1_800, 3_000];
+
+/// The cover for the current track, and when to read it again.
+///
+/// Chrome publishes `Title`/`Artist` before the new thumbnail exists, so the
+/// first read can return nothing or an app icon. Treating that as final left
+/// the wrong image on screen for the whole song, so a track keeps a short
+/// retry schedule: every fetched thumbnail is hashed, changed pixels replace
+/// the art, and `generation` moves only when something actually changed.
+///
+/// There is deliberately no size gate. SMTC serves real covers at 150x83 or
+/// 96x96 just as often as at 640x640, and treating "small" as a placeholder
+/// left fullscreen on the procedural fallback while the mini island showed
+/// the cover. Any decoded thumbnail is the track's art; only a read that
+/// yields no thumbnail at all (or an explicit app-icon fallback) is not.
+#[derive(Default)]
+struct CoverTracker {
+    /// The track the current cover belongs to.
+    key: String,
+    art: Option<Artwork>,
+    /// Fingerprint of `art`, for noticing a replaced thumbnail.
+    hash: Option<u64>,
+    /// How many retry delays have been used.
+    retry: usize,
+    /// When the next thumbnail read may run, if one is still wanted.
+    next_try: Option<Instant>,
+    /// Moves whenever `art` changes or the track does: the UI's handoff key.
+    generation: u64,
+}
+
+impl CoverTracker {
+    /// Follow `key`. A different track drops the old cover at once and makes
+    /// the first thumbnail read due immediately. Resetting the fingerprint is
+    /// what makes A -> B -> A hand A over again instead of being skipped as
+    /// "unchanged".
+    fn begin(&mut self, key: &str, now: Instant) {
+        if key == self.key {
+            return;
+        }
+        self.key = key.to_string();
+        self.art = None;
+        self.hash = None;
+        self.retry = 0;
+        self.next_try = (!key.is_empty()).then_some(now);
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// Whether a thumbnail read is due now.
+    fn due(&self, now: Instant) -> bool {
+        self.next_try.is_some_and(|at| now >= at)
+    }
+
+    /// A thumbnail reference appeared or was replaced: read it now rather than
+    /// waiting for the next scheduled attempt.
+    fn force_due(&mut self, now: Instant) {
+        self.next_try = Some(now);
+    }
+
+    /// Record one thumbnail read and schedule the next attempt.
+    ///
+    /// Any decoded thumbnail is accepted, whatever its dimensions: it is the
+    /// best evidence SMTC offers, and the same pixels are not re-announced.
+    fn accept(&mut self, fetched: Option<Artwork>, now: Instant) {
+        if let Some(art) = fetched {
+            let (w, h) = (art.width, art.height);
+            let hash = art::hash(&art);
+            if self.hash != Some(hash) {
+                self.art = Some(art);
+                self.hash = Some(hash);
+                self.generation = self.generation.wrapping_add(1);
+                crate::trace(&format!("cover updated {w}x{h} hash={hash:016x}"));
+            }
+        }
+        if self.retry < COVER_RETRY_MS.len() {
+            let delay = COVER_RETRY_MS[self.retry];
+            self.next_try = Some(now + Duration::from_millis(delay));
+            self.retry += 1;
+            crate::trace(&format!(
+                "cover retry {}/{} in {delay}ms (art={})",
+                self.retry,
+                COVER_RETRY_MS.len(),
+                self.art.is_some()
+            ));
+        } else {
+            // The schedule is over. The current thumbnail stays the cover;
+            // a thumbnail that appears later can force another read.
+            self.next_try = None;
+        }
+    }
+
+    /// Time until the next scheduled read, `None` when no retry is pending.
+    fn retry_in(&self, now: Instant) -> Option<Duration> {
+        self.next_try.map(|at| at.saturating_duration_since(now))
+    }
+
+    fn art(&self) -> Option<&Artwork> {
+        self.art.as_ref()
+    }
+
+    /// Whether the current art is a decoded SMTC thumbnail rather than an
+    /// app-icon fallback. Every decoded thumbnail qualifies, at any size.
+    fn has_real_cover(&self) -> bool {
+        self.art.is_some()
+    }
+
+    fn generation(&self) -> u64 {
+        self.generation
+    }
+}
+
 fn hstring_to_string(value: windows::core::Result<windows::core::HSTRING>) -> String {
     value.map(|h| h.to_string()).unwrap_or_default()
 }
@@ -241,7 +369,15 @@ fn session_id(app: &str, track: Option<&Track>) -> Option<SessionId> {
 }
 
 /// Maximum staleness allowed for extrapolating a Playing SMTC timeline sample.
-const MAX_EXTRAPOLATION_AGE_MS: f64 = 5_000.0;
+///
+/// A browser publishes its timeline only when something happens, so the last
+/// sample can be a minute old while the audio keeps playing. Five seconds was
+/// far too short: past it the reported position fell back to the raw figure
+/// and the island sat five seconds behind the player until a seek forced a
+/// fresh event. The clock is the authority on whether playback is running, and
+/// it stops the moment the player is not `Playing`, so this cap only bounds
+/// how long a *stated* Playing sample may be extrapolated.
+const MAX_EXTRAPOLATION_AGE_MS: f64 = 60_000.0;
 
 /// Guard threshold for detecting epoch mismatches (e.g. 1601 FILETIME vs 1970 Unix).
 /// Real clock skew is seconds or minutes; a 1601/1970 mismatch is ~11.6 trillion ms.
@@ -268,8 +404,9 @@ fn same_unix_epoch(now_unix_ms: f64, last_updated_ms: f64) -> bool {
 ///
 /// Leaves `raw_pos_ms` untouched when not `Playing`, when `playback_rate` is
 /// missing/non-positive, when `last_updated_ms` is missing/zero, when the
-/// epochs do not match, or when the sample is stale (`age >= 5000 ms`).
-/// Negative age (small clock skew) clamps to `0.0`.
+/// epochs do not match, or when the sample is older than
+/// [`MAX_EXTRAPOLATION_AGE_MS`]. Negative age (small clock skew) clamps to
+/// `0.0`.
 fn extrapolate_position_ms(
     raw_pos_ms: f64,
     state: PlaybackState,
@@ -369,8 +506,30 @@ impl SmtcSource {
             .and_then(|i| i.PlaybackRate().ok())
             .and_then(|rate| rate.Value().ok())
             .filter(|rate| rate.is_finite());
-        let extrapolated_position_ms =
-            extrapolate_position_ms(position_ms, state, published, playback_rate, utc_now_ms());
+        let now_unix_ms = utc_now_ms();
+        let extrapolated_position_ms = {
+            let ms =
+                extrapolate_position_ms(position_ms, state, published, playback_rate, now_unix_ms);
+            // A stale sample must never claim a position past a known end.
+            if end_ms > 0.0 {
+                ms.min(end_ms)
+            } else {
+                ms
+            }
+        };
+        // One line per published timestamp, not per poll: how far the SMTC
+        // sample has been carried past its own five-second horizon.
+        if state == PlaybackState::Playing {
+            if let Some(updated) = published.filter(|_| self.traced_age != published) {
+                let age = now_unix_ms - updated;
+                if age > 5_000.0 {
+                    self.traced_age = Some(updated);
+                    crate::trace(&format!(
+                        "smtc extrapolation age={age:.0}ms raw={position_ms:.0} -> {extrapolated_position_ms:.0}"
+                    ));
+                }
+            }
+        }
 
         let mut fetched = None;
         let (title, artist, album) = match session
@@ -399,7 +558,7 @@ impl SmtcSource {
         } else {
             String::new()
         };
-        let track = if title.is_empty() && artist.is_empty() {
+        let mut track = if title.is_empty() && artist.is_empty() {
             None
         } else {
             Some(Track {
@@ -407,19 +566,32 @@ impl SmtcSource {
                 artist,
                 album,
                 duration_ms: end_ms,
-                has_art: self.art.is_some(),
+                has_art: false,
             })
         };
 
-        // Decoding a cover is a round trip into another process, so only pay
-        // for it when the track actually changes.
+        // Follow the cover for this track. A browser updates its metadata
+        // before the new thumbnail is ready, so the first read can be nothing
+        // or an icon: keep reading on a short, bounded schedule and re-read at
+        // once when a thumbnail appears. Any decoded thumbnail is the cover,
+        // whatever its size. Decoding is a round trip into another process, so
+        // it only runs when the tracker says it is due, never on every poll.
+        let now = Instant::now();
         let key = track_key(track.as_ref());
-        if key != self.art_key {
-            self.art_key = key;
-            self.art = fetched.as_ref().and_then(art::fetch);
+        self.cover.begin(&key, now);
+        if let Some(props) = fetched.as_ref() {
+            let available = props.Thumbnail().is_ok();
+            if available && !self.thumb_available {
+                self.cover.force_due(now);
+            }
+            self.thumb_available = available;
         }
-        if let Some(track) = self.last.track.as_mut() {
-            track.has_art = self.art.is_some();
+        if self.cover.due(now) {
+            let thumbnail = fetched.as_ref().and_then(art::fetch);
+            self.cover.accept(thumbnail, now);
+        }
+        if let Some(track) = track.as_mut() {
+            track.has_art = self.cover.art().is_some();
         }
 
         let source = hstring_to_string(session.SourceAppUserModelId());
@@ -525,7 +697,19 @@ impl PlaybackSource for SmtcSource {
     }
 
     fn artwork(&mut self) -> Option<&Artwork> {
-        self.art.as_ref()
+        self.cover.art()
+    }
+
+    fn artwork_generation(&self) -> u64 {
+        self.cover.generation()
+    }
+
+    fn artwork_is_real(&self) -> bool {
+        self.cover.has_real_cover()
+    }
+
+    fn artwork_retry_in(&self) -> Option<Duration> {
+        self.cover.retry_in(Instant::now())
     }
 
     fn name(&self) -> &'static str {
@@ -616,7 +800,7 @@ mod tests {
     fn extrapolation_stale_is_disabled() {
         let now = 1_797_678_832_000.0;
         let exact = now - MAX_EXTRAPOLATION_AGE_MS;
-        let older = now - 60_000.0;
+        let older = now - MAX_EXTRAPOLATION_AGE_MS - 1_000.0;
         assert_eq!(
             extrapolate_position_ms(
                 30_000.0,
@@ -636,6 +820,26 @@ mod tests {
                 now
             ),
             30_000.0
+        );
+    }
+
+    /// The bug this cap used to cause: five seconds after the last SMTC event
+    /// the reported position dropped back to the raw sample, so the island sat
+    /// five seconds behind the player while the audio went on.
+    #[test]
+    fn a_twenty_second_old_sample_still_advances_to_twenty_seconds() {
+        let now = 1_797_678_832_000.0;
+        let updated = now - 20_000.0;
+        let out =
+            extrapolate_position_ms(0.0, PlaybackState::Playing, Some(updated), Some(1.0), now);
+        assert!(
+            (out - 20_000.0).abs() < 1e-6,
+            "unchanged timestamp at 20 s must report 20 s, got {out}"
+        );
+        // Not playing: the same sample stays exactly where the player put it.
+        assert_eq!(
+            extrapolate_position_ms(0.0, PlaybackState::Paused, Some(updated), Some(1.0), now),
+            0.0
         );
     }
 
@@ -860,5 +1064,158 @@ mod tests {
         // which calls `self.start(...)` and resets the anchor to the new track.
         assert_eq!(clock.anchor_explained(&snap_b, t2), Decision::TrackChanged);
         assert!((clock.position_ms(t2) - 1_200.0).abs() < 1e-6);
+    }
+
+    fn cover(w: u32, h: u32, px: u32) -> Artwork {
+        Artwork {
+            width: w,
+            height: h,
+            pixels: vec![px; (w * h) as usize],
+        }
+    }
+
+    /// The reported bug: a 150x83 Chrome/YouTube thumbnail is a real cover.
+    /// It must reach the D3D handoff as soon as it is decoded, and a later
+    /// replacement must move the generation again.
+    #[test]
+    fn a_150_by_83_thumbnail_reaches_the_shader() {
+        let t0 = Instant::now();
+        let mut tracker = CoverTracker::default();
+        let cell = crate::d3d::ArtCell::new();
+
+        tracker.begin("song|artist", t0);
+        assert!(tracker.due(t0), "a new track reads the thumbnail at once");
+        // Poll 1: metadata is there, no thumbnail yet.
+        tracker.accept(None, t0);
+        assert!(tracker.art().is_none());
+        assert!(!tracker.has_real_cover());
+        assert!(
+            cell.load_if_newer(0).is_none(),
+            "nothing to hand the shader yet"
+        );
+
+        // Poll 2: Chrome's 16:9 cover. Small is not a placeholder.
+        let small = cover(150, 83, 0xFF11_2233);
+        tracker.accept(Some(small.clone()), t0 + Duration::from_millis(300));
+        assert_eq!(tracker.art(), Some(&small));
+        assert!(
+            tracker.has_real_cover(),
+            "any decoded thumbnail is the track's art"
+        );
+        cell.store(tracker.art().cloned());
+        let (generation, art) = cell.load_if_newer(0).expect("a new ArtCell generation");
+        assert!(generation > 0);
+        assert_eq!(art.as_deref(), Some(&small));
+
+        // Poll 3: the player replaces the thumbnail, same track.
+        let replaced = cover(150, 83, 0xFFAA_3311);
+        tracker.accept(Some(replaced.clone()), t0 + Duration::from_millis(800));
+        assert_eq!(tracker.art(), Some(&replaced));
+        cell.store(tracker.art().cloned());
+        let (next, art) = cell
+            .load_if_newer(generation)
+            .expect("the replacement is a new generation");
+        assert!(next > generation);
+        assert_eq!(art.as_deref(), Some(&replaced));
+    }
+
+    /// An icon fallback carries no decoded thumbnail, so it never reaches the
+    /// shader; a 150x83 cover arriving afterwards does, and moves the
+    /// generation.
+    #[test]
+    fn an_icon_fallback_is_not_uploaded_but_a_150_by_83_cover_is() {
+        let t0 = Instant::now();
+        let mut tracker = CoverTracker::default();
+        let cell = crate::d3d::ArtCell::new();
+
+        tracker.begin("song|artist", t0);
+        tracker.accept(None, t0);
+        assert!(!tracker.has_real_cover());
+        assert!(
+            cell.load_if_newer(0).is_none(),
+            "an app-icon fallback must never be uploaded as album art"
+        );
+        let before = tracker.generation();
+
+        let cover = cover(150, 83, 0xFF12_3456);
+        tracker.accept(Some(cover.clone()), t0 + Duration::from_millis(300));
+        assert!(tracker.has_real_cover());
+        assert!(tracker.generation() > before, "the cover moves the handoff");
+        cell.store(tracker.art().cloned());
+        let (_, art) = cell.load_if_newer(0).expect("the cover is handed over");
+        assert_eq!(art.as_deref(), Some(&cover));
+    }
+
+    /// Switching A -> B -> A must move the handoff every time, even though A's
+    /// pixels are the same as before: `begin` drops the remembered hash.
+    #[test]
+    fn switching_away_and_back_hands_the_cover_over_again() {
+        let t0 = Instant::now();
+        let mut tracker = CoverTracker::default();
+        let cell = crate::d3d::ArtCell::new();
+        let a = cover(150, 83, 0xFFFF_0000);
+        let b = cover(150, 83, 0xFF00_00FF);
+        let mut seen = 0;
+        let mut handoff = |tracker: &mut CoverTracker, key: &str, art: &Artwork, at: Instant| {
+            tracker.begin(key, at);
+            tracker.accept(Some(art.clone()), at);
+            cell.store(tracker.art().cloned());
+            let (generation, got) = cell
+                .load_if_newer(seen)
+                .expect("the switch is a new generation");
+            seen = generation;
+            assert_eq!(got.as_deref(), Some(art), "the shader follows the island");
+        };
+        handoff(&mut tracker, "a|artist", &a, t0);
+        handoff(
+            &mut tracker,
+            "b|artist",
+            &b,
+            t0 + Duration::from_millis(500),
+        );
+        handoff(
+            &mut tracker,
+            "a|artist",
+            &a,
+            t0 + Duration::from_millis(1_000),
+        );
+    }
+
+    /// Two songs on one album can share cover pixels; switching between them
+    /// must still move the generation, or the second one would keep the
+    /// first's upload (and A -> B -> A would never re-upload A).
+    #[test]
+    fn two_tracks_with_the_same_cover_pixels_still_move_the_generation() {
+        let t0 = Instant::now();
+        let mut tracker = CoverTracker::default();
+        let shared = cover(150, 83, 0xFFAB_CDEF);
+        tracker.begin("a|artist", t0);
+        tracker.accept(Some(shared.clone()), t0);
+        let first = tracker.generation();
+        tracker.begin("b|artist", t0 + Duration::from_millis(100));
+        tracker.accept(Some(shared), t0 + Duration::from_millis(100));
+        assert!(
+            tracker.generation() > first,
+            "a track change is a handoff even when the pixels match"
+        );
+    }
+
+    /// Retrying the same thumbnail must not churn the shader's upload: the
+    /// generation only moves when the pixels do.
+    #[test]
+    fn an_unchanged_thumbnail_does_not_bump_the_generation() {
+        let t0 = Instant::now();
+        let mut tracker = CoverTracker::default();
+        tracker.begin("song|artist", t0);
+        let cover = cover(150, 83, 0xFF00_FF00);
+        tracker.accept(Some(cover.clone()), t0);
+        let settled = tracker.generation();
+        tracker.force_due(t0 + Duration::from_secs(1));
+        tracker.accept(Some(cover), t0 + Duration::from_secs(1));
+        assert_eq!(
+            tracker.generation(),
+            settled,
+            "the same pixels are not a new cover"
+        );
     }
 }

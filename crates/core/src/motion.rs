@@ -527,6 +527,13 @@ pub fn synthesized_line_end_ms(
     start_ms.saturating_add(span)
 }
 
+/// Whether a line's word cues cover every word of its text. A line with fewer
+/// cues than words is only partially timed, and is drawn whole rather than
+/// letting the missing words disappear.
+fn words_cover_line(line: &crate::lrc::Line, words: &[crate::lrc::Word]) -> bool {
+    words.len() >= line.text.split_whitespace().count()
+}
+
 /// The lyrics flattened into the sequence of things the plane animates.
 ///
 /// Line-only documents give one unit per line when synthesis is disabled, or
@@ -589,6 +596,22 @@ impl Track {
         for (line_index, line) in lyrics.lines.iter().enumerate() {
             let words = lyrics.words.get(line_index).map_or(&[][..], Vec::as_slice);
             if lyrics.timing == TimingQuality::WordSync && !words.is_empty() {
+                if !words_cover_line(line, words) {
+                    // Partial word cues: keep the line intact instead of
+                    // dropping its untimed words or inventing a sweep for them.
+                    units.push(Unit {
+                        start_ms: line.at_ms,
+                        end_ms: 0,
+                        duration_ms: 0,
+                        line: line_index,
+                        word: None,
+                        synth_range: None,
+                        x: 0.0,
+                        y: 0.0,
+                    });
+                    is_synth_unit.push(false);
+                    continue;
+                }
                 word_timed = true;
                 for (word_index, word) in words.iter().enumerate() {
                     units.push(Unit {
@@ -742,6 +765,24 @@ impl Track {
                     // a published end never runs past the next line.
                     units[i].end_ms = line_unit_end_ms(start_ms, next, line_end);
                 }
+            }
+        }
+        // The final unit owns the tail of the track. When its line publishes no
+        // end, a known track length is the honest end: a reading line paced to
+        // the end of a long document must not fade at the 4 s line cap (or at
+        // the synthesized word budget) while the clock still holds at the end.
+        // An unknown or zero length keeps the bounded guess, and an explicit
+        // end still wins.
+        if let Some(last) = units.len().checked_sub(1) {
+            let start_ms = units[last].start_ms;
+            let published = lyrics
+                .lines
+                .get(units[last].line)
+                .and_then(|line| line.end_ms)
+                .is_some_and(|end| end > start_ms);
+            if !published {
+                let duration = lyrics.duration_ms.filter(|d| *d > start_ms);
+                units[last].end_ms = duration.unwrap_or(units[last].end_ms);
             }
         }
         Self {
@@ -1032,9 +1073,14 @@ impl Track {
                 0.0
             }
         } else {
+            // Short lines: finish before the next line's transition begins
+            // instead of stacking two scrolls. The baseline is the cap.
+            let span = self.start_ms(into + 1).map_or(LINE_SCROLL_MS, |next| {
+                next.saturating_sub(start).min(LINE_SCROLL_MS)
+            });
             ease_out(
                 at_ms.saturating_sub(start.saturating_sub(LOOKAHEAD_MS)) as f32
-                    / LINE_SCROLL_MS as f32,
+                    / span.max(1) as f32,
             )
         };
         LineScroll { into, progress }
@@ -1687,6 +1733,105 @@ mod tests {
         assert_eq!(t.line_scroll(6_000, true).progress, 1.0);
     }
 
+    /// Short lines never stack transitions: when the next line starts sooner
+    /// than the baseline, the scroll shortens so it finishes exactly where the
+    /// next one begins. Selection stays start-inclusive throughout.
+    #[test]
+    fn short_lines_shorten_the_scroll_instead_of_stacking() {
+        let t = line_plane("[00:01.00]a\n[00:04.00]b\n[00:04.30]c\n[00:08.00]d\n");
+        // Selection: the last start at or before the position, none skipped.
+        assert_eq!(t.active(3_999).unwrap().index, 0);
+        assert_eq!(t.active(4_000).unwrap().index, 1);
+        assert_eq!(t.active(4_300).unwrap().index, 2);
+        // 4000 is only 300 ms before 4300: the scroll into it runs 3970..4270
+        // instead of 3970..4470.
+        assert_eq!(t.line_scroll(3_969, false).into, 0);
+        assert_eq!(t.line_scroll(3_970, false).into, 1);
+        let mid = t.line_scroll(4_120, false);
+        assert_eq!(mid.into, 1);
+        assert!(
+            (mid.progress - ease_out(0.5)).abs() < 1e-6,
+            "half of the shortened 300 ms"
+        );
+        assert!(t.line_scroll(4_269, false).progress > 0.999);
+        // The next transition starts exactly where the previous finished.
+        assert_eq!(
+            t.line_scroll(4_270, false),
+            LineScroll {
+                into: 2,
+                progress: 0.0
+            }
+        );
+        // The long gap keeps the 500 ms baseline.
+        assert!((t.line_scroll(4_520, false).progress - ease_out(0.5)).abs() < 1e-6);
+        assert_eq!(t.line_scroll(4_770, false).progress, 1.0);
+    }
+
+    /// Duplicate starts: the later unit owns the instant (the reverse scan
+    /// takes the last match). Deterministic, and the same rule in the scroll.
+    #[test]
+    fn duplicate_starts_tie_to_the_last_unit() {
+        let mut l = Lyrics::parse_lrc("[00:01.00]a\n[00:03.00]b\n").unwrap();
+        l.lines[1].at_ms = 1_000;
+        let t = Track::from_lyrics_with_synth(&l, false);
+        assert_eq!(t.len(), 2);
+        assert_eq!(
+            t.active(1_000),
+            Some(Active {
+                index: 1,
+                age_ms: 0
+            })
+        );
+        assert_eq!(t.line_scroll(1_000, false).into, 1);
+        assert_eq!(t.active(999), None);
+    }
+
+    /// A jump places the new selection immediately: the teleprompter
+    /// re-anchors on the target instead of replaying the lines in between.
+    #[test]
+    fn a_jump_places_the_new_selection_without_replaying() {
+        let t = line_plane("[00:01.00]a\n[00:04.00]b\n[00:04.30]c\n[00:08.00]d\n");
+        assert_eq!(t.active(8_000).unwrap().index, 3);
+        assert_eq!(t.line_scroll(8_000, false).into, 3);
+        let indices: Vec<usize> = t
+            .line_window(8_500, false)
+            .items()
+            .iter()
+            .map(|s| s.index)
+            .collect();
+        assert!(indices.contains(&3));
+        assert!(!indices.contains(&0) && !indices.contains(&1));
+        // Backward is the same pure answer as forward.
+        assert_eq!(t.active(4_100).unwrap().index, 1);
+        assert_eq!(t.state(4_100, true, false), t.state(4_100, true, false));
+    }
+
+    /// One line and nothing else: the unit holds, fades, goes idle, and a
+    /// backward seek replays it exactly.
+    #[test]
+    fn a_one_line_track_holds_fades_and_replays() {
+        let t = line_plane("[00:01.00]only\n");
+        assert_eq!(t.len(), 1);
+        assert_eq!(t.active(999), None);
+        let end = t.end_ms(0);
+        assert!(end > 1_000);
+        assert!(matches!(
+            t.state(1_000, true, false),
+            MotionPhase::Active { index: 0, .. }
+        ));
+        assert!(matches!(
+            t.state(end + 1_750, true, false),
+            MotionPhase::FadingOut { index: 0, .. }
+        ));
+        assert_eq!(t.state(end + 2_100, true, false), MotionPhase::Idle);
+        // Replay: the same position gives the same phase.
+        let first = t.state(1_000, true, false);
+        let _ = t.state(end + 2_100, true, false);
+        assert_eq!(t.state(1_000, true, false), first);
+        // No next line to shorten against: the 500 ms baseline.
+        assert_eq!(t.line_scroll(1_470, false).progress, 1.0);
+    }
+
     /// The teleprompter stack: previous at -H, current at 0, next at +H when
     /// settled, and a continuous slide between them.
     #[test]
@@ -2087,6 +2232,90 @@ mod tests {
         assert_eq!(t_empty.text(1, &empty_ws), "two");
     }
 
+    /// A line whose words are only partially timed stays one intact unit: no
+    /// invented per-word sweep, no dropped text. The next line's valid cues
+    /// rejoin the plane as ordinary word units.
+    #[test]
+    fn a_partially_timed_line_stays_intact() {
+        let mut l =
+            Lyrics::parse_lrc("[00:01.00]one two three four\n[00:05.00]five six\n").unwrap();
+        l.timing = TimingQuality::WordSync;
+        l.words = vec![
+            vec![
+                Word {
+                    at_ms: 1_000,
+                    text: "one ".into(),
+                },
+                Word {
+                    at_ms: 1_200,
+                    text: "two ".into(),
+                },
+            ],
+            vec![
+                Word {
+                    at_ms: 4_000,
+                    text: "five ".into(),
+                },
+                Word {
+                    at_ms: 4_600,
+                    text: "six".into(),
+                },
+            ],
+        ];
+        let t = Track::from_lyrics(&l);
+        let on_line = |line: usize| -> Vec<usize> {
+            (0..t.len()).filter(|&i| t.line(i) == Some(line)).collect()
+        };
+        // Line 0 is exactly one unit, the whole line, with no synthesized
+        // sub-units inside it.
+        let first = on_line(0);
+        assert_eq!(first.len(), 1, "partial words must not split the line");
+        assert_eq!(t.text(first[0], &l), "one two three four");
+        assert_eq!(t.units[first[0]].word, None);
+        assert_eq!(t.units[first[0]].synth_range, None);
+        // Line 1 keeps its genuine word units, in order.
+        let second = on_line(1);
+        assert_eq!(second.len(), 2);
+        assert_eq!(t.text(second[0], &l), "five");
+        assert_eq!(t.text(second[1], &l), "six");
+        // Selection is total across the seam: no hole between the two lines.
+        let mut last = None;
+        for at in (1_000..=5_000).step_by(50) {
+            let a = t
+                .active(at)
+                .expect("every position after the first selects");
+            assert!(
+                last.is_none_or(|p| a.index >= p),
+                "selection went backwards"
+            );
+            last = Some(a.index);
+        }
+    }
+
+    /// The existing mixed-unit path is not replaced: a WordSync line with no
+    /// words at all still synthesizes from its text (or stays a line when
+    /// synthesis is off), exactly as before.
+    #[test]
+    fn a_wordsync_line_with_no_words_keeps_the_mixed_path() {
+        let mut l = Lyrics::parse_lrc("[00:01.00]one two\n[00:05.00]three\n").unwrap();
+        l.timing = TimingQuality::WordSync;
+        l.words = vec![
+            Vec::new(),
+            vec![Word {
+                at_ms: 5_000,
+                text: "three".into(),
+            }],
+        ];
+        let t = Track::from_lyrics(&l);
+        assert!(t.is_synthesized(), "the untimed line keeps the synth path");
+        assert_eq!(t.line(0), Some(0));
+        assert_eq!(t.line(1), Some(0));
+        assert_eq!(t.line(2), Some(1));
+        let off = Track::from_lyrics_with_synth(&l, false);
+        assert_eq!(off.len(), 2, "synthesis off: one unit per line");
+        assert_eq!(off.text(0, &l), "one two");
+    }
+
     #[test]
     fn synthesized_units_use_word_adaptive_ease_and_kill_switch_restores_lines() {
         let l = Lyrics::parse_lrc("[00:01.00]alpha beta gamma\n[00:04.00]delta\n").unwrap();
@@ -2165,6 +2394,86 @@ mod tests {
         l.lines[0].end_ms = Some(10);
         let t = line_track(&l);
         assert_eq!(t.end_ms(0), 4_000);
+    }
+
+    /// A known track length is the last line's real end: the 4 s cap and the
+    /// word budget bound guesses, not a length the document actually knows.
+    #[test]
+    fn the_last_line_holds_to_a_known_track_duration() {
+        let mut l = Lyrics::parse_lrc("[00:01.00]first\n[00:40.00]last line\n").unwrap();
+        l.duration_ms = Some(60_000);
+        let t = line_track(&l);
+        assert_eq!(t.end_ms(1), 60_000, "the last line ends with the track");
+        assert_eq!(
+            t.state(59_000, true, false),
+            MotionPhase::Active {
+                index: 1,
+                alpha: 1.0
+            }
+        );
+        // The clock's end hold: still the line, not Idle, at the duration.
+        assert_eq!(
+            t.state(60_000, false, true),
+            MotionPhase::Active {
+                index: 1,
+                alpha: 1.0
+            }
+        );
+        // Then the unchanged hold + 500 ms fade.
+        match t.state(61_750, false, true) {
+            MotionPhase::FadingOut { index: 1, alpha } => assert!((alpha - 0.5).abs() < 1e-4),
+            other => panic!("expected fade-out, got {other:?}"),
+        }
+        assert_eq!(t.state(62_100, false, true), MotionPhase::Idle);
+    }
+
+    #[test]
+    fn the_last_line_keeps_the_cap_when_the_duration_is_unknown_or_zero() {
+        let l = Lyrics::parse_lrc("[00:01.00]first\n[00:40.00]last line\n").unwrap();
+        assert_eq!(l.duration_ms, None);
+        let t = line_track(&l);
+        assert_eq!(t.end_ms(1), 44_000, "unknown length keeps the 4 s guess");
+        assert_eq!(t.state(46_100, false, true), MotionPhase::Idle);
+
+        let mut zero = l;
+        zero.duration_ms = Some(0);
+        let t = line_track(&zero);
+        assert_eq!(t.end_ms(1), 44_000, "a zero length is not an end");
+    }
+
+    #[test]
+    fn a_known_duration_does_not_move_a_non_last_line() {
+        let mut l =
+            Lyrics::parse_lrc("[00:01.00]first\n[00:20.00]second\n[00:40.00]last\n").unwrap();
+        l.duration_ms = Some(60_000);
+        let t = line_track(&l);
+        assert_eq!(
+            t.end_ms(0),
+            20_000,
+            "a non-last line ends at the next start"
+        );
+        assert_eq!(t.end_ms(1), 40_000);
+        assert_eq!(t.end_ms(2), 60_000, "only the last unit takes the duration");
+    }
+
+    #[test]
+    fn an_explicit_end_on_the_last_line_still_wins() {
+        let mut l = Lyrics::parse_lrc("[00:01.00]first\n[00:40.00]last\n").unwrap();
+        l.duration_ms = Some(60_000);
+        l.lines[1].end_ms = Some(50_000);
+        let t = line_track(&l);
+        assert_eq!(t.end_ms(1), 50_000, "a published end is not overridden");
+    }
+
+    /// The same tail rule for synthesized word units: the last word's end is
+    /// the line's effective end, so it takes the duration too.
+    #[test]
+    fn a_synthesized_last_line_holds_to_a_known_duration() {
+        let mut l = Lyrics::parse_lrc("[00:01.00]one two three\n").unwrap();
+        l.duration_ms = Some(20_000);
+        let t = Track::from_lyrics(&l);
+        assert!(t.is_synthesized());
+        assert_eq!(t.end_ms(t.len() - 1), 20_000);
     }
 
     #[test]

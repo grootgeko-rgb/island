@@ -12,21 +12,83 @@
 
 use std::ffi::c_void;
 use std::ptr;
+use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
     WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
-    WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
-    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+    WinHttpSetTimeouts, ERROR_WINHTTP_TIMEOUT, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+    WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
 };
 
-/// No lyric document is anywhere near this big; the cap stops a broken or
-/// hostile server from growing the working set.
-const MAX_BODY: usize = 512 * 1024;
+/// The cap for one `/api/get` answer: a single record, so no lyric document is
+/// anywhere near this big. It stops a broken or hostile server from growing
+/// the working set.
+pub const MAX_BODY: usize = 512 * 1024;
+
+/// The cap for one `/api/search` answer. A search is an array of records and
+/// legitimately runs to megabytes; 512 KiB truncated it mid-document, which
+/// used to look like "no lyrics" instead of "the answer did not fit".
+pub const SEARCH_MAX_BODY: usize = 8 * 1024 * 1024;
 
 /// How many attempts `get` makes before giving up. Two: a request that failed
 /// at the socket level fails again immediately, and the lyrics worker must not
 /// stall a queued track behind a long retry ladder.
 const ATTEMPTS: u32 = 2;
+
+/// Why a request produced no usable answer.
+///
+/// The app's three-state outcome is deliberately coarse (`Found` /
+/// `Unavailable` / `Failed`); this is the detail behind a `Failed`, for the
+/// trace and for deciding whether asking again can possibly help.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureKind {
+    /// No socket, no certificate, no route.
+    Network,
+    /// The bounded timeout expired.
+    Timeout,
+    /// 429: the server asked us to slow down.
+    RateLimited,
+    /// 5xx: the server is broken.
+    Server,
+    /// A 2xx body larger than the caller's cap.
+    Oversized,
+    /// A 2xx body that ended before the server said it had.
+    Truncated,
+    /// A body that is not UTF-8, or not the JSON the endpoint promises.
+    Parse,
+    /// 404: the provider answered and has no such record.
+    Unavailable,
+    /// Any other 4xx: the request itself was refused.
+    Rejected,
+}
+
+impl FailureKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            FailureKind::Network => "network",
+            FailureKind::Timeout => "timeout",
+            FailureKind::RateLimited => "rate-limit",
+            FailureKind::Server => "server",
+            FailureKind::Oversized => "oversized",
+            FailureKind::Truncated => "truncated",
+            FailureKind::Parse => "parse",
+            FailureKind::Unavailable => "unavailable",
+            FailureKind::Rejected => "rejected",
+        }
+    }
+
+    /// Is it worth asking the same question again? A cap, a parse failure and
+    /// a 404 are deterministic: the answer would be byte-for-byte the same.
+    pub fn transient(self) -> bool {
+        matches!(
+            self,
+            FailureKind::Network
+                | FailureKind::Timeout
+                | FailureKind::RateLimited
+                | FailureKind::Server
+        )
+    }
+}
 
 /// What a GET produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,9 +99,20 @@ pub enum Response {
     /// 429 when rate limited, 5xx when it is broken. This is an answer even
     /// when it is unwelcome - the server processed the question.
     Error(u32),
-    /// No usable answer: no socket, no certificate, no response, or a timeout.
+    /// A 2xx body that ran past the caller's cap. Reported with the status and
+    /// the bytes kept, never folded into a generic failure: the question was
+    /// answered, the answer just did not fit.
+    Oversized { status: u32, bytes: usize },
+    /// A 2xx body that ended early (a dropped connection or a failed read).
+    Truncated { status: u32, bytes: usize },
+    /// A 2xx body that is not valid UTF-8. Half a JSON document or a broken
+    /// encoding must never be parsed into a plausible-looking subset.
+    Parse { status: u32, bytes: usize },
+    /// No usable answer: no socket, no certificate, no response.
     /// Nothing may be concluded about the track.
     Failed,
+    /// The same, but the last error was specifically a timeout.
+    Timeout,
 }
 
 impl Response {
@@ -52,12 +125,16 @@ impl Response {
     }
 
     /// Should the request be repeated right away? A rate limit is a real answer
-    /// that says "later", so retrying it only burns the next budget slot.
+    /// that says "later", so retrying it only burns the next budget slot. A cap
+    /// or a parse error is deterministic, so a retry would be identical.
     pub fn retryable(&self) -> bool {
         match self {
             Response::Ok(_) => false,
             Response::Error(status) => *status >= 500,
-            Response::Failed => true,
+            Response::Failed | Response::Timeout => true,
+            Response::Oversized { .. } | Response::Truncated { .. } | Response::Parse { .. } => {
+                false
+            }
         }
     }
 
@@ -66,8 +143,66 @@ impl Response {
         match self {
             Response::Ok(_) => "ok".to_string(),
             Response::Error(status) => format!("http {status}"),
+            Response::Oversized { status, bytes } => {
+                format!("oversized http {status} bytes={bytes}")
+            }
+            Response::Truncated { status, bytes } => {
+                format!("truncated http {status} bytes={bytes}")
+            }
+            Response::Parse { status, bytes } => format!("parse http {status} bytes={bytes}"),
             Response::Failed => "failed".to_string(),
+            Response::Timeout => "timeout".to_string(),
         }
+    }
+
+    /// Why this response is not an answer, or `None` when it is one.
+    pub fn kind(&self) -> Option<FailureKind> {
+        match self {
+            Response::Ok(_) => None,
+            Response::Error(404) => Some(FailureKind::Unavailable),
+            Response::Error(429) => Some(FailureKind::RateLimited),
+            Response::Error(status) if *status >= 500 => Some(FailureKind::Server),
+            Response::Error(_) => Some(FailureKind::Rejected),
+            Response::Oversized { .. } => Some(FailureKind::Oversized),
+            Response::Truncated { .. } => Some(FailureKind::Truncated),
+            Response::Parse { .. } => Some(FailureKind::Parse),
+            Response::Failed => Some(FailureKind::Network),
+            Response::Timeout => Some(FailureKind::Timeout),
+        }
+    }
+
+    /// The HTTP status, when the server sent one. `Ok` is the 2xx that carried
+    /// it (LRCLIB uses 200).
+    pub fn status(&self) -> Option<u32> {
+        match self {
+            Response::Ok(_) => Some(200),
+            Response::Error(status)
+            | Response::Oversized { status, .. }
+            | Response::Truncated { status, .. }
+            | Response::Parse { status, .. } => Some(*status),
+            Response::Failed | Response::Timeout => None,
+        }
+    }
+
+    /// How many body bytes were received (or kept, for a capped body).
+    pub fn bytes(&self) -> usize {
+        match self {
+            Response::Ok(body) => body.len(),
+            Response::Oversized { bytes, .. }
+            | Response::Truncated { bytes, .. }
+            | Response::Parse { bytes, .. } => *bytes,
+            Response::Error(_) | Response::Failed | Response::Timeout => 0,
+        }
+    }
+}
+
+/// Classify a WinHTTP error as a timeout when that is what it was. Must be
+/// called before any handle is closed: closing can overwrite the last error.
+fn failure() -> Response {
+    if unsafe { GetLastError() } == ERROR_WINHTTP_TIMEOUT {
+        Response::Timeout
+    } else {
+        Response::Failed
     }
 }
 
@@ -88,12 +223,19 @@ pub fn split_url(url: &str) -> Option<(String, u16, String)> {
     Some((host.to_string(), 443, path.to_string()))
 }
 
-/// Blocking GET with one bounded retry.
+/// Blocking GET with one bounded retry and a per-request body cap. The exact
+/// endpoint asks for one record and keeps [`MAX_BODY`]; the search endpoint
+/// asks for an array and passes [`SEARCH_MAX_BODY`].
 ///
 /// `timeout_ms` bounds one attempt: connect, send, headers and each read.
 /// Before this was wired up a stalled server could hold the worker for as long
 /// as the OS wanted to keep the socket open.
-pub fn get(url: &str, timeout_ms: i32) -> Response {
+pub fn get_limited(
+    url: &str,
+    timeout_ms: i32,
+    max_body: usize,
+    obsolete: &dyn Fn() -> bool,
+) -> Response {
     let mut last = Response::Failed;
     for attempt in 0..ATTEMPTS {
         if attempt > 0 {
@@ -101,7 +243,10 @@ pub fn get(url: &str, timeout_ms: i32) -> Response {
             // moment without making the worker feel hung.
             std::thread::sleep(std::time::Duration::from_millis(250));
         }
-        last = get_once(url, timeout_ms);
+        if obsolete() {
+            break;
+        }
+        last = get_once(url, timeout_ms, max_body, obsolete);
         if !last.retryable() {
             return last;
         }
@@ -110,7 +255,7 @@ pub fn get(url: &str, timeout_ms: i32) -> Response {
 }
 
 /// One attempt.
-pub fn get_once(url: &str, timeout_ms: i32) -> Response {
+fn get_once(url: &str, timeout_ms: i32, max_body: usize, obsolete: &dyn Fn() -> bool) -> Response {
     let Some((host, port, target)) = split_url(url) else {
         return Response::Failed;
     };
@@ -135,14 +280,15 @@ pub fn get_once(url: &str, timeout_ms: i32) -> Response {
             0,
         );
         if session.is_null() {
-            return Response::Failed;
+            return failure();
         }
         WinHttpSetTimeouts(session, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
 
         let connect = WinHttpConnect(session, host_w.as_ptr(), port, 0);
         if connect.is_null() {
+            let response = failure();
             WinHttpCloseHandle(session);
-            return Response::Failed;
+            return response;
         }
 
         let request = WinHttpOpenRequest(
@@ -155,12 +301,19 @@ pub fn get_once(url: &str, timeout_ms: i32) -> Response {
             WINHTTP_FLAG_SECURE,
         );
         if request.is_null() {
+            let response = failure();
             WinHttpCloseHandle(connect);
             WinHttpCloseHandle(session);
-            return Response::Failed;
+            return response;
         }
 
-        let response = fetch(request, headers.as_ptr(), (headers.len() - 1) as u32);
+        let response = fetch(
+            request,
+            headers.as_ptr(),
+            (headers.len() - 1) as u32,
+            max_body,
+            obsolete,
+        );
         WinHttpCloseHandle(request);
         WinHttpCloseHandle(connect);
         WinHttpCloseHandle(session);
@@ -187,56 +340,96 @@ unsafe fn status_code(request: *mut c_void) -> u32 {
     }
 }
 
-unsafe fn fetch(request: *mut c_void, headers: *const u16, header_len: u32) -> Response {
+unsafe fn fetch(
+    request: *mut c_void,
+    headers: *const u16,
+    header_len: u32,
+    max_body: usize,
+    obsolete: &dyn Fn() -> bool,
+) -> Response {
     // WinHTTP reports success as non-zero, not as 0.
     if WinHttpSendRequest(request, headers, header_len, ptr::null(), 0, 0, 0) == 0 {
-        return Response::Failed;
+        return failure();
     }
     if WinHttpReceiveResponse(request, ptr::null_mut()) == 0 {
-        return Response::Failed;
+        return failure();
     }
     let status = status_code(request);
     if status == 0 {
-        return Response::Failed;
+        return failure();
     }
     if !(200..300).contains(&status) {
         // The body of an error is a message, not lyrics; never parse it.
         return Response::Error(status);
     }
     let mut body: Vec<u8> = Vec::new();
-    let mut complete = true;
+    let mut end = BodyEnd::Complete;
     loop {
+        if obsolete() {
+            return Response::Failed;
+        }
         let mut available: u32 = 0;
         if WinHttpQueryDataAvailable(request, &mut available) == 0 {
-            complete = false;
+            end = BodyEnd::Truncated;
             break;
         }
         if available == 0 {
             break;
         }
-        if body.len() >= MAX_BODY {
-            complete = false;
+        if body.len() >= max_body {
+            // There is more to read than the caller allows: this is a cap, not
+            // a dropped connection, and it is reported as such.
+            end = BodyEnd::Oversized;
             break;
         }
-        let want = available.min(64 * 1024);
+        let want = available.min((max_body - body.len()) as u32).min(64 * 1024);
         let mut chunk = vec![0u8; want as usize];
         let mut read: u32 = 0;
         if WinHttpReadData(request, chunk.as_mut_ptr() as *mut c_void, want, &mut read) == 0
             || read == 0
         {
-            complete = false;
+            end = BodyEnd::Truncated;
             break;
         }
         body.extend_from_slice(&chunk[..read as usize]);
     }
-    // A truncated body is not an answer: half a JSON document parses to a
-    // plausible-looking subset of the lyrics, which is worse than nothing.
-    if !complete || body.is_empty() {
-        return Response::Failed;
-    }
-    match String::from_utf8(body) {
-        Ok(text) => Response::Ok(text),
-        Err(_) => Response::Failed,
+    body_response(status, body, end)
+}
+
+/// How the body stream ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BodyEnd {
+    Complete,
+    Truncated,
+    Oversized,
+}
+
+/// Turn the raw bytes of a 2xx into a classified response. Pure, so the cap,
+/// the truncation and the encoding are testable without a socket.
+fn body_response(status: u32, body: Vec<u8>, end: BodyEnd) -> Response {
+    match end {
+        BodyEnd::Oversized => Response::Oversized {
+            status,
+            bytes: body.len(),
+        },
+        BodyEnd::Truncated => Response::Truncated {
+            status,
+            bytes: body.len(),
+        },
+        BodyEnd::Complete => {
+            if body.is_empty() {
+                // A 2xx with nothing in it is not an empty answer; there is
+                // nothing to parse.
+                return Response::Parse { status, bytes: 0 };
+            }
+            match String::from_utf8(body) {
+                Ok(text) => Response::Ok(text),
+                Err(err) => Response::Parse {
+                    status,
+                    bytes: err.as_bytes().len(),
+                },
+            }
+        }
     }
 }
 
@@ -274,5 +467,93 @@ mod tests {
         assert!(Response::Failed.retryable());
         assert_eq!(Response::Error(429).label(), "http 429");
         assert_eq!(Response::Failed.label(), "failed");
+    }
+
+    /// Every way of not answering is distinguishable, and only the transient
+    /// ones are retried. A cap or a parse error would come back identical.
+    #[test]
+    fn failures_are_classified_and_only_transient_ones_retry() {
+        assert_eq!(Response::Error(404).kind(), Some(FailureKind::Unavailable));
+        assert_eq!(Response::Error(429).kind(), Some(FailureKind::RateLimited));
+        assert_eq!(Response::Error(503).kind(), Some(FailureKind::Server));
+        assert_eq!(Response::Error(400).kind(), Some(FailureKind::Rejected));
+        assert_eq!(Response::Failed.kind(), Some(FailureKind::Network));
+        assert_eq!(Response::Timeout.kind(), Some(FailureKind::Timeout));
+
+        assert!(Response::Timeout.retryable());
+        assert!(Response::Failed.retryable());
+
+        let oversized = Response::Oversized {
+            status: 200,
+            bytes: 9,
+        };
+        assert_eq!(oversized.kind(), Some(FailureKind::Oversized));
+        assert_eq!(oversized.status(), Some(200));
+        assert_eq!(oversized.bytes(), 9);
+        assert!(
+            !oversized.retryable(),
+            "the same question would hit the same cap"
+        );
+
+        let parse = Response::Parse {
+            status: 200,
+            bytes: 3,
+        };
+        assert_eq!(parse.kind(), Some(FailureKind::Parse));
+        assert!(!parse.retryable());
+
+        let truncated = Response::Truncated {
+            status: 200,
+            bytes: 5,
+        };
+        assert_eq!(truncated.kind(), Some(FailureKind::Truncated));
+        assert!(!truncated.retryable());
+
+        assert!(FailureKind::Timeout.transient());
+        assert!(FailureKind::RateLimited.transient());
+        assert!(!FailureKind::Oversized.transient());
+        assert!(!FailureKind::Unavailable.transient());
+    }
+
+    /// The body is classified before anything is parsed: a capped, cut-short
+    /// or non-UTF-8 document is never handed on as if it were an answer.
+    #[test]
+    fn a_body_is_classified_before_it_is_parsed() {
+        assert_eq!(
+            body_response(200, b"[]".to_vec(), BodyEnd::Complete),
+            Response::Ok("[]".into())
+        );
+        // Half a document is not an answer.
+        assert_eq!(
+            body_response(200, b"[{\"a\":".to_vec(), BodyEnd::Truncated),
+            Response::Truncated {
+                status: 200,
+                bytes: 6
+            }
+        );
+        // Over the cap keeps its status and size.
+        assert_eq!(
+            body_response(200, b"xxxx".to_vec(), BodyEnd::Oversized),
+            Response::Oversized {
+                status: 200,
+                bytes: 4
+            }
+        );
+        // Invalid UTF-8 is a parse failure, not "no lyrics".
+        assert_eq!(
+            body_response(200, vec![0xff, 0xfe], BodyEnd::Complete),
+            Response::Parse {
+                status: 200,
+                bytes: 2
+            }
+        );
+        // An empty 2xx has nothing to parse either.
+        assert_eq!(
+            body_response(200, Vec::new(), BodyEnd::Complete),
+            Response::Parse {
+                status: 200,
+                bytes: 0
+            }
+        );
     }
 }

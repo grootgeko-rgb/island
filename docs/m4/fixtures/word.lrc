@@ -1,0 +1,12 @@
+version: '1.0'
+lines:
+- text: one two three
+  start_ms: 1000
+  end_ms: 2800
+  words:
+  - text: 'one '
+    start_ms: 1000
+  - text: 'two '
+    start_ms: 1400
+  - text: 'three'
+    start_ms: 2000

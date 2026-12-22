@@ -187,9 +187,21 @@ impl Drop for TextRaster {
 }
 
 pub(crate) fn make_font(px: i32, weight: i32) -> HFONT {
+    font_by_face(px, weight, "Segoe UI Variable Display")
+}
+
+pub(crate) fn fullscreen_font(px: i32, weight: i32) -> HFONT {
+    if weight == 700 {
+        font_by_face(px, weight, "Bahnschrift")
+    } else {
+        make_font(px, weight)
+    }
+}
+
+fn font_by_face(px: i32, weight: i32, family: &str) -> HFONT {
     // Negative height means character height rather than cell height, which is
     // what a layout expressed in pixels wants.
-    let face: Vec<u16> = "Segoe UI Variable Display\0".encode_utf16().collect();
+    let face: Vec<u16> = family.encode_utf16().chain([0]).collect();
     let fallback: Vec<u16> = "Segoe UI\0".encode_utf16().collect();
     unsafe {
         let font = CreateFontW(

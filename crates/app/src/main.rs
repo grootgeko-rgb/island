@@ -42,6 +42,7 @@ mod text;
 mod themes;
 mod timing;
 mod tray;
+mod waves;
 
 use record::{Command, MonoClock, Observation, Reading, RealClock, Recorder};
 
@@ -50,7 +51,9 @@ use island_core::layout;
 use island_core::playback::{Decision, DemoSource, PlaybackSource, PositionClock, Snapshot};
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use std::boxed::Box;
@@ -60,9 +63,9 @@ use windows_sys::Win32::Foundation::{
     LRESULT, POINT, SIZE, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteObject, GetDC, ReleaseDC, SelectObject,
-    AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS,
-    HBITMAP, HDC, HGDIOBJ, RGBQUAD,
+    CreateCompatibleDC, CreateDIBSection, DeleteObject, GetDC, InvalidateRect, ReleaseDC,
+    SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
+    DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, RGBQUAD,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
 use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
@@ -412,6 +415,16 @@ pub(crate) fn lyric_trace_fields(
     }
 }
 
+/// Whether a timing toggle is offered for this document: only line-timed
+/// (or estimated) lyrics can switch planes, and only when forced-word
+/// synthesis is available at all.
+fn timing_toggle_available(
+    quality: Option<island_core::lrc::TimingQuality>,
+    synth_available: bool,
+) -> bool {
+    quality.is_some_and(|q| timing::TimingMode::toggle_available(q, synth_available))
+}
+
 /// One `[trace] lyric` line, the M3 format byte for byte plus the additive
 /// `mode` field. `scroll`, when the line plane has one, is appended as another
 /// additive field - the base format string is untouched.
@@ -613,6 +626,9 @@ struct App {
     hwnd_full: HWND,
     fullscreen: bool,
     full: fullscreen::Fullscreen,
+    /// When fullscreen opened, so the first GDI frame can report how long the
+    /// window took to paint. Taken (set to `None`) by that first paint.
+    full_opened_at: Option<Instant>,
     /// The reduced-motion preference, read when fullscreen opens.
     full_reduced: bool,
     /// The D3D11 background presenter, when it is running. `None` under
@@ -625,6 +641,10 @@ struct App {
     /// The lyric document and title for the render thread, replaced only when
     /// they change. Separate from the seqlock because a `Lyrics` is not Copy.
     d3d_doc: std::sync::Arc<d3d::DocumentCell>,
+    /// The current track's decoded cover, shared with the render thread. The
+    /// generation counter makes a re-upload happen once per track, not per
+    /// frame, and the lock never blocks the UI thread behind a paint.
+    d3d_art: std::sync::Arc<d3d::ArtCell>,
     /// Serial of the document last stored, and the identity it was stored for.
     /// The serial travels in the snapshot; the identity is how a change is
     /// noticed without cloning the document on every poll.
@@ -632,8 +652,8 @@ struct App {
     d3d_doc_key: Option<(u64, bool, String, u8)>,
     /// `self.lyrics` changed since the last publish.
     d3d_doc_dirty: bool,
-    /// A D3D failure is permanent for this process: retrying on the next open
-    /// would repeat the same failure and the same trace line.
+    /// D3D failed in this fullscreen session: GDI finishes it, and the next
+    /// open retries once, so a transient failure is not permanent.
     d3d_failed: bool,
     /// Onset cursor for the snapshot. The GDI painter keeps its own, so the
     /// two never consume each other's onsets.
@@ -667,16 +687,30 @@ struct App {
     /// Incremented on every request, so a reply to an older request for the
     /// same track cannot replace a newer one.
     lyrics_generation: u64,
+    reading: Option<(u64, u64, island_core::lrc::Lyrics)>,
     /// Set by the tray's refresh command; the next request bypasses the cache.
     lyrics_refresh: bool,
     lyrics_tx: Sender<lyrics::Query>,
+    latest_request: Arc<AtomicU64>,
+    // A hung WinHTTP call may outlive its request. Permit one replacement
+    // without accumulating threads when the whole network stack stalls.
+    retired_worker: Weak<AtomicU64>,
+    pending_since: Instant,
+    retry_at: Option<Instant>,
     lyrics_rx: Receiver<lyrics::Fetched>,
     /// Lyrics supplied on the command line; when set the network is never asked.
     sidecar: Option<island_core::lrc::Lyrics>,
     /// Cover for the current track. Held here rather than fetched per frame.
     cover: Option<island_core::Artwork>,
-    /// Track the current `cover` belongs to, so it is only refreshed on change.
-    cover_key: String,
+    /// Source serial the current `cover` belongs to, so it is only refreshed
+    /// when the source says the artwork actually changed.
+    cover_gen: Option<u64>,
+    /// Whether `cover` is a decoded thumbnail rather than an app-icon
+    /// fallback. Only a decoded thumbnail is handed to the album-art shader.
+    cover_real: bool,
+    /// Dark island palette derived from `cover`, kept in step with it so the
+    /// album-art theme does not re-scan the pixels on every paint.
+    cover_palette: Option<palette::CoverPalette>,
     raster: text::TextRaster,
     /// Keeps the shadow, body and ring between frames. The card repaints from a
     /// clock, so without this ~90 % of every repaint redraws pixels that cannot
@@ -784,7 +818,8 @@ impl App {
             let (snap, observation) = source.read(playback_log.enabled());
             let mut clock = PositionClock::new(t_start);
             playback_log.poll(observation, &mut clock, &snap, t_start, true);
-            let (lyrics_tx, lyrics_rx) = lyrics::spawn();
+            let latest_request = Arc::new(AtomicU64::new(0));
+            let (lyrics_tx, lyrics_rx) = lyrics::spawn_with_trace(trace, latest_request.clone());
             let settings = settings::load();
             Self {
                 mem_dc,
@@ -799,10 +834,12 @@ impl App {
                 hwnd_full: ptr::null_mut(),
                 fullscreen: false,
                 full: fullscreen::Fullscreen::new(),
+                full_opened_at: None,
                 full_reduced: false,
                 d3d: None,
                 d3d_snap: std::sync::Arc::new(d3d::SnapshotCell::new()),
                 d3d_doc: std::sync::Arc::new(d3d::DocumentCell::new()),
+                d3d_art: std::sync::Arc::new(d3d::ArtCell::new()),
                 d3d_doc_gen: 0,
                 d3d_doc_key: None,
                 d3d_doc_dirty: true,
@@ -831,12 +868,19 @@ impl App {
                 lyrics_key: String::new(),
                 lyrics_pending: String::new(),
                 lyrics_generation: 0,
+                reading: None,
                 lyrics_refresh: false,
+                latest_request,
+                retired_worker: Weak::new(),
+                pending_since: t_start,
+                retry_at: None,
                 lyrics_tx,
                 lyrics_rx,
                 sidecar: opts.sidecar,
                 cover: None,
-                cover_key: String::new(),
+                cover_gen: None,
+                cover_real: false,
+                cover_palette: None,
                 raster: text::TextRaster::new(),
                 renderer: render::Renderer::cached(),
                 scale: 1.0,
@@ -949,6 +993,7 @@ impl App {
         let playing = self.clock.is_running();
         let position_ms = self.position_ms(now);
         let duration_ms = self.snap.track.as_ref().map_or(0.0, |t| t.duration_ms);
+        self.prepare_reading();
         // Idle sources say so plainly instead of pretending to play something.
         let title = match self.snap.track.as_ref() {
             Some(t) if !t.title.is_empty() => t.title.clone(),
@@ -983,14 +1028,25 @@ impl App {
             lyric_fill = demo.fill;
         } else {
             match self
-                .lyrics
+                .reading
                 .as_ref()
+                .map(|r| &r.2)
+                .or(self.lyrics.as_ref())
                 .and_then(|l| lyric_at(l, at_ms).map(|v| (l, v)))
             {
                 Some((l, view)) => {
-                    lyric_text = Some(l.lines[view.index].text.clone());
+                    let text = &l.lines[view.index].text;
+                    lyric_text = Some(if self.reading.is_some() {
+                        format!("≈ {text}")
+                    } else {
+                        text.clone()
+                    });
                     lyric_next = view.next.map(|j| l.lines[j].text.clone());
-                    lyric_fill = view.fill;
+                    lyric_fill = if self.reading.is_some() {
+                        1.
+                    } else {
+                        view.fill
+                    };
                     lyric_sel = Some((view.index, view.next, view.fill));
                 }
                 None => {
@@ -1061,6 +1117,9 @@ impl App {
                 fill: lyric_fill,
             }),
         };
+        // Resolved before the mutable borrows below: the theme is a plain
+        // value, and the painter needs `raster` and `renderer` mutably.
+        let island_theme = self.island_theme(reduced);
         compose_frame(
             buf,
             render::Surface::new(cw as u32, ch as u32, margin, scale),
@@ -1068,7 +1127,7 @@ impl App {
             &mut self.raster,
             &mut self.renderer,
             self.cover.as_ref(),
-            &themes::theme(self.theme).island_theme(reduced),
+            &island_theme,
         );
 
         let (sw, _) = screen_size();
@@ -1111,11 +1170,11 @@ impl App {
     // --- clock ------------------------------------------------------------
 
     fn arm_anim(&self) {
-        // In D3D fullscreen the render thread's Present is the cadence. Arming
-        // the 15 ms timer as well would only wake the UI thread to do nothing;
-        // the band is hidden for the whole session. Band and GDI-fallback
-        // cadences are untouched.
-        if self.fullscreen && self.d3d.is_some() {
+        // Once the D3D presenter is actually up, its Present is the cadence.
+        // Arming the 15 ms timer as well would only wake the UI thread to do
+        // nothing. While the render thread is still initialising (or after it
+        // failed) GDI keeps painting, so the timer stays armed.
+        if self.fullscreen && self.d3d.as_ref().is_some_and(|s| s.is_active()) {
             return;
         }
         unsafe { SetTimer(self.hwnd_island, TIMER_ANIM, FRAME_MS, None) };
@@ -1141,6 +1200,9 @@ impl App {
         // Fullscreen owns the frame while it is open: the band is off the
         // compositor, and this loop is already the one running.
         if self.fullscreen {
+            // Notice a render thread that became ready or died since the last
+            // frame: GDI keeps the surface until D3D is actually presenting.
+            self.poll_d3d();
             // The bar's deadline is wall-clock: notice its expiry here so the
             // one repaint that erases it happens, then stop.
             let bar_visible = self.bar.visible(self.now_ms());
@@ -1159,7 +1221,7 @@ impl App {
                     })
                 };
             }
-            if self.d3d.is_some() {
+            if self.d3d.as_ref().is_some_and(|s| s.is_active()) {
                 // The render thread presents and feeds the frame trace; the UI
                 // thread has nothing to paint and must not re-arm the timer.
                 return;
@@ -1291,7 +1353,13 @@ impl App {
                 if self.want_visible {
                     self.refresh();
                     self.arm_anim();
-                    unsafe { SetTimer(self.hwnd_island, TIMER_POLL, POLL_MS, None) };
+                    // A pending cover retry needs a poll sooner than the
+                    // regular cadence; everything else stays at POLL_MS.
+                    let poll_ms = self
+                        .source
+                        .artwork_retry_in()
+                        .map_or(POLL_MS, |wait| (wait.as_millis() as u32).clamp(50, POLL_MS));
+                    unsafe { SetTimer(self.hwnd_island, TIMER_POLL, poll_ms, None) };
                 }
             }
             TIMER_IDLE => {
@@ -1330,12 +1398,14 @@ impl App {
         // pause would.
         self.playback_log
             .poll(observation, &mut self.clock, &self.snap, read_at, false);
-        // Decoding a cover costs a round trip, so take the new one only when the
-        // track actually changed.
-        let key = self.track_key();
-        if key != self.cover_key {
-            self.cover_key = key;
-            self.cover = self.source.artwork().cloned();
+        // Decoding a cover costs a round trip, so take the new one only when
+        // the source says it changed: a track change, a placeholder replaced
+        // by the real cover, or the cover going away.
+        let generation = self.source.artwork_generation();
+        if self.cover_gen != Some(generation) {
+            let cover = self.source.artwork().cloned();
+            let real = self.source.artwork_is_real();
+            self.adopt_cover(generation, cover, real);
         }
         self.sync_lyrics();
 
@@ -1358,19 +1428,63 @@ impl App {
             || before.3 != self.clock.is_running()
             || (before.2 - self.snap.position_ms).abs() >= 1.0;
         self.dirty |= changed;
-        // The render thread may have died since the last poll; if so this
-        // hands the surface back to GDI. Then tell it where playback is.
-        self.check_d3d();
+        // The render thread may have become ready or died since the last poll;
+        // either way the surface stays painted. Then tell it where playback is.
+        self.poll_d3d();
         self.publish_snapshot(Instant::now());
     }
 
-    /// Identity of the track, used to notice changes without comparing fields.
-    fn track_key(&self) -> String {
-        self.snap
-            .track
-            .as_ref()
-            .map(|t| format!("{}|{}", t.title, t.artist))
-            .unwrap_or_default()
+    /// Take one cover handoff from the source.
+    ///
+    /// `generation` is the source's serial, so an unchanged thumbnail costs
+    /// one comparison. `real` says the payload is a decoded SMTC thumbnail
+    /// rather than an explicit app-icon fallback: every decoded thumbnail is
+    /// pushed to [`d3d::ArtCell`] whatever its size (SMTC serves real covers at
+    /// 150x83 as readily as at 640x640), and a cover being withdrawn clears it.
+    /// The generation moves on every track change even when two songs share
+    /// pixels, so A -> B -> A always re-uploads A.
+    ///
+    /// The compact island is invalidated here, once per actual cover change:
+    /// a poll that changes nothing never repaints.
+    fn adopt_cover(&mut self, generation: u64, cover: Option<island_core::Artwork>, real: bool) {
+        if self.cover_gen == Some(generation) {
+            return;
+        }
+        self.cover_gen = Some(generation);
+        self.cover = cover;
+        self.cover_palette = self.cover.as_ref().map(palette::cover_palette);
+
+        // Follow the source's generation, not a remembered hash: a decoded
+        // thumbnail is always handed over, and a `None`/icon read is only
+        // worth a store when it withdraws one already handed over.
+        if real || self.cover_real {
+            self.d3d_art
+                .store(if real { self.cover.clone() } else { None });
+        }
+        self.cover_real = real;
+
+        // The artwork slot is drawn whatever the theme, and under the
+        // album-art theme its palette is part of the body: repaint once per
+        // actual cover change. A retry that returns the same pixels never
+        // reaches here, because the source's generation did not move.
+        self.island_theme_key = None;
+        self.painted = false;
+        self.dirty = true;
+        if !self.hwnd_island.is_null() {
+            unsafe { InvalidateRect(self.hwnd_island, ptr::null(), 0) };
+        }
+    }
+
+    /// The compact island's theme: the named look, except that the album-art
+    /// look follows the current cover when there is one. Without a cover it
+    /// keeps the named theme's static stops, so the island never goes blank.
+    fn island_theme(&self, reduced: bool) -> island_core::theme::Theme {
+        if self.theme == themes::ALBUM_ART {
+            if let Some(palette) = self.cover_palette {
+                return palette.island_theme(reduced);
+            }
+        }
+        themes::theme(self.theme).island_theme(reduced)
     }
 
     /// Position in ms, from the island's own clock. It is corrected by every
@@ -1425,21 +1539,35 @@ impl App {
                 generation: self.lyrics_generation,
             })
         });
+        if self
+            .retry_at
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            self.lyrics_key.clear();
+            self.retry_at = None;
+        }
         match query {
             Some(q) if q.tag != self.lyrics_key && q.tag != self.lyrics_pending => {
                 self.lyrics_generation += 1;
                 let mut q = q;
                 q.generation = self.lyrics_generation;
+                self.lyrics_key.clear();
+                self.retry_at = None;
                 self.lyrics_pending = q.tag.clone();
+                self.pending_since = Instant::now();
                 self.lyrics = None;
                 self.d3d_doc_dirty = true;
                 self.dirty = true;
-                // If the worker is gone the request never answers, which only
-                // costs the lyric band, never the frame.
-                let _ = self.lyrics_tx.send(q);
+                self.latest_request
+                    .store(self.lyrics_generation, Ordering::Release);
+                if self.lyrics_tx.send(q).is_err() {
+                    self.restart_lyrics();
+                }
                 self.lyrics_refresh = false;
             }
-            None if !self.lyrics_key.is_empty() => {
+            None if !self.lyrics_key.is_empty() || !self.lyrics_pending.is_empty() => {
+                self.latest_request.store(0, Ordering::Release);
+                self.retry_at = None;
                 self.lyrics_key.clear();
                 self.lyrics_pending.clear();
                 self.lyrics = None;
@@ -1450,11 +1578,33 @@ impl App {
         }
         // Collect what the worker finished. Tag and generation together drop a
         // reply that arrived after the track changed or after a refresh.
-        while let Ok(fetched) = self.lyrics_rx.try_recv() {
+        while !self.lyrics_pending.is_empty() {
+            let fetched = match self.lyrics_rx.try_recv() {
+                Ok(f) => f,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    // Drain completed replies before enforcing the deadline,
+                    // including when waking up after a long sleep.
+                    if self.pending_since.elapsed() >= Duration::from_secs(35)
+                        && self.retired_worker.upgrade().is_none()
+                    {
+                        self.retired_worker = Arc::downgrade(&self.latest_request);
+                        self.restart_lyrics();
+                    }
+                    break;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.restart_lyrics();
+                    break;
+                }
+            };
             if !lyrics::is_current(&fetched, &self.lyrics_pending, self.lyrics_generation) {
                 continue;
             }
+            // Delay retries for this recording only. A skip bypasses the delay.
             self.lyrics_key = fetched.tag;
+            if fetched.outcome == lyrics::Outcome::Failed {
+                self.retry_at = Some(Instant::now() + Duration::from_secs(10));
+            }
             self.lyrics = fetched.lyrics;
             self.lyrics_pending.clear();
             self.d3d_doc_dirty = true;
@@ -1465,6 +1615,15 @@ impl App {
         }
     }
 
+    fn restart_lyrics(&mut self) {
+        trace("lyrics worker disconnected or overdue, restarting");
+        self.latest_request.store(0, Ordering::Release);
+        self.latest_request = Arc::new(AtomicU64::new(0));
+        (self.lyrics_tx, self.lyrics_rx) =
+            lyrics::spawn_with_trace(trace, self.latest_request.clone());
+        self.lyrics_key = std::mem::take(&mut self.lyrics_pending);
+        self.retry_at = Some(Instant::now() + Duration::from_secs(1));
+    }
     // --- reveal / hide ----------------------------------------------------
 
     fn reveal(&mut self) {
@@ -1729,6 +1888,8 @@ impl App {
                 self.lyrics_pending.clear();
                 self.lyrics = None;
                 self.d3d_doc_dirty = true;
+                self.latest_request.store(0, Ordering::Release);
+                self.retry_at = None;
                 self.lyrics_refresh = true;
                 self.lyrics_generation += 1;
                 self.dirty = true;
@@ -1813,6 +1974,29 @@ impl App {
         });
     }
 
+    // Reuse the presentation copy until the song or its duration changes.
+    fn prepare_reading(&mut self) {
+        let Some(source) = self.lyrics.as_ref().filter(|l| !l.is_synced()) else {
+            self.reading = None;
+            return;
+        };
+        let duration = self
+            .snap
+            .track
+            .as_ref()
+            .map_or(0, |t| t.duration_ms.round() as u64);
+        let generation = self.lyrics_generation;
+        if self
+            .reading
+            .as_ref()
+            .is_some_and(|(g, d, _)| (*g, *d) == (generation, duration))
+        {
+            return;
+        }
+        self.reading = Some((generation, duration, timing::reading_copy(source, duration)));
+        self.d3d_doc_dirty = true;
+    }
+
     /// The timing plane the current document resolves to.
     fn render_mode(&self) -> Option<timing::RenderMode> {
         let lyrics = self.lyrics.as_ref()?;
@@ -1827,19 +2011,71 @@ impl App {
         self.render_mode().and_then(|mode| mode.timing_label())
     }
 
+    /// Whether the timing button can switch planes for the current document.
+    fn can_toggle_timing(&self) -> bool {
+        timing_toggle_available(
+            self.lyrics.as_ref().map(|l| l.timing),
+            fullscreen::word_synth_enabled(),
+        )
+    }
+
     fn theme_name(&self) -> &'static str {
         themes::theme(self.theme).name
     }
 
+    /// Make `index` the active named theme everywhere at once: the compact
+    /// island, the GDI fullscreen painter and the D3D snapshot all read
+    /// `self.theme` and `self.d3d_palette`, so they cannot disagree.
+    ///
+    /// Clears `painted` and invalidates the island window, so a settled card
+    /// repaints even though none of its springs will move. While the D3D
+    /// presenter owns fullscreen, `arm_anim` stays quiet (the render thread's
+    /// Present is the cadence); the island repaints the moment fullscreen
+    /// closes because the stale paint was already invalidated here.
+    fn apply_theme(&mut self, index: usize) {
+        let index = index % themes::THEMES.len();
+        self.theme = index;
+        // Trace the switch once: the next paint re-logs the theme.
+        self.island_theme_key = None;
+        // The render thread reads the palette and index from the snapshot;
+        // publishing it is the fullscreen half of the same switch.
+        self.d3d_palette = themes::theme(index).gradient.map(palette::pack);
+        self.painted = false;
+        self.dirty = true;
+        if !self.hwnd_island.is_null() {
+            unsafe { InvalidateRect(self.hwnd_island, ptr::null(), 0) };
+        }
+    }
+
+    /// Apply and persist a theme, and hand it to the D3D renderer. The one
+    /// path every theme change goes through (control-bar click, T key).
+    fn set_theme(&mut self, index: usize) {
+        trace(&format!(
+            "theme set index={} name={}",
+            index % themes::THEMES.len(),
+            themes::theme(index).name
+        ));
+        self.apply_theme(index);
+        self.save_settings();
+        self.publish_snapshot(Instant::now());
+        self.arm_anim();
+    }
+
     /// A control-bar button was pressed, by mouse or keyboard.
     fn controls_action(&mut self, action: controls::Action) {
+        if !action.enabled(self.can_toggle_timing()) {
+            // A disabled timing button is inert: no state change, no trace,
+            // no publish. This is the one gate both the click and the M key
+            // go through.
+            return;
+        }
         let now = self.now_ms();
         trace(&format!("controls action={action:?}"));
         match action {
             controls::Action::CycleTheme => {
-                self.theme = themes::next(self.theme);
-                self.save_settings();
-                self.dirty = true;
+                // Applies, persists, publishes and invalidates both surfaces.
+                self.set_theme(themes::next(self.theme));
+                return;
             }
             controls::Action::ToggleTiming => {
                 if let Some(quality) = self.lyrics.as_ref().map(|l| l.timing) {
@@ -2006,6 +2242,7 @@ impl App {
             return;
         }
         self.fullscreen = true;
+        self.full_opened_at = Some(Instant::now());
         self.full_reduced = fullscreen::reduced_motion();
         self.full.start_beat(self.full_reduced);
         self.bar.open(self.now_ms());
@@ -2022,6 +2259,7 @@ impl App {
                 trace("fullscreen: Esc hotkey unavailable; relying on focus");
             }
         }
+        trace("fullscreen window shown");
         // The present thread replaces the 15 ms timer for this session; when
         // it cannot start, the GDI painter is the fallback.
         self.start_d3d();
@@ -2029,6 +2267,7 @@ impl App {
         self.painted = false;
         self.last_tick = Instant::now();
         self.arm_anim();
+        trace("fullscreen gdi timer armed");
     }
 
     /// Esc: back to the collapsed island. Playback keeps running.
@@ -2049,6 +2288,10 @@ impl App {
         // hidden window is the one path that could spin.
         self.d3d = None;
         self.d3d_beat_seq = 0;
+        // A failure belongs to this session: the next open gets one fresh
+        // attempt, so a transient device loss cannot disable D3D for the rest
+        // of the process.
+        self.d3d_failed = false;
         unsafe {
             UnregisterHotKey(self.hwnd_full, FULLSCREEN_HOTKEY_ID);
             ShowWindow(self.hwnd_full, SW_HIDE);
@@ -2060,6 +2303,7 @@ impl App {
         // The full-screen back buffer is transient: giving it back keeps the
         // idle footprint what it was before fullscreen existed.
         self.full.release();
+        self.full_opened_at = None;
         self.painted = false;
         self.dirty = true;
         self.last_tick = Instant::now();
@@ -2081,6 +2325,8 @@ impl App {
             self.hwnd_full,
             std::sync::Arc::clone(&self.d3d_snap),
             std::sync::Arc::clone(&self.d3d_doc),
+            std::sync::Arc::clone(&self.d3d_art),
+            self.full.beat_atoms().cloned(),
             self.t_start,
         ) {
             Ok(session) => {
@@ -2094,18 +2340,43 @@ impl App {
         }
     }
 
-    /// Notice a render thread that died (Present or resize failure) and hand
-    /// the surface back to the GDI painter.
-    fn check_d3d(&mut self) {
-        if !self.d3d.as_ref().is_some_and(|session| !session.is_alive()) {
+    /// Poll the render thread without blocking: report a failed init, a dead
+    /// thread (Present or resize failure), or the moment it starts presenting.
+    /// Until it is presenting, GDI keeps painting the surface.
+    fn poll_d3d(&mut self) {
+        let was_active = self.d3d.as_ref().is_some_and(|s| s.is_active());
+        let Some(event) = self.d3d.as_mut().map(|session| session.poll()) else {
             return;
+        };
+        match event {
+            d3d::Event::Starting => {}
+            d3d::Event::Started => {
+                if !was_active {
+                    match self.full_opened_at.take() {
+                        Some(opened) => trace(&format!(
+                            "d3d11 presenter ready after {:.1} ms",
+                            opened.elapsed().as_secs_f32() * 1000.0
+                        )),
+                        None => trace("d3d11 presenter ready"),
+                    }
+                }
+            }
+            d3d::Event::Failed(err) => {
+                trace(&format!("d3d11 renderer unavailable: {err}; using GDI"));
+                self.d3d = None;
+                self.d3d_failed = true;
+                self.painted = false;
+                self.dirty = true;
+                self.arm_anim();
+            }
+            d3d::Event::Died => {
+                trace("d3d11 render thread exited; using GDI");
+                self.d3d = None;
+                self.painted = false;
+                self.dirty = true;
+                self.arm_anim();
+            }
         }
-        trace("d3d11 render thread exited; using GDI");
-        self.d3d = None;
-        self.d3d_failed = true;
-        self.painted = false;
-        self.dirty = true;
-        self.arm_anim();
     }
 
     /// Publish what the render thread needs. Called when fullscreen opens,
@@ -2117,6 +2388,7 @@ impl App {
         if self.d3d.is_none() {
             return;
         }
+        self.prepare_reading();
         // The document is the non-Copy half: store it first, only on change,
         // then the scalar snapshot that names it by serial. A reader that sees
         // a new serial always finds the matching document already there.
@@ -2140,7 +2412,13 @@ impl App {
             self.d3d_doc.store(d3d::Document {
                 doc_gen: self.d3d_doc_gen,
                 track_gen: self.lyrics_generation,
-                lyrics: self.lyrics.clone().map(std::sync::Arc::new),
+                lyrics: self
+                    .reading
+                    .as_ref()
+                    .map(|r| &r.2)
+                    .or(self.lyrics.as_ref())
+                    .cloned()
+                    .map(std::sync::Arc::new),
                 timing,
                 title,
             });
@@ -2199,6 +2477,7 @@ impl App {
     }
     /// Returns whether any motion is still in flight.
     fn paint_full(&mut self, now: Instant) -> bool {
+        self.prepare_reading();
         let position_ms = self.position_ms(now);
         let at_ms = hud::effective_ms(position_ms, self.lyric_offset, self.track_offset);
         let title = self.snap.track.as_ref().map_or("", |t| t.title.as_str());
@@ -2214,7 +2493,7 @@ impl App {
 
         let painted = self.full.paint(
             self.hwnd_full,
-            self.lyrics.as_ref(),
+            self.reading.as_ref().map(|r| &r.2).or(self.lyrics.as_ref()),
             self.lyrics_generation,
             mode,
             self.theme,
@@ -2226,7 +2505,14 @@ impl App {
             title,
             hud_arg,
             bar_visible,
+            self.cover.as_ref(),
         );
+        if let Some(opened) = self.full_opened_at.take() {
+            trace(&format!(
+                "fullscreen first gdi paint after {:.1} ms",
+                opened.elapsed().as_secs_f32() * 1000.0
+            ));
+        }
         // The M3 lyric trace used to die at the band: frame() returns before
         // the band's paint. Same gate and same format here, so fullscreen
         // motion is observable under ISLAND_TRACE=1 too.
@@ -2625,11 +2911,19 @@ fn process_cpu_100ns() -> u64 {
     }
 }
 
+/// Wall-clock anchor for `[trace]` lines: milliseconds since tracing began.
+/// `main` sets it at process start; a test that traces gets its first-call
+/// anchor instead, which is all a test needs.
+static TRACE_START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
 /// State transitions are invisible from outside, so `ISLAND_TRACE=1` narrates
-/// them on stderr. Off by default and free when unset.
+/// them on stderr, each line stamped with milliseconds since process start so
+/// a stall can be read off the log directly. Off by default and free when
+/// unset.
 fn trace(line: &str) {
     if std::env::var_os("ISLAND_TRACE").is_some() {
-        eprintln!("[trace] {line}");
+        let start = *TRACE_START.get_or_init(Instant::now);
+        eprintln!("[trace] t={}ms {line}", start.elapsed().as_millis());
     }
 }
 
@@ -2876,7 +3170,10 @@ fn window_scale(hwnd: HWND) -> f32 {
 }
 
 enum AppSource {
-    Live(smtc::SmtcSource),
+    // Boxed: the SMTC source owns a WinRT session plus the cover tracker, and
+    // the demo source is much smaller. One allocation at startup keeps the
+    // enum (and every `AppSource` move) small.
+    Live(Box<smtc::SmtcSource>),
     Demo(DemoSource),
 }
 
@@ -2899,7 +3196,7 @@ impl AppSource {
         if demo {
             Self::Demo(DemoSource::new())
         } else {
-            Self::Live(smtc::SmtcSource::new())
+            Self::Live(Box::default())
         }
     }
 
@@ -2923,6 +3220,28 @@ impl AppSource {
         match self {
             Self::Live(source) => source.artwork(),
             Self::Demo(source) => source.artwork(),
+        }
+    }
+
+    fn artwork_generation(&self) -> u64 {
+        match self {
+            Self::Live(source) => source.artwork_generation(),
+            // The demo's cover is fixed: one generation is all it ever needs.
+            Self::Demo(_) => 0,
+        }
+    }
+
+    fn artwork_is_real(&self) -> bool {
+        match self {
+            Self::Live(source) => source.artwork_is_real(),
+            Self::Demo(_) => true,
+        }
+    }
+
+    fn artwork_retry_in(&self) -> Option<Duration> {
+        match self {
+            Self::Live(source) => source.artwork_retry_in(),
+            Self::Demo(_) => None,
         }
     }
 
@@ -2991,10 +3310,33 @@ impl PlaybackLog {
         self.seq += 1;
         obs.seq = self.seq;
         obs.t_mono_ms = self.clock.at_ms(at);
+        let before_ms = clock.position_ms(at);
         let reading = Reading::take(clock, snap, self.clock.base(), at, initial);
         self.last_decision = reading.decision;
         if self.tracing {
             trace_observation(&obs, reading);
+            // A resync is the interesting event in a long log: the clock
+            // abandoned its estimate for the player's figure. One line per
+            // such poll, not per frame, and only when the move was large
+            // enough to be seen on the bar.
+            if let Some(decision) = reading.decision {
+                let moved = (snap.position_ms - before_ms).abs();
+                if moved > 2_500.0
+                    && matches!(
+                        decision,
+                        Decision::BehindAccepted
+                            | Decision::BehindAdopted
+                            | Decision::Restarted
+                            | Decision::SessionChanged
+                            | Decision::TrackChanged
+                    )
+                {
+                    trace(&format!(
+                        "clock resync decision={decision:?} from={before_ms:.0} to={:.0}",
+                        snap.position_ms
+                    ));
+                }
+            }
         }
         if let Some(recorder) = &mut self.recorder {
             if let Err(err) = recorder.poll(&obs, reading) {
@@ -3127,6 +3469,7 @@ fn record_headless(path: &str, duration: Duration) -> Result<(), String> {
 }
 
 fn main() {
+    let _ = TRACE_START.set(Instant::now());
     let args: Vec<String> = std::env::args().skip(1).collect();
     let record_path = match playback_cli(&args) {
         Ok(PlaybackCli::Gui(path)) => path,
@@ -3533,6 +3876,19 @@ fn main() {
             }
         }
 
+        // Warm the shader cache on a background thread while the island is on
+        // screen: D3DCompile takes seconds on the liquid shader, and doing it
+        // here is what keeps the first fullscreen open from paying for it.
+        // Skipped when this process would never start the D3D presenter.
+        if want_d3d(fullscreen::reduced_motion(), false, force_gdi()) {
+            if let Err(err) = std::thread::Builder::new()
+                .name("shader-warm".into())
+                .spawn(d3d::prewarm_shaders)
+            {
+                eprintln!("[m0] warn: shader prewarm thread: {err}");
+            }
+        }
+
         if let Some(ms) = (*app).probe_ms {
             // One measured run of the shipped paint path, then exit like the
             // other reporting modes. No timers fire while it sleeps, so it
@@ -3559,6 +3915,112 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_player() -> App {
+        let mut app = App::new(
+            ptr::null_mut(),
+            ptr::null_mut(),
+            (0, 0, 0, 0),
+            Options {
+                selftest: false,
+                demo: true,
+                hold: Duration::ZERO,
+                idle_ms: None,
+                probe_ms: None,
+                sidecar: None,
+                lyric_offset: 0.,
+                script: Default::default(),
+            },
+            Instant::now(),
+            None,
+        );
+        app.lyric = None;
+        app
+    }
+
+    #[test]
+    fn plain_lyrics_get_a_readable_band_without_changing_the_source() {
+        let mut app = test_player();
+        app.snap.track.as_mut().unwrap().duration_ms = 8000.;
+        app.lyrics = Some(island_core::lrc::Lyrics::plain("one\ntwo"));
+        app.prepare_reading();
+        let copy = &app.reading.as_ref().unwrap().2;
+        assert_eq!(lyric_at(copy, 4000).unwrap().index, 1);
+        assert!(!app.lyrics.as_ref().unwrap().is_synced());
+        app.lyrics = None;
+        app.prepare_reading();
+        assert!(app.reading.is_none());
+    }
+    #[test]
+    fn repeated_skips_returns_disconnects_and_retries_keep_current_lyrics() {
+        let mut app = test_player();
+        let mut track = app.snap.track.clone().unwrap();
+        let (tx, requests) = std::sync::mpsc::channel();
+        let (replies, rx) = std::sync::mpsc::channel();
+        app.lyrics_tx = tx;
+        app.lyrics_rx = rx;
+        let send = |q: lyrics::Query, outcome| {
+            replies
+                .send(lyrics::Fetched {
+                    tag: q.tag,
+                    generation: q.generation,
+                    lyrics: (outcome == lyrics::Outcome::Found).then(demo_lyrics),
+                    outcome,
+                })
+                .unwrap()
+        };
+        for i in 0..40 {
+            track.title = format!("song {i}");
+            app.snap.track = Some(track.clone());
+            app.sync_lyrics();
+            let q = requests.try_recv().unwrap();
+            if i % 5 == 0 {
+                send(q, lyrics::Outcome::Failed);
+                app.sync_lyrics();
+                app.sync_lyrics();
+                assert!(requests.try_recv().is_err());
+                app.retry_at = Some(Instant::now());
+                app.sync_lyrics();
+                send(requests.try_recv().unwrap(), lyrics::Outcome::Found);
+            } else {
+                send(q, lyrics::Outcome::Found);
+            }
+            app.sync_lyrics();
+            assert!(app.lyrics.is_some());
+            app.snap.track.as_mut().unwrap().title.push('B');
+            app.sync_lyrics();
+            let skipped = requests.try_recv().unwrap();
+            if i % 3 == 0 {
+                app.snap.track = None;
+                app.sync_lyrics();
+            }
+            app.snap.track = Some(track.clone());
+            app.sync_lyrics();
+            let returned = requests.try_recv().unwrap();
+            assert_ne!(
+                app.latest_request.load(Ordering::Acquire),
+                skipped.generation
+            );
+            send(skipped, lyrics::Outcome::Found);
+            app.sync_lyrics();
+            assert!(app.lyrics.is_none());
+            send(returned, lyrics::Outcome::Found);
+            app.sync_lyrics();
+            assert!(app.lyrics.is_some());
+        }
+        app.snap.track.as_mut().unwrap().title.push('D');
+        app.sync_lyrics();
+        let old_worker = app.latest_request.clone();
+        app.pending_since = Instant::now() - Duration::from_secs(36);
+        app.sync_lyrics();
+        assert_eq!(old_worker.load(Ordering::Acquire), 0);
+        assert!(app.lyrics_pending.is_empty() && app.retry_at.is_some());
+        drop(requests);
+        app.lyrics_tx = std::sync::mpsc::channel().0;
+        app.snap.track.as_mut().unwrap().title.push('C');
+        app.sync_lyrics();
+        assert!(app.lyrics_pending.is_empty() && app.retry_at.is_some());
+    }
 
     fn scene<'a>(expand: f32, lyric: Option<layout::LyricView<'a>>) -> Scene<'a> {
         Scene {
@@ -3818,6 +4280,28 @@ mod tests {
             lyric_at(&plain, 5_000).is_none(),
             "untimed lyrics have no position"
         );
+    }
+
+    /// The timing button is only live where it can actually switch planes:
+    /// line/estimated timing with synthesis, never words, plain or no document.
+    #[test]
+    fn the_timing_toggle_is_offered_only_when_it_can_switch() {
+        use island_core::lrc::TimingQuality;
+        assert!(timing_toggle_available(Some(TimingQuality::LineSync), true));
+        assert!(timing_toggle_available(
+            Some(TimingQuality::Estimated),
+            true
+        ));
+        assert!(!timing_toggle_available(
+            Some(TimingQuality::LineSync),
+            false
+        ));
+        assert!(!timing_toggle_available(
+            Some(TimingQuality::WordSync),
+            true
+        ));
+        assert!(!timing_toggle_available(Some(TimingQuality::Plain), true));
+        assert!(!timing_toggle_available(None, true));
     }
 
     /// The same title and artist at two lengths are two different lyric
@@ -4159,9 +4643,8 @@ mod tests {
         );
     }
 
-    /// The compact island takes the active named theme: the default (Mist) is
-    /// a dark island where the light theme is white, and another theme paints
-    /// a different surface.
+    /// The compact island takes the active named theme: Riso (the default) is
+    /// dark ink on light paper, Night is the opposite, and a switch repaints.
     #[test]
     fn the_compact_island_uses_the_named_theme() {
         let mut raster = text::TextRaster::new();
@@ -4177,20 +4660,217 @@ mod tests {
                 &themes::theme(index).island_theme(false),
             );
         };
+        // Left of the text column, above the meter lane: pure body.
+        let sample = |buf: &[u32]| buf[((h / 2) * w + 50) as usize];
         let mut buf = vec![0u32; (w * h) as usize];
         compose(&mut buf, 0);
-        // Left of the text column, above the meter lane: pure body, and on the
-        // dark end of the gradient.
-        let p = buf[((h / 2) * w + 50) as usize];
+        let p = sample(&buf);
         assert!(p >> 24 > 0, "the pill must be painted");
         assert!(
-            ((p >> 16) & 0xFF) < 0x80,
-            "Mist is a dark island at its base, got {:#x}",
+            ((p >> 16) & 0xFF) > 0x80,
+            "Riso is a light island at its base, got {:#x}",
             p
         );
         let mut other = vec![0u32; (w * h) as usize];
         compose(&mut other, 1);
+        let n = sample(&other);
+        assert!(
+            ((n >> 16) & 0xFF) < 0x80,
+            "Night is a dark island, got {:#x}",
+            n
+        );
         assert_ne!(buf, other, "a theme switch must change the surface");
+    }
+
+    /// A theme switch must reach every surface at once: the compact island's
+    /// own state, the published D3D palette and the pixels. Every theme paints
+    /// a distinct island, so no index silently reuses another look.
+    #[test]
+    fn a_theme_switch_reaches_the_compact_island() {
+        let mut app = test_player();
+        let (w, h) = canvas(0.0);
+        let mut raster = text::TextRaster::new();
+        let mut frames = Vec::new();
+        for index in 0..themes::THEMES.len() {
+            app.apply_theme(index);
+            assert_eq!(app.theme, index);
+            assert_eq!(
+                app.d3d_palette,
+                themes::THEMES[index].gradient.map(palette::pack),
+                "the published palette must follow the theme"
+            );
+            assert!(
+                app.island_theme_key.is_none(),
+                "the switch must re-log the island theme"
+            );
+            assert!(!app.painted && app.dirty, "the switch must force a repaint");
+
+            let mut buf = vec![0u32; (w * h) as usize];
+            compose_frame(
+                &mut buf,
+                render::Surface::new(w, h, MARGIN as f32, 1.0),
+                &scene(0.0, None),
+                &mut raster,
+                &mut render::Renderer::new(),
+                None,
+                &themes::theme(index).island_theme(false),
+            );
+            assert!(buf.iter().any(|p| *p != 0), "theme {index} painted nothing");
+            frames.push(buf);
+        }
+        for i in 0..frames.len() {
+            for j in (i + 1)..frames.len() {
+                assert_ne!(
+                    frames[i], frames[j],
+                    "themes {i} and {j} paint the same island"
+                );
+            }
+        }
+        // The cycle wraps: an out-of-range index is the first theme, never a
+        // panic or a stale look.
+        app.apply_theme(themes::THEMES.len());
+        assert_eq!(app.theme, 0);
+    }
+
+    fn solid_art(px: u32) -> island_core::Artwork {
+        island_core::Artwork {
+            width: 8,
+            height: 8,
+            pixels: vec![px; 64],
+        }
+    }
+
+    /// The album-art theme follows the playing song's pixels: a red cover and
+    /// a blue one resolve to different themes, and with no cover at all the
+    /// named theme's static stops are the fallback.
+    #[test]
+    fn the_album_art_theme_follows_the_cover() {
+        let mut app = test_player();
+        app.theme = themes::ALBUM_ART;
+
+        app.adopt_cover(1, Some(solid_art(0xFFFF_0000)), true);
+        let red = app.island_theme(false);
+        let red_palette = app.cover_palette.expect("a red cover palette");
+        assert!(
+            red_palette.accent[0] > red_palette.accent[2],
+            "a red cover keeps a red accent: {:?}",
+            red_palette.accent
+        );
+
+        app.adopt_cover(2, Some(solid_art(0xFF00_00FF)), true);
+        let blue = app.island_theme(false);
+        let blue_palette = app.cover_palette.expect("a blue cover palette");
+        assert!(
+            blue_palette.accent[2] > blue_palette.accent[0],
+            "a blue cover keeps a blue accent: {:?}",
+            blue_palette.accent
+        );
+        assert_ne!(red.surface, blue.surface, "the body follows the cover");
+        assert_ne!(red.accent, blue.accent, "the accent follows the cover");
+        assert_ne!(
+            red.backdrop, blue.backdrop,
+            "the gradient follows the cover"
+        );
+
+        // Rendered pixels, not just tokens: the pill really changes.
+        let (w, h) = canvas(0.0);
+        let mut raster = text::TextRaster::new();
+        let mut draw = |theme: island_core::theme::Theme| {
+            let mut buf = vec![0u32; (w * h) as usize];
+            compose_frame(
+                &mut buf,
+                render::Surface::new(w, h, MARGIN as f32, 1.0),
+                &scene(0.0, None),
+                &mut raster,
+                &mut render::Renderer::new(),
+                None,
+                &theme,
+            );
+            buf
+        };
+        let red_px = draw(red);
+        let blue_px = draw(blue);
+        assert_ne!(red_px, blue_px, "a cover change must repaint the island");
+
+        // No cover: the named album-art theme is the fallback, unchanged.
+        app.adopt_cover(3, None, false);
+        assert_eq!(
+            app.island_theme(false).backdrop,
+            themes::theme(themes::ALBUM_ART)
+                .island_theme(false)
+                .backdrop
+        );
+    }
+
+    /// A 150x83 Chrome/YouTube thumbnail is a real cover: it must reach the
+    /// shader, unlike an icon fallback with no decoded thumbnail, and a cover
+    /// withdrawn afterwards clears the handoff.
+    #[test]
+    fn a_small_thumbnail_reaches_the_shader_but_an_icon_fallback_does_not() {
+        let mut app = test_player();
+        app.theme = themes::ALBUM_ART;
+
+        // No decoded thumbnail: the island keeps its placeholder, and the
+        // shader is not handed an app icon.
+        app.adopt_cover(1, None, false);
+        assert!(app.d3d_art.load_if_newer(0).is_none());
+
+        let small = island_core::Artwork {
+            width: 150,
+            height: 83,
+            pixels: vec![0xFF11_2233; 150 * 83],
+        };
+        app.adopt_cover(2, Some(small.clone()), true);
+        assert!(app.cover.is_some());
+        assert!(app.cover_real);
+        let (generation, art) = app
+            .d3d_art
+            .load_if_newer(0)
+            .expect("the 150x83 cover is handed over");
+        assert!(generation > 0);
+        assert_eq!(art.as_deref(), Some(&small));
+
+        app.adopt_cover(3, None, false);
+        let (_, art) = app
+            .d3d_art
+            .load_if_newer(generation)
+            .expect("withdrawing the cover is a generation too");
+        assert!(art.is_none());
+    }
+
+    /// Switching A -> B -> A must re-upload A even though its pixels are the
+    /// same as the first time: the handoff is keyed on the source generation,
+    /// not on a remembered hash, and is never left empty on the way.
+    #[test]
+    fn switching_tracks_away_and_back_keeps_the_shader_cover() {
+        let mut app = test_player();
+        let a = island_core::Artwork {
+            width: 150,
+            height: 83,
+            pixels: vec![0xFFFF_0000; 150 * 83],
+        };
+        let b = island_core::Artwork {
+            width: 150,
+            height: 83,
+            pixels: vec![0xFF00_00FF; 150 * 83],
+        };
+
+        app.adopt_cover(1, Some(a.clone()), true);
+        let (g1, art) = app.d3d_art.load_if_newer(0).expect("A is handed over");
+        assert_eq!(art.as_deref(), Some(&a));
+
+        app.adopt_cover(2, Some(b.clone()), true);
+        let (g2, art) = app.d3d_art.load_if_newer(g1).expect("B is handed over");
+        assert_eq!(art.as_deref(), Some(&b));
+
+        app.adopt_cover(3, Some(a.clone()), true);
+        let (g3, art) = app
+            .d3d_art
+            .load_if_newer(g2)
+            .expect("A is handed over again");
+        assert_eq!(art.as_deref(), Some(&a));
+        assert!(g3 > g2, "the second A is a new generation");
+        assert!(app.d3d_art.load_if_newer(0).is_some(), "never left empty");
     }
 
     #[test]

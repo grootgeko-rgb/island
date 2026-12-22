@@ -139,6 +139,92 @@ fn dominant(art: &Artwork, n: usize) -> Vec<[u8; 3]> {
     out
 }
 
+/// The compact island's colours when it follows album art: the dark body stops
+/// plus one vivid accent taken from the same cover.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CoverPalette {
+    /// Four dark stops, darkest first: the body gradient (and the flat base in
+    /// reduced motion).
+    pub stops: [[u8; 3]; 4],
+    /// The cover's most vivid hue, lifted out of the dark: progress fill,
+    /// karaoke fill and active affordances.
+    pub accent: [u8; 3],
+}
+
+impl CoverPalette {
+    /// The compact island's theme for this cover: the same tokens a named theme
+    /// provides, with white ink on the dark stops and the cover's accent.
+    ///
+    /// Reduced motion keeps the same palette but flattens the body to a single
+    /// stop, exactly as [`crate::themes::NamedTheme::island_theme`] does.
+    pub fn island_theme(&self, reduced: bool) -> island_core::theme::Theme {
+        use island_core::geometry::Color;
+        let ink = Color::WHITE;
+        let [r, g, b] = self.stops[1];
+        island_core::theme::Theme {
+            surface: Color::rgb8(r, g, b),
+            backdrop: (!reduced).then(|| self.stops.map(|c| Color::rgb8(c[0], c[1], c[2]))),
+            surface_edge: ink.with_alpha(0.16),
+            shadow: Color::BLACK.with_alpha(0.30),
+            text_primary: ink,
+            text_secondary: ink.with_alpha(0.72),
+            accent: Color::rgb8(self.accent[0], self.accent[1], self.accent[2]),
+            unsung: ink.with_alpha(0.22),
+            scrub: ink.with_alpha(0.28),
+            meter: ink.with_alpha(0.55),
+        }
+    }
+}
+
+/// How saturated a colour looks, `0.0..=1.0`: the spread between its channels.
+fn vividness(c: [u8; 3]) -> f32 {
+    let max = c.iter().copied().max().unwrap_or(0) as f32;
+    let min = c.iter().copied().min().unwrap_or(0) as f32;
+    (max - min) / 255.0
+}
+
+/// Lift `c` towards white until it reaches `min` luminance. A cover's vivid hue
+/// is often too dark to read as an accent on a dark body; this keeps the hue
+/// and only adds light.
+fn lift_to(c: [u8; 3], min: f32) -> [u8; 3] {
+    if luminance(c) >= min {
+        return c;
+    }
+    let mix = |t: f32| {
+        c.map(|v| {
+            (v as f32 + (255.0 - v as f32) * t)
+                .round()
+                .clamp(0.0, 255.0) as u8
+        })
+    };
+    let (mut lo, mut hi) = (0.0f32, 1.0f32);
+    for _ in 0..20 {
+        let mid = (lo + hi) * 0.5;
+        if luminance(mix(mid)) < min {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    mix(hi)
+}
+
+/// A dark compact-island palette derived from a cover's pixels: the body is
+/// the same legible dark gradient the liquid backdrop uses, and the accent is
+/// the most vivid dominant hue, lifted enough to show on it.
+pub fn cover_palette(art: &Artwork) -> CoverPalette {
+    let stops = from_artwork(art);
+    let dominant = dominant(art, 4);
+    let accent = dominant
+        .iter()
+        .copied()
+        .max_by(|a, b| vividness(*a).total_cmp(&vividness(*b)))
+        .map(|c| lift_to(c, 0.30))
+        // A monochrome cover still gets an accent: the lightest stop, lifted.
+        .unwrap_or_else(|| lift_to(stops[3], 0.30));
+    CoverPalette { stops, accent }
+}
+
 /// Four stops from album art: a near-black anchor plus the dominant hues,
 /// darkest first, every stop dark enough for white text.
 pub fn from_artwork(art: &Artwork) -> [[u8; 3]; 4] {
@@ -179,9 +265,14 @@ mod tests {
     }
 
     /// The fallback is the Mist palette, and every stop is legible.
+    ///
+    /// Mist is no longer a named theme (the list is dense and starts at
+    /// Riso), so this palette stands alone rather than equalling the first
+    /// theme's gradient: it is the gradient the extractor falls back
+    /// to, and the test pins its exact hues.
     #[test]
     fn the_mist_fallback_is_the_mist_palette() {
-        assert_eq!(MIST[0], crate::mist::BASE);
+        assert_eq!(MIST[0], [0x0b, 0x0c, 0x10]);
         assert_eq!(MIST[1], [0x49, 0x48, 0x78]);
         assert_eq!(MIST[2], [0xa7, 0x8a, 0xcb]);
         assert_eq!(MIST[3], [0xd8, 0xc2, 0xf3]);
@@ -270,5 +361,41 @@ mod tests {
     fn stops_pack_as_rgb_words() {
         assert_eq!(pack([0x0b, 0x0c, 0x10]), 0x000b_0c10);
         assert_eq!(pack([0xd8, 0xc2, 0xf3]), 0x00d8_c2f3);
+    }
+
+    /// The compact island's cover palette follows the pixels: a red cover and
+    /// a blue one resolve to different dark stops and different accents, and
+    /// every stop stays legible under white ink.
+    #[test]
+    fn the_cover_palette_follows_the_pixels() {
+        let red = cover_palette(&art(8, 8, vec![0xFFFF_0000; 64]));
+        let blue = cover_palette(&art(8, 8, vec![0xFF00_00FF; 64]));
+        assert_ne!(red.stops, blue.stops);
+        assert_ne!(red.accent, blue.accent);
+        assert!(
+            red.accent[0] > red.accent[2],
+            "the red accent must stay red"
+        );
+        assert!(
+            blue.accent[2] > blue.accent[0],
+            "the blue accent must stay blue"
+        );
+        for stop in red.stops.into_iter().chain(blue.stops) {
+            assert!(
+                white_contrast(stop) >= 7.0 - 1e-4,
+                "{stop:?} is {}:1 under white ink",
+                white_contrast(stop)
+            );
+        }
+        // The theme exposes the same stops, flat under reduced motion.
+        let themed = red.island_theme(false);
+        assert_eq!(
+            themed.backdrop,
+            Some(
+                red.stops
+                    .map(|c| island_core::geometry::Color::rgb8(c[0], c[1], c[2]))
+            )
+        );
+        assert_eq!(red.island_theme(true).backdrop, None);
     }
 }

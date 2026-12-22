@@ -19,6 +19,27 @@ use windows::Win32::System::WinRT::IBufferByteAccess;
 /// carrying a 1000 px JPEG around.
 const MAX_EDGE: u32 = 320;
 
+/// Stable fingerprint of decoded cover pixels.
+///
+/// A track's metadata can change before its thumbnail is ready: the same
+/// title and artist first carry a placeholder (or the browser's icon) and
+/// later the real cover. Comparing hashes is how that replacement is noticed
+/// without keeping a second copy of the pixels.
+pub fn hash(art: &Artwork) -> u64 {
+    // FNV-1a: tiny, order-sensitive, and good enough for "did the bytes move".
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for word in [art.width, art.height]
+        .into_iter()
+        .chain(art.pixels.iter().copied())
+    {
+        for byte in word.to_le_bytes() {
+            h ^= byte as u64;
+            h = h.wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    h
+}
+
 /// Fetch and decode the current session's thumbnail.
 pub fn fetch(props: &GlobalSystemMediaTransportControlsSessionMediaProperties) -> Option<Artwork> {
     // `Thumbnail` is absent for plenty of browser sessions; that is normal, not
@@ -189,6 +210,19 @@ mod tests {
         // Out-of-range coordinates clamp instead of wrapping.
         assert_eq!(art.sample_bilinear(-5.0, 9.0) >> 16 & 0xFF, 0x00);
         assert_eq!(art.sample_bilinear(5.0, -9.0) >> 16 & 0xFF, 0xFF);
+    }
+
+    /// The fingerprint notices a replaced thumbnail, and is stable for the
+    /// same pixels: that is what lets a placeholder be swapped for the cover.
+    #[test]
+    fn the_hash_changes_only_when_the_pixels_do() {
+        let a = solid(8, 8, 0xFFFF_0000);
+        let b = solid(8, 8, 0xFF00_00FF);
+        assert_eq!(hash(&a), hash(&a.clone()));
+        assert_ne!(hash(&a), hash(&b));
+        let mut moved = a.clone();
+        moved.pixels[3] = 0xFF00_FF00;
+        assert_ne!(hash(&a), hash(&moved));
     }
 
     #[test]

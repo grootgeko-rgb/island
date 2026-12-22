@@ -231,6 +231,12 @@ impl Snapshot {
 ///   positive duration instead of running past it, and only evidence moves it:
 ///   a reported wrap, a reading that explicitly agrees with the end, or a
 ///   track change.
+/// * **A large backward jump is believed only when it persists.** One fresh
+///   poll can be noise, or a command the player has not applied yet, so a
+///   figure more than 2.5 s behind is held until three distinct fresh polls
+///   agree. A small jump is within the clock's own error
+///   and is taken at once; a fresh landing at the start is an explicit seek to
+///   the beginning and also wins at once.
 ///
 /// A timestamp the player did not send, or sent backwards within a frame, is
 /// uncertain: such a reading is judged on its position, as before, rather than
@@ -275,6 +281,9 @@ pub struct PositionClock {
     /// behind reading, until the timeline catches up with the estimate or the
     /// player proves it is a different timeline.
     restart_unproven: bool,
+    /// Consecutive, distinct fresh polls that reported a large backward jump.
+    /// Adopted when it reaches `FRESH_MISMATCH_VOTES`.
+    behind_votes: u32,
 }
 
 /// A seek the island issued, which the player answers for a poll or two with
@@ -312,6 +321,16 @@ enum Timeline {
 /// polls behind. Two seconds covers the poll we expect and still hands a later
 /// backward seek by the listener back to the position it reports.
 pub const SEEK_ECHO_MS: u64 = 2_000;
+
+/// A fresh reading this far behind the estimate is distrusted at first: one
+/// poll can be a seek still in flight, a player answering late, or plain noise.
+const FRESH_MISMATCH_MS: f64 = 2_500.0;
+
+/// How many distinct fresh polls must agree on that backward figure before it
+/// replaces the running estimate. Bounded distrust: three is long enough to
+/// outlast the transient answers and short enough that a real seek settles in
+/// about a second at the normal poll rate.
+const FRESH_MISMATCH_VOTES: u32 = 3;
 
 /// Which track a reading is for, in the terms a player cannot fake: the names
 /// it shows and the length it declares. Owned, because the clock outlives the
@@ -389,6 +408,7 @@ impl PositionClock {
             last_updated_ms: None,
             seek: None,
             restart_unproven: false,
+            behind_votes: 0,
         }
     }
 
@@ -575,6 +595,9 @@ impl PositionClock {
         // path, which believes the player and runs from its figure. A frozen
         // clock still hearing `Paused` is a still reading, and stays held.
         if timeline == Timeline::Repeated && (self.running || claims_stopped) {
+            // A repeated timestamp is not a new poll, so it breaks any run of
+            // fresh backward evidence.
+            self.behind_votes = 0;
             return match self.running {
                 false => Decision::Held,
                 true if snap.position_ms + 1.0 < now_ms => Decision::BehindIgnored,
@@ -588,6 +611,7 @@ impl PositionClock {
         // M1 held here, leaving the clock exactly as it was; a pause must never
         // rewind the bar, and movement alone is not proof the flag is wrong.
         if claims_stopped && snap.position_ms + 1.0 < now_ms {
+            self.behind_votes = 0;
             Decision::Held
         } else {
             self.status_path(snap, read_at, now_ms, timeline, previous)
@@ -617,6 +641,24 @@ impl PositionClock {
         self.seek = None;
 
         if snap.position_ms + 1.0 < now_ms {
+            let fresh = self.freshly_published(snap);
+            // A freshly published timestamp that lands at the start is an
+            // explicit seek to the beginning, not the unproven restart a stale
+            // echo looks like. It is adopted at once: the bar must follow the
+            // sound, and waiting for the timeline to catch up would leave it
+            // stuck for the length of the old estimate.
+            if fresh && snap.position_ms <= 1_000.0 {
+                self.restart_unproven = false;
+                self.behind_votes = 0;
+                let was_running = self.running;
+                self.adopt(snap, read_at, true);
+                self.remember(timeline, snap);
+                return if was_running {
+                    Decision::BehindAccepted
+                } else {
+                    Decision::BehindAdopted
+                };
+            }
             // A near-zero landing on the same session and track, with no wrap
             // behind it, is an unproven restart: the figure the player held
             // before a pause, or a stale echo of the track's start. Once seen,
@@ -627,8 +669,21 @@ impl PositionClock {
             // the start is still the listener's seek below.
             if self.restart_unproven || Self::unproven_restart(snap, previous) {
                 self.restart_unproven = true;
+                self.behind_votes = 0;
                 self.remember(timeline, snap);
                 return Decision::BehindIgnored;
+            }
+            // A large backward jump on a fresh timestamp is distrusted until
+            // it persists: one poll can be noise or a command the player has
+            // not applied yet. Three distinct fresh polls agreeing is a seek.
+            // A small jump is inside the clock's own error and is taken now.
+            let behind = now_ms - snap.position_ms;
+            if fresh && behind > FRESH_MISMATCH_MS {
+                self.behind_votes = self.behind_votes.saturating_add(1);
+                if self.behind_votes < FRESH_MISMATCH_VOTES {
+                    self.remember(timeline, snap);
+                    return Decision::BehindIgnored;
+                }
             }
             // A reading behind us that is not our own echo is the listener's
             // seek. It wins: the player is the authority on where its own audio
@@ -731,8 +786,19 @@ impl PositionClock {
         self.anchor_ms = snap.position_ms;
         self.anchor_at = read_at;
         self.running = running;
+        self.behind_votes = 0;
         // `previous_ms` is deliberately left alone: it describes the last
         // reading, which is what the next one is compared against.
+    }
+
+    /// Whether this reading carries a timestamp strictly newer than the one
+    /// already accepted for this timeline. Only such a reading can be evidence
+    /// of a seek: a repeated timestamp is the same sample again.
+    fn freshly_published(&self, snap: &Snapshot) -> bool {
+        matches!(
+            (self.last_updated_ms, snap.updated_ms),
+            (Some(seen), Some(now)) if now > seen
+        )
     }
 
     /// Where the timeline stands relative to what this timeline has already
@@ -787,6 +853,7 @@ impl PositionClock {
         self.anchor_ms = Self::length(snap).unwrap_or(snap.position_ms);
         self.anchor_at = read_at;
         self.running = false;
+        self.behind_votes = 0;
     }
 
     /// The length of the track, when the source gave a usable one.
@@ -851,6 +918,7 @@ impl PositionClock {
         self.running = running;
         self.previous_ms = None;
         self.since_freeze = 0;
+        self.behind_votes = 0;
         // A seek we made is a timeline we chose, not an unproven restart.
         self.restart_unproven = false;
     }
@@ -930,6 +998,27 @@ pub trait PlaybackSource {
     /// Cover art for the current track, if the source has one. Fetched at most
     /// once per track by the source itself, not per frame.
     fn artwork(&mut self) -> Option<&Artwork> {
+        None
+    }
+
+    /// Serial that moves whenever [`artwork`](Self::artwork) changes. The app
+    /// compares it instead of the pixels, so a replaced thumbnail (a
+    /// placeholder that became the real cover) is noticed without copying it.
+    fn artwork_generation(&self) -> u64 {
+        0
+    }
+
+    /// Whether [`artwork`](Self::artwork) is the track's real cover rather than
+    /// a placeholder or an app icon. Only a real one is handed to the
+    /// album-art shader.
+    fn artwork_is_real(&self) -> bool {
+        true
+    }
+
+    /// How long until the source wants another thumbnail read, if any. The
+    /// app uses it to wake the poll timer early, so retries are spaced by the
+    /// source instead of being guessed here.
+    fn artwork_retry_in(&self) -> Option<Duration> {
         None
     }
 
@@ -1358,37 +1447,152 @@ mod tests {
         }
     }
 
+    /// A browser that stops republishing while the audio keeps playing must
+    /// not freeze the bar: an unchanged timestamp is ignored, and the clock
+    /// keeps running on the wall clock past the old five-second horizon.
+    #[test]
+    fn a_playing_clock_advances_past_five_seconds_of_an_unchanged_timestamp() {
+        let t0 = Instant::now();
+        let mut clock = PositionClock::new(t0);
+        let reading = published(browser_snap(PlaybackState::Playing, 0.0), 10.0);
+        clock.anchor(&reading, t0);
+        // Twenty seconds later the player has still published nothing new.
+        clock.anchor(&reading, t0 + Duration::from_secs(20));
+        let ms = clock.position_ms(t0 + Duration::from_secs(20));
+        assert!(
+            (ms - 20_000.0).abs() < 1.0,
+            "the bar must reach 20 s, not stop at 5 s or 15 s: got {ms}"
+        );
+        assert!(clock.is_running(), "playing is still playing");
+    }
+
+    /// A fresh seek back to the start snaps at once; the same figure under an
+    /// unchanged timestamp is a stale echo and must not pull the bar back.
+    #[test]
+    fn a_fresh_seek_to_zero_snaps_but_a_stale_zero_does_not() {
+        let t0 = Instant::now();
+        let mut clock = PositionClock::new(t0);
+        clock.anchor(
+            &published(browser_snap(PlaybackState::Playing, 20_000.0), 10.0),
+            t0,
+        );
+        let at = t0 + Duration::from_secs(3);
+        assert!((clock.position_ms(at) - 23_000.0).abs() < 1.0, "sanity");
+
+        // Same timestamp, position 0: the track-start echo. Held.
+        let stale = published(browser_snap(PlaybackState::Playing, 0.0), 10.0);
+        assert_eq!(clock.anchor_explained(&stale, at), Decision::BehindIgnored);
+        assert!(
+            (clock.position_ms(at) - 23_000.0).abs() < 1.0,
+            "a stale zero must not snap the bar back"
+        );
+
+        // New timestamp, position 0: the listener seeked to the beginning.
+        let seek = published(browser_snap(PlaybackState::Playing, 0.0), 11.0);
+        assert_eq!(
+            clock.anchor_explained(&seek, at + Duration::from_millis(500)),
+            Decision::BehindAccepted
+        );
+        assert_eq!(clock.position_ms(at + Duration::from_millis(500)), 0.0);
+        assert!(clock.is_running());
+    }
+
+    /// One noisy backward poll is not a seek: a command the player has not
+    /// applied yet looks exactly like it. Three distinct fresh polls agreeing
+    /// are, and only then does the bar snap.
+    #[test]
+    fn a_single_noisy_backward_poll_does_not_snap() {
+        let t0 = Instant::now();
+        let mut clock = PositionClock::new(t0);
+        clock.anchor(
+            &published(browser_snap(PlaybackState::Playing, 10_000.0), 10.0),
+            t0,
+        );
+        let at = t0 + Duration::from_secs(10);
+
+        for (i, updated) in [11.0, 12.0].into_iter().enumerate() {
+            let noisy = published(browser_snap(PlaybackState::Playing, 5_000.0), updated);
+            assert_eq!(
+                clock.anchor_explained(&noisy, at + Duration::from_millis(i as u64 * 100)),
+                Decision::BehindIgnored
+            );
+            assert!(
+                clock.position_ms(at) > 15_000.0,
+                "the bar must keep running while the poll is distrusted"
+            );
+        }
+        let seek = published(browser_snap(PlaybackState::Playing, 5_000.0), 13.0);
+        assert_eq!(
+            clock.anchor_explained(&seek, at + Duration::from_millis(200)),
+            Decision::BehindAccepted
+        );
+        assert_eq!(clock.position_ms(at + Duration::from_millis(200)), 5_000.0);
+    }
+
     /// The timeline wins whenever it is at least where we are, and always when
     /// it has moved: a seek, a track change, a player finally publishing.
     #[test]
     fn a_live_timeline_corrects_the_clock() {
         let t0 = Instant::now();
         let mut clock = PositionClock::new(t0);
-        clock.anchor(&browser_snap(PlaybackState::Playing, 1_000.0), t0);
+        clock.anchor(
+            &published(browser_snap(PlaybackState::Playing, 1_000.0), 1_000.0),
+            t0,
+        );
         let t1 = t0 + Duration::from_secs(5);
         // Five seconds of one stale figure is the case the clock exists for: the
         // bar follows the wall clock, and only a *later* figure can pull it.
         assert!(clock.position_ms(t1) > 5_000.0);
 
-        // Behind us, and newer than the figure we had: nothing more recent was
-        // ever published, so this is the player saying it moved back. The player
-        // is the authority on where its own audio is, and holding a figure it
-        // has abandoned leaves the bar stuck while the sound has moved.
-        clock.anchor(&snap_with(PlaybackState::Playing, 3_000.0, "later"), t1);
+        // Behind us, with fresh timestamps, but one poll is not evidence: a
+        // command still in flight answers with the old position too. Two
+        // distinct fresh polls are still distrusted...
+        let mut published_at = 1_000.0;
+        for i in 0..2u64 {
+            published_at += 500.0;
+            let noisy = published(browser_snap(PlaybackState::Playing, 3_000.0), published_at);
+            clock.anchor(&noisy, t1 + Duration::from_millis(i * 100));
+            assert!(
+                clock.position_ms(t1) > 5_000.0,
+                "a single backward poll must not snap the bar"
+            );
+        }
+        // ...and the third agreeing poll is a seek.
+        published_at += 500.0;
+        let seek = published(browser_snap(PlaybackState::Playing, 3_000.0), published_at);
+        clock.anchor(&seek, t1 + Duration::from_millis(200));
         assert_eq!(
-            clock.position_ms(t1),
+            clock.position_ms(t1 + Duration::from_millis(200)),
             3_000.0,
-            "a newer figure is evidence, wherever it points"
+            "three fresh polls agreeing are evidence, wherever they point"
         );
 
-        // Ahead of us: adopt it, because a forward jump is always real, and a
-        // figure ahead of the bar is one the player must have published later.
-        clock.anchor(&snap_with(PlaybackState::Playing, 120_000.0, "latest"), t1);
-        assert_eq!(clock.position_ms(t1), 120_000.0);
+        // Ahead of us: adopt it at once, because a forward jump is always real,
+        // and a figure ahead of the bar is one the player must have published
+        // later.
+        published_at += 500.0;
+        let ahead = published(
+            browser_snap(PlaybackState::Playing, 120_000.0),
+            published_at,
+        );
+        clock.anchor(&ahead, t1 + Duration::from_millis(300));
+        assert_eq!(
+            clock.position_ms(t1 + Duration::from_millis(300)),
+            120_000.0
+        );
 
-        // Behind us again, and newer again: a second backward seek from outside.
-        clock.anchor(&snap_with(PlaybackState::Playing, 30_000.0, "newest"), t1);
-        assert_eq!(clock.position_ms(t1), 30_000.0);
+        // Behind us again: the same three-poll rule, and then the second
+        // backward seek from outside wins.
+        let at = t1 + Duration::from_millis(400);
+        for i in 0..2u64 {
+            published_at += 500.0;
+            let noisy = published(browser_snap(PlaybackState::Playing, 30_000.0), published_at);
+            clock.anchor(&noisy, at + Duration::from_millis(i * 100));
+        }
+        published_at += 500.0;
+        let seek = published(browser_snap(PlaybackState::Playing, 30_000.0), published_at);
+        clock.anchor(&seek, at + Duration::from_millis(200));
+        assert_eq!(clock.position_ms(at + Duration::from_millis(200)), 30_000.0);
     }
 
     /// A player that publishes timestamps, oldest first: each name is one
@@ -1678,13 +1882,29 @@ mod tests {
         clock.anchor(&snap, t0);
 
         let at = t0 + Duration::from_secs(24);
+        // A single poll can be noise; three distinct fresh ones are a seek.
+        for (i, updated) in [2.0, 3.0].into_iter().enumerate() {
+            let noisy = in_session(
+                published(browser_snap(PlaybackState::Playing, 1_500.0), updated),
+                "b",
+                "t",
+            );
+            assert_eq!(
+                clock.anchor_explained(&noisy, at + Duration::from_millis(i as u64 * 100)),
+                Decision::BehindIgnored
+            );
+        }
         let seek = in_session(
-            published(browser_snap(PlaybackState::Playing, 1_500.0), 2.0),
+            published(browser_snap(PlaybackState::Playing, 1_500.0), 4.0),
             "b",
             "t",
         );
-        assert_eq!(clock.anchor_explained(&seek, at), Decision::BehindAccepted);
-        assert_eq!(clock.position_ms(at), 1_500.0);
+        let adopted = at + Duration::from_millis(200);
+        assert_eq!(
+            clock.anchor_explained(&seek, adopted),
+            Decision::BehindAccepted
+        );
+        assert_eq!(clock.position_ms(adopted), 1_500.0);
         assert!(clock.is_running(), "the player is playing from 1.5 s");
     }
 
@@ -1850,13 +2070,26 @@ mod tests {
         );
 
         let at2 = at + Duration::from_secs(1);
+        // The timestamp history was uncertain, so this backward position is
+        // judged on its own merits: three distinct fresh polls make it a seek.
+        for (i, updated) in [11.0, 12.0].into_iter().enumerate() {
+            let back = in_session(
+                published(browser_snap(PlaybackState::Playing, 12_000.0), updated),
+                "b",
+                "t",
+            );
+            assert_eq!(
+                clock.anchor_explained(&back, at2 + Duration::from_millis(i as u64 * 100)),
+                Decision::BehindIgnored
+            );
+        }
         let back = in_session(
-            published(browser_snap(PlaybackState::Playing, 12_000.0), 11.0),
+            published(browser_snap(PlaybackState::Playing, 12_000.0), 13.0),
             "b",
             "t",
         );
         assert_eq!(
-            clock.anchor_explained(&back, at2),
+            clock.anchor_explained(&back, at2 + Duration::from_millis(200)),
             Decision::BehindAccepted,
             "an uncertain history cannot veto a credible backward position"
         );

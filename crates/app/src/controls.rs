@@ -63,6 +63,23 @@ pub enum Action {
     ToggleHidden,
 }
 
+impl Action {
+    /// Whether the button has anything to do right now.
+    ///
+    /// The timing button is only offered when a timing choice exists, and it
+    /// is inert when the choice cannot switch planes (a word-timed or plain
+    /// document, or no forced-word synthesis). Theme and hide always respond.
+    /// The bar has no disabled *look* yet; this is the pure gate the click and
+    /// key paths consult, so a disabled button never acts even while it is
+    /// still drawn.
+    pub fn enabled(self, timing_available: bool) -> bool {
+        match self {
+            Action::ToggleTiming => timing_available,
+            Action::CycleTheme | Action::ToggleHidden => true,
+        }
+    }
+}
+
 /// The bar's labels for one document, left to right: the named theme, the
 /// timing choice when there is one (word-timed documents have none), and the
 /// hide toggle.
@@ -262,6 +279,17 @@ mod tests {
             buttons.iter().map(|(a, _)| *a).collect::<Vec<_>>(),
             [Action::CycleTheme, Action::ToggleHidden]
         );
+    }
+
+    #[test]
+    fn a_timing_button_without_a_choice_is_disabled() {
+        assert!(Action::CycleTheme.enabled(false));
+        assert!(Action::ToggleHidden.enabled(false));
+        assert!(
+            !Action::ToggleTiming.enabled(false),
+            "no timing choice means the timing button must not respond"
+        );
+        assert!(Action::ToggleTiming.enabled(true));
     }
 
     #[test]

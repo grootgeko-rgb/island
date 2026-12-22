@@ -249,10 +249,52 @@ pub(crate) fn fill_round(
     });
 }
 
-/// The compact island's theme backdrop: the same rounded rect, filled with a
-/// four-stop gradient sampled along the rect's diagonal. Stop 0 sits at the
-/// top-left corner, stop 3 at the bottom-right, so every theme colour appears
-/// exactly rather than being averaged away.
+/// Stable, cacheable textures for both island sizes. Use the exact stop
+/// arrays already included in the chrome cache key. Coordinates are local.
+fn material_index(stops: [Color; 4]) -> usize {
+    crate::themes::THEMES
+        .iter()
+        .position(|theme| theme.stops() == stops)
+        .unwrap_or(0)
+}
+
+fn island_material(kind: usize, stops: [Color; 4], u: f32, v: f32, x: f32, y: f32) -> Color {
+    let edge = (2.0 * v - 1.0).abs();
+    let bloom = |cx: f32, cy: f32| {
+        let dx = (u - cx) * 2.3;
+        let dy = (v - cy) * 1.5;
+        let a = (1.0 - dx * dx - dy * dy).max(0.0);
+        a * a
+    };
+    if kind == crate::themes::RISO {
+        let a = (x + y).rem_euclid(6.0) - 3.0;
+        let b = (x - y).rem_euclid(6.0) - 3.0;
+        let wash = 0.65 * bloom(0.9, 0.0) + 0.48 * bloom(0.12, 1.0);
+        let dot = (1.4 + wash * 6.0 - a * a - b * b).clamp(0.0, 1.0);
+        let pigment = sample_stops(stops, 0.66 * u * (1.0 - v));
+        return stops[3].lerp(pigment, 0.07 + wash * (0.24 + 0.52 * dot));
+    }
+    if kind == crate::themes::ASCII_NIGHT {
+        let dx = (x.rem_euclid(7.0) - 3.5).abs();
+        let dy = (y.rem_euclid(9.0) - 4.5).abs();
+        let mark = if dx.min(dy) < 0.6 && dx.max(dy) < 2.1 {
+            0.34
+        } else {
+            0.0
+        };
+        let light = 0.13 + 0.57 * bloom(0.83, 0.1) + 0.34 * bloom(0.2, 0.95);
+        return stops[0].lerp(sample_stops(stops, light), 0.32 + mark * edge);
+    }
+    let haze = 0.05
+        + 0.29 * bloom(0.13, 0.0)
+        + 0.46 * bloom(0.48, -0.1)
+        + 0.32 * bloom(0.85, 0.0)
+        + 0.42 * bloom(0.15, 1.0)
+        + 0.30 * bloom(0.52, 1.1)
+        + 0.44 * bloom(0.87, 1.0);
+    sample_stops(stops, haze * (0.59 + 0.41 * edge))
+}
+
 fn fill_round_gradient(
     buf: &mut [u32],
     w: u32,
@@ -268,6 +310,7 @@ fn fill_round_gradient(
     let (cx, cy) = (rect.mid_x(), rect.mid_y());
     let (hw, hh) = (rect.w * 0.5, rect.h * 0.5);
     let r = radius_of(radii);
+    let kind = material_index(stops);
     spans(rect, 1.0, w, h, |x, y, sx, sy| {
         let sd = sd_round_box(sx - cx, sy - cy, hw, hh, r);
         let cov = coverage(sd);
@@ -282,7 +325,7 @@ fn fill_round_gradient(
             x,
             y,
             cov * master,
-            sample_stops(stops, (u + v) * 0.5),
+            island_material(kind, stops, u, v, sx - rect.x, sy - rect.y),
         );
     });
 }
@@ -1294,9 +1337,7 @@ mod tests {
         assert_eq!(sample_stops(stops, 1.0 / 6.0), stops[0].lerp(stops[1], 0.5));
     }
 
-    /// The compact body is the named theme's gradient: each pixel is the
-    /// four-stop lookup at its own diagonal position. Reduced motion is a flat
-    /// stop 0.
+    /// Check local sampling, compositing and the flat reduced-motion path.
     #[test]
     fn the_compact_body_paints_the_theme_gradient() {
         let named = &crate::themes::THEMES[0];
@@ -1327,7 +1368,7 @@ mod tests {
                 (x as f32 + 0.5 - 16.0) / 200.0,
                 (y as f32 + 0.5 - 16.0) / 34.0,
             );
-            let want = sample_stops(named.stops(), (u + v) * 0.5);
+            let want = island_material(0, named.stops(), u, v, u * 200.0, v * 34.0);
             let (r, g, b) = channels(at(x, y));
             assert!(
                 (r - want.r).abs() < 0.01 && (g - want.g).abs() < 0.01 && (b - want.b).abs() < 0.01,

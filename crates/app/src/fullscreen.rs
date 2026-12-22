@@ -16,6 +16,7 @@
 
 use island_core::lrc::{Lyrics, TimingQuality};
 use island_core::motion;
+use island_core::Artwork;
 use std::ffi::c_void;
 use std::ptr;
 use std::time::{Duration, Instant};
@@ -94,12 +95,16 @@ struct FontSlot {
 /// living at one address for the whole process, so `&Lyrics` can be identical
 /// across a track change. Sidecar lyrics never change, so a key that stays put
 /// for them is correct.
+/// The identity of a `TrackCache` entry: the lyrics generation, the measured
+/// surface, the timing mode and the document's optional duration.
+type TrackKey = (u64, (i32, i32), RenderMode, Option<u64>);
+
 #[derive(Default)]
 struct TrackCache {
     /// The document identity plus the surface it was measured on and the
     /// timing mode it was built for: word positions depend on the ladder-sized
     /// widths, and line timing changes the units themselves.
-    key: Option<(u64, (i32, i32), RenderMode)>,
+    key: Option<TrackKey>,
     track: motion::Track,
     /// How many times the plane was built. A dev counter, not state; the unit
     /// test uses it to prove the cache really hits.
@@ -123,12 +128,23 @@ impl TrackCache {
         size: (i32, i32),
         measure: &mut dyn FnMut(&str) -> f32,
     ) {
-        if self.key == Some((key, size, mode)) {
+        if self.key == Some((key, size, mode, lyrics.duration_ms)) {
             return;
         }
-        self.key = Some((key, size, mode));
+        self.key = Some((key, size, mode, lyrics.duration_ms));
         let (synth, line_spans) = mode.plane_flags();
-        self.track = motion::Track::from_lyrics_measured_mode(lyrics, synth, line_spans, measure);
+        if mode.approximate() && !lyrics.is_synced() {
+            // Plain text has no positions of its own. The app normally hands
+            // over its paced reading copy, but a raw document is paced here
+            // rather than refused: once per document identity, never per
+            // frame. The source document is left untouched.
+            let view = crate::timing::reading_copy(lyrics, lyrics.duration_ms.unwrap_or(0));
+            self.track =
+                motion::Track::from_lyrics_measured_mode(&view, synth, line_spans, measure);
+        } else {
+            self.track =
+                motion::Track::from_lyrics_measured_mode(lyrics, synth, line_spans, measure);
+        }
         self.builds += 1;
         if std::env::var_os("ISLAND_TRACE").is_some() {
             crate::trace(&format!(
@@ -458,7 +474,7 @@ pub(crate) fn trail_visible(
     settled: f32,
     reduced: bool,
 ) -> bool {
-    mode != RenderMode::Line
+    !mode.scrolls()
         && !reduced
         && settled < 1.0
         && matches!(
@@ -475,6 +491,7 @@ struct MistSurface {
     bits: *mut u8,
     info: BITMAPINFO,
     mist: crate::mist::Mist,
+    waves: crate::waves::Motion,
 }
 
 impl MistSurface {
@@ -491,6 +508,7 @@ impl MistSurface {
             bitmap,
             bits: bits as *mut u8,
             info: crate::dib_info(w, h),
+            waves: Default::default(),
             mist: crate::mist::Mist::new(
                 crate::mist::WIDTH,
                 crate::mist::HEIGHT,
@@ -502,18 +520,34 @@ impl MistSurface {
     /// Render the small buffer, then stretch it over the whole back buffer.
     /// `SRCCOPY` with the DC's default `COLORONCOLOR` stretch mode: nearest
     /// pixel, no halftone averaging.
+    #[allow(clippy::too_many_arguments)]
     fn paint(
         &mut self,
         dc: HDC,
         w: i32,
         h: i32,
         drift: f32,
-        ripple: Option<(f32, f32)>,
+        audio: (Option<(f32, f32)>, [f32; 3]),
         palette: &[[u8; 3]; 4],
+        art: Option<&Artwork>,
     ) -> bool {
         let len = crate::mist::WIDTH * crate::mist::HEIGHT * 4;
         let buf = unsafe { std::slice::from_raw_parts_mut(self.bits, len) };
-        self.mist.render(buf, drift, ripple, palette);
+        if let Some(index) = (crate::themes::SPEAKER..=crate::themes::NORDIC_AURORA)
+            .find(|i| crate::themes::theme(*i).gradient == *palette)
+        {
+            crate::waves::render_art(
+                buf,
+                w as f32 / h as f32,
+                index,
+                self.waves.sample(audio.1),
+                art,
+            );
+        } else if *palette == crate::themes::THEMES[crate::themes::TIDE].gradient {
+            crate::mist::render_tide(buf, w as f32 / h as f32, drift, audio.1);
+        } else {
+            self.mist.render(buf, drift, audio.0, palette);
+        }
         unsafe {
             StretchDIBits(
                 dc,
@@ -538,6 +572,20 @@ impl Drop for MistSurface {
     fn drop(&mut self) {
         unsafe { DeleteObject(self.bitmap) };
     }
+}
+
+/// Whether the timing pill has anything to do for this plane: the painter's
+/// form of the UI's `Action::enabled(can_toggle_timing)`. Word and reading
+/// planes offer no choice, and without forced-word synthesis the line is the
+/// only honest unit, so the pill is drawn greyed instead of acting.
+pub(crate) fn timing_pill_enabled(mode: RenderMode, synth: bool) -> bool {
+    synth && matches!(mode, RenderMode::Line | RenderMode::Forced)
+}
+
+/// The left edge of the status marker: just outside the drawn run, so it never
+/// overlaps the lyric and the lyric never moves for it.
+pub(crate) fn status_origin(center_x: f32, half_width: f32, px: f32) -> f32 {
+    center_x + half_width + px * 0.35
 }
 
 /// Owns the fullscreen back buffer and the GDI objects reused every frame.
@@ -577,6 +625,9 @@ pub struct Fullscreen {
     theme_key: Option<usize>,
     /// The active theme index, echoed in the frame trace.
     theme_index: usize,
+    /// Whether forced-word synthesis is available, read once: the painter
+    /// consults it every frame the bar is up, and it is a process constant.
+    synth_enabled: bool,
     /// Four gradient stops of that theme: the plasma's palette.
     palette: [[u8; 3]; 4],
     /// Base backdrop and ink of that theme.
@@ -627,6 +678,7 @@ impl Fullscreen {
                 mist_bg,
                 theme_key: None,
                 theme_index: 0,
+                synth_enabled: word_synth_enabled(),
                 palette: crate::themes::THEMES[0].gradient,
                 bg_rgb: BG,
                 ink: INK,
@@ -704,7 +756,7 @@ impl Fullscreen {
         if let Some(slot) = self.fonts.iter().find(|f| f.px == px && f.weight == weight) {
             return slot.handle;
         }
-        let handle = crate::text::make_font(px, weight);
+        let handle = crate::text::fullscreen_font(px, weight);
         self.fonts.push(FontSlot { px, weight, handle });
         handle
     }
@@ -796,12 +848,15 @@ impl Fullscreen {
             screen_w,
             screen_h,
             alpha,
+            None,
         );
     }
 
     /// Draw one unit centred on an explicit surface point. Line mode places
     /// the teleprompter slots this way: horizontal centre fixed, vertical
-    /// offset from the scroll, never from the camera.
+    /// offset from the scroll, never from the camera. `status`, when set, is
+    /// drawn just outside the measured run: it is never part of the text the
+    /// ladder or the wrap sees.
     #[allow(clippy::too_many_arguments)]
     fn draw_unit_at(
         &mut self,
@@ -813,6 +868,7 @@ impl Fullscreen {
         screen_w: i32,
         screen_h: i32,
         alpha: f32,
+        status: Option<&str>,
     ) {
         // Cull before rasterising: the ribbon runs off screen within a verse.
         if sx < -screen_w as f32 * 0.5
@@ -840,7 +896,7 @@ impl Fullscreen {
         } else {
             None
         };
-        match wrap {
+        let half = match wrap {
             Some((first, second)) => {
                 // The two line centres sit half a line above and below the
                 // unit centre, so the block stays centered on the plane point.
@@ -863,8 +919,26 @@ impl Fullscreen {
                     self.shade(alpha),
                     true,
                 );
+                let a = self.measure(&first, size as i32, 700).0 as f32;
+                let b = self.measure(&second, size as i32, 700).0 as f32;
+                a.max(b) * 0.5
             }
-            None => self.draw(text, sx, sy, size as f32, 700, self.shade(alpha), true),
+            None => {
+                self.draw(text, sx, sy, size as f32, 700, self.shade(alpha), true);
+                self.measure(text, size as i32, 700).0 as f32 * 0.5
+            }
+        };
+        if let Some(status) = status {
+            let px = (size as f32 * 0.5).max(10.0);
+            self.draw(
+                status,
+                status_origin(sx, half, size as f32),
+                sy,
+                px,
+                400,
+                self.shade(alpha * 0.5),
+                false,
+            );
         }
     }
 
@@ -942,18 +1016,37 @@ impl Fullscreen {
     /// The control bar: a row of pills, drawn only while it is up. Its brushes
     /// and pen are created and deleted inside this draw, and its fonts are
     /// dropped with the session (`release`).
-    fn draw_controls(&mut self, theme: &NamedTheme, timing: Option<&str>) {
+    fn draw_controls(&mut self, theme: &NamedTheme, mode: RenderMode) {
         let (w, h) = self.size;
+        let timing = mode.timing_label();
+        let timing_enabled = timing.is_some() && timing_pill_enabled(mode, self.synth_enabled);
         let labels = controls::labels(theme.name, timing);
         let refs: Vec<(controls::Action, &str)> =
             labels.iter().map(|(a, s)| (*a, s.as_str())).collect();
         let mut measure = |s: &str, px: i32| self.measure(s, px, 600).0 as f32;
         let buttons = controls::layout(w, h, &refs, &mut measure);
         let px = controls::font_px(h) as f32;
-        for ((_, text), (_, rect)) in labels.iter().zip(buttons) {
+        for ((action, text), (_, rect)) in labels.iter().zip(buttons) {
+            // The same gate the click path consults: a pill with nothing to
+            // switch is drawn greyed in its slot, never hidden or moved, so
+            // the row never reflows.
+            let enabled = action.enabled(timing_enabled);
+            let (fill, border, ink) = if enabled {
+                (
+                    solid(rgb(theme.hud_bg)),
+                    solid(rgb(theme.hud_border)),
+                    solid(rgb(theme.hud_text)),
+                )
+            } else {
+                (
+                    blended(rgb(theme.hud_bg), 0.55, self.bg_rgb),
+                    blended(rgb(theme.hud_border), 0.45, self.bg_rgb),
+                    blended(rgb(theme.hud_text), 0.35, self.bg_rgb),
+                )
+            };
             unsafe {
-                let brush = CreateSolidBrush(solid(rgb(theme.hud_bg)));
-                let pen = CreatePen(PS_SOLID, 1, solid(rgb(theme.hud_border)));
+                let brush = CreateSolidBrush(fill);
+                let pen = CreatePen(PS_SOLID, 1, border);
                 let prev_brush = SelectObject(self.dc, brush);
                 let prev_pen = SelectObject(self.dc, pen);
                 RoundRect(
@@ -970,15 +1063,7 @@ impl Fullscreen {
                 DeleteObject(brush);
                 DeleteObject(pen);
             }
-            self.draw(
-                text,
-                rect.mid_x(),
-                rect.mid_y(),
-                px,
-                600,
-                solid(rgb(theme.hud_text)),
-                true,
-            );
+            self.draw(text, rect.mid_x(), rect.mid_y(), px, 600, ink, true);
         }
     }
 
@@ -1043,6 +1128,7 @@ impl Fullscreen {
         title: &str,
         hud: Option<(&str, f32)>,
         bar_visible: bool,
+        art: Option<&Artwork>,
     ) -> Painted {
         let now = Instant::now();
         let dt = crate::mist::paint_dt(self.last_paint, now);
@@ -1067,7 +1153,7 @@ impl Fullscreen {
         // The Mist backdrop covers every pixel when it runs; reduced motion
         // gets the flat base instead, and a failed allocation falls back to
         // the ordinary background.
-        if !(crate::mist::animated(reduced) && self.paint_mist(w, h, dt)) {
+        if !(crate::mist::animated(reduced) && self.paint_mist(w, h, dt, art)) {
             let brush = if reduced { self.mist_bg } else { self.bg };
             unsafe { FillRect(self.dc, &full, brush) };
         }
@@ -1077,77 +1163,85 @@ impl Fullscreen {
         let mut message = None;
 
         if let Some(lyrics) = lyrics {
-            if !lyrics.is_synced() {
-                message = Some("No timed lyrics for this track");
+            // The cache is moved out so the measurer can borrow `self`
+            // (fonts, DC) while the plane is built; then it goes back. A plain
+            // document is paced into a reading copy by the cache instead of
+            // being refused: the app normally hands that copy over already.
+            let mut cache = std::mem::take(&mut self.track);
+            cache.ensure(lyrics_key, mode, lyrics, (w, h), &mut |text| {
+                self.unit_width(text, w, h)
+            });
+            self.track = cache;
+            if self.track.track.is_empty() {
+                message = Some("No lyrics for this track");
             } else {
-                // The cache is moved out so the measurer can borrow `self`
-                // (fonts, DC) while the plane is built; then it goes back.
-                let mut cache = std::mem::take(&mut self.track);
-                cache.ensure(lyrics_key, mode, lyrics, (w, h), &mut |text| {
-                    self.unit_width(text, w, h)
-                });
-                self.track = cache;
-                if self.track.track.is_empty() {
-                    message = Some("No lyrics for this track");
-                } else {
-                    // The draw helpers take &mut self, so the cached plane is
-                    // moved out for the pass and put back after: a move, not an
-                    // allocation.
-                    let track = std::mem::take(&mut self.track.track);
-                    let phase = track.state(at_ms, is_playing, held_at_end);
-                    // Pre-roll drives the camera onto the upcoming unit;
-                    // everything else uses the adaptive ease (and the word
-                    // lookahead) of the selected unit.
-                    let cam = match phase {
-                        motion::MotionPhase::PreRoll { index, .. } => {
-                            track.preroll_camera(at_ms, index, reduced)
-                        }
-                        _ => track.camera_at(at_ms, reduced),
-                    };
-                    painted = Painted {
-                        phase,
-                        line: phase.index().and_then(|i| track.line(i)),
-                        in_flight: in_flight(phase, cam),
-                        scroll: None,
-                    };
+                // The draw helpers take &mut self, so the cached plane is
+                // moved out for the pass and put back after: a move, not an
+                // allocation.
+                let track = std::mem::take(&mut self.track.track);
+                let phase = track.state(at_ms, is_playing, held_at_end);
+                // Pre-roll drives the camera onto the upcoming unit;
+                // everything else uses the adaptive ease (and the word
+                // lookahead) of the selected unit.
+                let cam = match phase {
+                    motion::MotionPhase::PreRoll { index, .. } => {
+                        track.preroll_camera(at_ms, index, reduced)
+                    }
+                    _ => track.camera_at(at_ms, reduced),
+                };
+                painted = Painted {
+                    phase,
+                    line: phase.index().and_then(|i| track.line(i)),
+                    in_flight: in_flight(phase, cam),
+                    scroll: None,
+                };
 
-                    if mode == RenderMode::Line {
-                        // The teleprompter: previous above, current centred,
-                        // next below, scrolled by the transition into the
-                        // current line. No karaoke fill and no trail: the line
-                        // is one uniform ink.
-                        let scroll = track.line_scroll(at_ms, reduced);
-                        painted.scroll = Some(scroll.progress);
-                        for slot in track.line_window(at_ms, reduced).items() {
-                            self.draw_unit_at(
-                                &track,
-                                lyrics,
-                                slot.index,
-                                cx,
-                                cy + slot.dy,
-                                w,
-                                h,
-                                slot.alpha,
-                            );
-                        }
-                    } else {
-                        // The trail is the camera's move, under the arriving word.
-                        // Kept to Active/FadingOut exactly as 2.2 had it, and
-                        // never in line mode.
-                        if trail_visible(mode, phase, cam.settled, reduced) {
-                            if let Some(index) = phase.index() {
-                                self.trail(&track, index, cam, cx, cy);
-                            }
-                        }
-                        // At most four units, faintest first, so the centre is
-                        // painted last.
-                        let window = track.visible_words(at_ms, phase, cam.settled);
-                        for &(index, alpha) in draw_order(window.items())[..window.len()].iter() {
-                            self.draw_unit(&track, lyrics, index, cam, cx, cy, w, h, alpha);
+                if mode.scrolls() {
+                    // The teleprompter: previous above, current centred,
+                    // next below, scrolled by the transition into the
+                    // current line. No karaoke fill and no trail: the line
+                    // is one uniform ink. The approximate-timing marker
+                    // rides beside the current line, outside its measured
+                    // text, so the plane never shifts for it.
+                    let scroll = track.line_scroll(at_ms, reduced);
+                    painted.scroll = Some(scroll.progress);
+                    let status = mode.status();
+                    let current = status.map(|_| scroll.into);
+                    for slot in track.line_window(at_ms, reduced).items() {
+                        let marker = if current == Some(slot.index) {
+                            status
+                        } else {
+                            None
+                        };
+                        self.draw_unit_at(
+                            &track,
+                            lyrics,
+                            slot.index,
+                            cx,
+                            cy + slot.dy,
+                            w,
+                            h,
+                            slot.alpha,
+                            marker,
+                        );
+                    }
+                } else {
+                    // The trail is the camera's move, under the arriving word.
+                    // Kept to Active/FadingOut exactly as 2.2 had it, and
+                    // never in line mode.
+                    if trail_visible(mode, phase, cam.settled, reduced) {
+                        if let Some(index) = phase.index() {
+                            self.trail(&track, index, cam, cx, cy);
                         }
                     }
-                    self.track.track = track;
+                    // At most four units, faintest first, so the centre is
+                    // painted last.
+                    let window = track.visible_words(at_ms, phase, cam.settled);
+                    for &(index, alpha) in draw_order(window.items())[..window.len()].iter() {
+                        self.draw_unit(&track, lyrics, index, cam, cx, cy, w, h, alpha);
+                    }
                 }
+                self.track.track = track;
             }
         } else {
             message = Some("No lyrics for this track");
@@ -1220,7 +1314,7 @@ impl Fullscreen {
         // The control bar: only while it is up, and every GDI object it needs
         // is created and deleted inside this draw.
         if bar_visible {
-            self.draw_controls(theme, mode.timing_label());
+            self.draw_controls(theme, mode);
         }
 
         unsafe {
@@ -1236,7 +1330,7 @@ impl Fullscreen {
 
     /// Advance the backdrop state and draw the Mist plasma. Returns whether it
     /// painted; the caller falls back to the flat background when it did not.
-    fn paint_mist(&mut self, w: i32, h: i32, dt: f32) -> bool {
+    fn paint_mist(&mut self, w: i32, h: i32, dt: f32, art: Option<&Artwork>) -> bool {
         // One onset cursor for the whole frame: the ripple and the trace line
         // share it, so the line still fires exactly once per onset.
         if let Some(beat) = &self.beat {
@@ -1266,7 +1360,16 @@ impl Fullscreen {
         let Some(surface) = &mut self.mist else {
             return false;
         };
-        surface.paint(self.dc, w, h, self.drift, ripple, &self.palette)
+        let levels = self.beat.as_ref().map_or([0.; 3], |b| b.atoms().levels());
+        surface.paint(
+            self.dc,
+            w,
+            h,
+            self.drift,
+            (ripple, levels),
+            &self.palette,
+            art,
+        )
     }
 
     /// Record one painted frame for the `[trace] fullscreen frame` line. The
@@ -1279,7 +1382,7 @@ impl Fullscreen {
     /// The beat detector's shared state, when the session is running. The
     /// snapshot publisher reads it without consuming the GDI painter's
     /// ripple cursor (each side keeps its own sequence).
-    pub fn beat_atoms(&self) -> Option<&crate::beat::BeatAtoms> {
+    pub fn beat_atoms(&self) -> Option<&std::sync::Arc<crate::beat::BeatAtoms>> {
         self.beat.as_ref().map(|beat| beat.atoms())
     }
 
@@ -1368,6 +1471,48 @@ mod tests {
         assert_eq!(cache.track.text(sel, &l), "we");
         assert_ne!(cache.track.text(sel, &l), l.lines[0].text);
         assert_eq!(cache.track.text(3, &l), "evening");
+    }
+
+    /// The timing pill follows the plane: it is absent for word-timed and
+    /// reading documents, and greyed - but still laid out - when synthesis is
+    /// unavailable.
+    #[test]
+    fn the_timing_pill_is_enabled_only_when_it_can_switch() {
+        assert!(timing_pill_enabled(RenderMode::Line, true));
+        assert!(timing_pill_enabled(RenderMode::Forced, true));
+        assert!(!timing_pill_enabled(RenderMode::Line, false));
+        assert!(!timing_pill_enabled(RenderMode::Forced, false));
+        assert!(!timing_pill_enabled(RenderMode::Word, true));
+        assert!(!timing_pill_enabled(RenderMode::Reading, true));
+    }
+
+    /// The approximate marker is placed from the drawn run, never inside it:
+    /// its origin is always past the text's right edge.
+    #[test]
+    fn the_status_marker_sits_outside_the_measured_text() {
+        for (half, px) in [(0.0, 10.0), (120.0, 48.0), (360.0, 190.0)] {
+            assert!(status_origin(640.0, half, px) > 640.0 + half);
+        }
+    }
+
+    /// A plain document handed straight to the painter is paced into a reading
+    /// copy on the cache miss instead of being refused. The app's own copy is
+    /// already paced, so it builds the same line plane.
+    #[test]
+    fn a_plain_document_builds_the_reading_line_plane() {
+        let plain = Lyrics::plain("one\ntwo\nthree");
+        let mut measure = |t: &str| t.chars().count() as f32 * 90.0;
+        let mut cache = TrackCache::default();
+        cache.ensure(1, RenderMode::Reading, &plain, (1920, 1080), &mut measure);
+        assert_eq!(cache.builds, 1);
+        assert_eq!(cache.track.len(), 3, "one unit per line");
+        assert!(cache.track.is_line_units());
+
+        let view = crate::timing::reading_copy(&plain, 9_000);
+        let mut app_copy = TrackCache::default();
+        app_copy.ensure(1, RenderMode::Reading, &view, (1920, 1080), &mut measure);
+        assert_eq!(app_copy.track.len(), 3);
+        assert!(app_copy.track.is_line_units());
     }
 
     #[test]

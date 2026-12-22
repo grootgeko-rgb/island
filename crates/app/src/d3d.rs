@@ -24,12 +24,13 @@
 use std::ffi::{c_void, CStr};
 use std::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use island_core::lrc::{Lyrics, TimingQuality};
 use island_core::motion::{self, MotionPhase};
+use island_core::Artwork;
 
 use windows::core::{Interface, BOOL, PCSTR, PCWSTR};
 use windows::Win32::Foundation::HWND;
@@ -58,8 +59,9 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
     D3D11_CULL_NONE, D3D11_FILL_SOLID, D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_MAPPED_SUBRESOURCE,
     D3D11_MAP_WRITE_DISCARD, D3D11_RASTERIZER_DESC, D3D11_RENDER_TARGET_BLEND_DESC,
-    D3D11_SAMPLER_DESC, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP,
-    D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT,
+    D3D11_SAMPLER_DESC, D3D11_SDK_VERSION, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC,
+    D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE_ADDRESS_MIRROR, D3D11_USAGE_DEFAULT,
+    D3D11_USAGE_DYNAMIC, D3D11_USAGE_IMMUTABLE, D3D11_VIEWPORT,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat,
@@ -88,11 +90,15 @@ use crate::fullscreen::{
 };
 use crate::themes::NamedTheme;
 
-/// How long the UI thread waits for a new render thread to report init. The
-/// normal case is tens of milliseconds; this only bounds a stuck driver.
-const INIT_TIMEOUT: Duration = Duration::from_secs(2);
-/// How long a close waits for the render thread. Present blocks at most one
-/// vsync, so a healthy thread exits well inside this.
+/// How long a starting render thread may stay silent before the UI gives up on
+/// it. This is a watchdog, not a wait: the UI thread keeps painting through
+/// GDI and keeps pumping messages the whole time, so the normal case (tens of
+/// milliseconds) is never blocked on, and a slow init cannot freeze anything.
+const INIT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a close waits for the render thread. A presenting thread exits at
+/// the next vsync; one still compiling its shaders is detached instead. That
+/// is safe by construction: the swapchain is created last, so a detached init
+/// never takes the window over.
 const JOIN_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// `DXGI_STATUS_OCCLUDED`: Present succeeded, but the window is not visible,
@@ -108,6 +114,55 @@ const FONT_FAMILY_FALLBACK: &str = "Segoe UI";
 /// Layouts are measured unconstrained: wrapping is decided by the 2.3 helpers,
 /// never by DWrite.
 const MEASURE_MAX: f32 = 1.0e6;
+
+// --- cover-art handoff -----------------------------------------------------
+
+/// The latest decoded cover, shared with the render thread.
+///
+/// The UI thread stores a new cover when the track changes and bumps
+/// `generation`; the render thread reads it only when the generation moved, so
+/// a 320 px cover is uploaded to the GPU once per track, never per frame. The
+/// mutex is held for one store (or one `Arc` clone) and never blocks the UI
+/// thread behind a frame.
+#[derive(Default)]
+pub struct ArtCell {
+    generation: AtomicU64,
+    slot: Mutex<Option<Arc<Artwork>>>,
+}
+
+impl ArtCell {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Replace the cover (or clear it with `None`) and announce a new
+    /// generation. Called from the UI thread on a track change.
+    pub fn store(&self, art: Option<Artwork>) {
+        {
+            let mut slot = self
+                .slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *slot = art.map(Arc::new);
+        }
+        self.generation.fetch_add(1, Ordering::Release);
+    }
+
+    /// The newest cover if `seen` is stale, with the generation it belongs to.
+    /// Called from the render thread; a `None` payload means "no cover".
+    pub fn load_if_newer(&self, seen: u64) -> Option<(u64, Option<Arc<Artwork>>)> {
+        let generation = self.generation.load(Ordering::Acquire);
+        if generation == seen {
+            return None;
+        }
+        let art = self
+            .slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        Some((generation, art))
+    }
+}
 
 // --- snapshot handoff ------------------------------------------------------
 
@@ -408,28 +463,50 @@ fn advance_ms(
 
 // --- session ---------------------------------------------------------------
 
+/// What a [`Session`] reports on each poll.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Event {
+    /// The thread is still creating its device, swapchain and pipelines.
+    Starting,
+    /// The presenter is up: the render thread now owns the surface.
+    Started,
+    /// Init failed; the message says why. The caller falls back to GDI.
+    Failed(String),
+    /// The thread exited after presenting (Present or resize error).
+    Died,
+}
+
 /// The running render thread. Dropping it stops and joins the thread (bounded),
 /// which is also when the swapchain, device and D2D objects are released: they
 /// are locals of the thread.
 pub struct Session {
     stop: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
+    ready: mpsc::Receiver<Result<(), String>>,
+    /// Whether the thread has reported a working presenter.
+    active: bool,
+    started: Instant,
     join: Option<JoinHandle<()>>,
 }
 
 impl Session {
-    /// Spawn the render thread and wait, bounded, until it has created the
-    /// device, swapchain and text stack. `Err` means "use the GDI painter":
-    /// the thread has already exited, or will exit without presenting.
+    /// Spawn the render thread. This returns as soon as the thread exists:
+    /// init is reported through [`poll`](Self::poll), so the UI thread keeps
+    /// pumping messages and painting through GDI meanwhile. That matters
+    /// because DXGI calls made by the render thread can send window messages
+    /// the UI thread has to answer; blocking the message loop to wait for
+    /// them would deadlock until the wait expires.
     pub fn start(
         hwnd: *mut c_void,
         snap: Arc<SnapshotCell>,
         doc: Arc<DocumentCell>,
+        art: Arc<ArtCell>,
+        audio: Option<Arc<crate::beat::BeatAtoms>>,
         t_start: Instant,
     ) -> Result<Self, String> {
         let stop = Arc::new(AtomicBool::new(false));
         let alive = Arc::new(AtomicBool::new(true));
-        let (ready_tx, ready_rx) = mpsc::channel();
+        let (ready_tx, ready) = mpsc::channel();
         let thread_stop = Arc::clone(&stop);
         let thread_alive = Arc::clone(&alive);
         // The windows crate's HWND wrapper is not Send, but a window handle is
@@ -443,6 +520,8 @@ impl Session {
                     hwnd,
                     snap,
                     doc,
+                    art,
+                    audio,
                     t_start,
                     thread_stop,
                     thread_alive,
@@ -450,31 +529,57 @@ impl Session {
                 )
             })
             .map_err(|err| format!("spawn: {err}"))?;
-        match ready_rx.recv_timeout(INIT_TIMEOUT) {
-            Ok(Ok(())) => Ok(Self {
-                stop,
-                alive,
-                join: Some(join),
-            }),
-            Ok(Err(err)) => {
-                stop.store(true, Ordering::Relaxed);
-                let _ = join.join();
-                Err(err)
+        Ok(Self {
+            stop,
+            alive,
+            ready,
+            active: false,
+            started: Instant::now(),
+            join: Some(join),
+        })
+    }
+
+    /// Whether the presenter is up and the render thread owns the surface.
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    /// Non-blocking state of the session. Once it has reported `Started` it
+    /// reports `Died` when the thread exits; before that it reports the init
+    /// result, a watchdog failure, or `Starting`.
+    pub fn poll(&mut self) -> Event {
+        if self.active {
+            return if self.is_alive() {
+                Event::Started
+            } else {
+                Event::Died
+            };
+        }
+        match self.ready.try_recv() {
+            Ok(Ok(())) => {
+                self.active = true;
+                Event::Started
             }
-            Err(err) => {
-                // The driver is stuck in init: never join it from the message
-                // loop. The thread checks `stop` before presenting, so it exits
-                // as soon as the call returns.
-                stop.store(true, Ordering::Relaxed);
-                Err(format!(
-                    "init did not answer within {INIT_TIMEOUT:?}: {err}"
-                ))
+            Ok(Err(err)) => Event::Failed(err),
+            Err(mpsc::TryRecvError::Empty) => {
+                if !self.is_alive() {
+                    Event::Failed("render thread exited during init".into())
+                } else if self.started.elapsed() > INIT_TIMEOUT {
+                    Event::Failed(format!(
+                        "init did not finish within {INIT_TIMEOUT:?}; giving up on it"
+                    ))
+                } else {
+                    Event::Starting
+                }
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Event::Failed("render thread exited during init".into())
             }
         }
     }
 
-    /// Whether the render thread is still presenting. False lets the caller
-    /// fall back to GDI after a Present or resize failure.
+    /// Whether the render thread is still running. False lets the caller fall
+    /// back to GDI after a Present or resize failure.
     pub fn is_alive(&self) -> bool {
         self.alive.load(Ordering::Relaxed)
     }
@@ -506,6 +611,8 @@ fn render_thread(
     hwnd: usize,
     snap: Arc<SnapshotCell>,
     doc: Arc<DocumentCell>,
+    art: Arc<ArtCell>,
+    audio: Option<Arc<crate::beat::BeatAtoms>>,
     t_start: Instant,
     stop: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
@@ -518,8 +625,15 @@ fn render_thread(
         alive.store(false, Ordering::Relaxed);
         return;
     }
+    // A session can be cancelled while its thread is still queued: never
+    // create a swapchain for a window the UI has already taken back.
+    if stop.load(Ordering::Relaxed) {
+        alive.store(false, Ordering::Relaxed);
+        unsafe { CoUninitialize() };
+        return;
+    }
     let hwnd = HWND(hwnd as *mut c_void);
-    let mut presenter = match Presenter::new(hwnd) {
+    let mut presenter = match Presenter::new(hwnd, art, &stop) {
         Ok(presenter) => presenter,
         Err(err) => {
             let _ = ready.send(Err(err));
@@ -528,11 +642,19 @@ fn render_thread(
             return;
         }
     };
-    if ready.send(Ok(())).is_err() || stop.load(Ordering::Relaxed) {
+    if stop.load(Ordering::Relaxed) {
+        crate::trace("d3d11 render thread cancelled during init");
         alive.store(false, Ordering::Relaxed);
         unsafe { CoUninitialize() };
         return;
     }
+    if ready.send(Ok(())).is_err() {
+        // The UI dropped the session while init ran: nothing will read it.
+        alive.store(false, Ordering::Relaxed);
+        unsafe { CoUninitialize() };
+        return;
+    }
+    presenter.audio = audio;
     presenter.run(&snap, &doc, t_start, &stop);
     alive.store(false, Ordering::Relaxed);
     unsafe { CoUninitialize() };
@@ -542,6 +664,8 @@ fn render_thread(
 /// D2D context bound to its current back buffer, and the DWrite text stack.
 struct Presenter {
     hwnd: HWND,
+    /// The current track's decoded cover, published by the UI thread.
+    art: Arc<ArtCell>,
     swap: IDXGISwapChain1,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -592,6 +716,8 @@ struct Presenter {
     /// Wall-clock ms of the last onset the render thread saw, and its peak.
     /// The onset arrives in a snapshot (polled at 500 ms); the phase advances
     /// from here by wall time, exactly as the position does.
+    audio: Option<Arc<crate::beat::BeatAtoms>>,
+    waves: crate::waves::Motion,
     ripple_start_ms: Option<u64>,
     ripple_amp: f32,
 }
@@ -701,6 +827,24 @@ fn q_lines(window: motion::LineWindow) -> ([(usize, i32, u32); motion::LineWindo
     (out, window.len())
 }
 
+/// Whether the timing pill has anything to do for this plane: the renderer's
+/// form of the UI's `Action::enabled(can_toggle_timing)`. Word and reading
+/// planes offer no choice, and without forced-word synthesis the line is the
+/// only honest unit, so the pill is drawn greyed instead of acting.
+fn timing_pill_enabled(mode: crate::timing::RenderMode, synth: bool) -> bool {
+    synth
+        && matches!(
+            mode,
+            crate::timing::RenderMode::Line | crate::timing::RenderMode::Forced
+        )
+}
+
+/// The left edge of the status marker: just outside the drawn run, so it never
+/// overlaps the lyric and the lyric never moves for it.
+fn status_origin(center_x: f32, half_width: f32, px: f32) -> f32 {
+    center_x + half_width + px * 0.35
+}
+
 /// What the 2.3 ladder decided for one unit: the rung and, at the floor, the
 /// two-line split.
 struct UnitFit {
@@ -709,23 +853,25 @@ struct UnitFit {
 }
 
 impl Presenter {
-    fn new(hwnd: HWND) -> Result<Self, String> {
+    fn new(hwnd: HWND, art: Arc<ArtCell>, stop: &AtomicBool) -> Result<Self, String> {
         let size = client_size(hwnd).unwrap_or((0, 0));
         if size.0 == 0 || size.1 == 0 {
             return Err(format!("fullscreen window is {}x{}", size.0, size.1));
         }
         let (device, context) = create_device()?;
-        let swap = create_swapchain(hwnd, size, &device)?;
+        crate::trace("d3d11 init: device");
         let dxgi_device: IDXGIDevice =
             device.cast().map_err(|err| format!("IDXGIDevice: {err}"))?;
         let factory: ID2D1Factory1 =
             unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }
                 .map_err(|err| format!("D2D1CreateFactory: {err}"))?;
+        crate::trace("d3d11 init: d2d factory");
         let d2d_device: ID2D1Device = unsafe { factory.CreateDevice(&dxgi_device) }
             .map_err(|err| format!("ID2D1Factory1::CreateDevice: {err}"))?;
         let d2d: ID2D1DeviceContext =
             unsafe { d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE) }
                 .map_err(|err| format!("CreateDeviceContext: {err}"))?;
+        crate::trace("d3d11 init: d2d context");
         // D2D draws in DIPs; 96 dpi makes one DIP one pixel, the unit the GDI
         // painter and the 2.3 ladder already use.
         unsafe { d2d.SetDpi(96.0, 96.0) };
@@ -740,10 +886,13 @@ impl Presenter {
         let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }
             .map_err(|err| format!("DWriteCreateFactory: {err}"))?;
         let text = TextEngine::new(dwrite)?;
+        crate::trace("d3d11 init: text engine");
         // A shader that does not compile is a hard init error: the caller
         // falls back to the GDI painter, never to a blank background.
         let liquid = Liquid::new(&device)?;
+        crate::trace("d3d11 init: liquid pipeline");
         let composite = Composite::new(&device)?;
+        crate::trace("d3d11 init: composite pipeline");
         let base = crate::mist::BASE;
         let bg = D2D1_COLOR_F {
             r: base[0] as f32 / 255.0,
@@ -818,8 +967,17 @@ impl Presenter {
             bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
             ..Default::default()
         };
+        // The swapchain is the only window-bound object, and it is created
+        // last: a session cancelled while the slow shader compile ran (a
+        // quick close, or the UI's watchdog) never takes the window over.
+        if stop.load(Ordering::Relaxed) {
+            return Err("cancelled before the swapchain".into());
+        }
+        let swap = create_swapchain(hwnd, size, &device)?;
+        crate::trace("d3d11 init: swapchain");
         Ok(Self {
             hwnd,
+            art,
             swap,
             device,
             context,
@@ -846,6 +1004,8 @@ impl Presenter {
             last_draw: None,
             liquid,
             composite,
+            audio: None,
+            waves: Default::default(),
             ripple_start_ms: None,
             ripple_amp: 0.0,
         })
@@ -967,10 +1127,11 @@ impl Presenter {
     /// buffer, every frame. The pass leaves the render target unbound; the
     /// composite that follows is ordered after it by the same context.
     fn draw_liquid(&mut self, buffer: &ID3D11Texture2D, frame: LiquidFrame) -> Result<(), String> {
+        self.liquid.sync_art(&self.device, &self.art);
         let aspect = self.size.0 as f32 / self.size.1.max(1) as f32;
         // This renderer never runs under reduced motion (want_d3d is false
         // there), but the shader keeps the branch so the flag stays honest.
-        let params = LiquidParams::new(
+        let mut params = LiquidParams::new(
             frame.palette,
             frame.drift,
             frame.ripple_phase,
@@ -978,6 +1139,17 @@ impl Presenter {
             aspect,
             false,
         );
+        params.flags[3] = self.theme_index as f32;
+        if self.theme_index >= crate::themes::SPEAKER {
+            let input = self
+                .audio
+                .as_ref()
+                .map_or(crate::beat::BeatFrame::default(), |a| a.frame());
+            params.reaction = self.waves.sample6(input).into();
+        } else if self.theme_index == crate::themes::TIDE {
+            let levels = self.audio.as_ref().map_or([0.; 3], |a| a.levels());
+            params.pools = crate::mist::pools(aspect, frame.drift, levels);
+        }
         let rtv = self.buffer_rtv(buffer)?;
         self.liquid.draw(&self.context, &rtv, params, self.size)
     }
@@ -1073,12 +1245,21 @@ impl Presenter {
                 self.trail(doc, index, cam, cx, cy);
             }
         }
-        if doc.timing == crate::timing::RenderMode::Line {
+        if doc.timing.scrolls() {
             // The teleprompter: previous above, current centred, next below,
             // scrolled by the transition into the current line. Every slot is
             // drawn uniformly in the theme ink: no karaoke fill, no trail.
+            // The approximate-timing marker rides beside the current line,
+            // outside its measured text, so the plane never shifts for it.
+            let status = doc.timing.status();
+            let current = status.map(|_| doc.track.line_scroll(at, false).into);
             for slot in doc.track.line_window(at, false).items() {
-                self.draw_unit_at(doc, slot.index, cx, cy + slot.dy, w, h, slot.alpha);
+                let marker = if current == Some(slot.index) {
+                    status
+                } else {
+                    None
+                };
+                self.draw_unit_at(doc, slot.index, cx, cy + slot.dy, w, h, slot.alpha, marker);
             }
         } else {
             // At most four units, faintest first, so the centre is painted
@@ -1187,6 +1368,7 @@ impl Presenter {
         buffer: &ID3D11Texture2D,
         theme: &NamedTheme,
         timing: Option<&str>,
+        timing_enabled: bool,
     ) -> Result<(), String> {
         let surface: IDXGISurface = buffer
             .cast()
@@ -1206,10 +1388,8 @@ impl Presenter {
         unsafe {
             self.d2d.SetTarget(&bitmap);
             self.d2d.BeginDraw();
-            self.bar_bg.SetColor(&d2d_color(theme.hud_bg));
-            self.bar_border.SetColor(&d2d_color(theme.hud_border));
         }
-        for ((_, text), (_, rect)) in labels.iter().zip(buttons) {
+        for ((action, text), (_, rect)) in labels.iter().zip(buttons) {
             let pill = D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F {
                     left: rect.x,
@@ -1220,12 +1400,32 @@ impl Presenter {
                 radiusX: rect.h * 0.5,
                 radiusY: rect.h * 0.5,
             };
+            // The same gate the click path consults: a pill with nothing to
+            // switch is drawn greyed in its slot, never hidden or moved, so
+            // the row never reflows. The dimming is the GDI painter's exact
+            // mix towards the theme base.
+            let enabled = action.enabled(timing_enabled);
+            let base = theme.base();
+            let (fill, border, ink) = if enabled {
+                (
+                    d2d_color(theme.hud_bg),
+                    d2d_color(theme.hud_border),
+                    d2d_color(theme.hud_text),
+                )
+            } else {
+                (
+                    dimmed(theme.hud_bg, 0.55, base),
+                    dimmed(theme.hud_border, 0.45, base),
+                    dimmed(theme.hud_text, 0.35, base),
+                )
+            };
             unsafe {
+                self.bar_bg.SetColor(&fill);
+                self.bar_border.SetColor(&border);
                 self.d2d.FillRoundedRectangle(&pill, &self.bar_bg);
                 self.d2d
                     .DrawRoundedRectangle(&pill, &self.bar_border, 1.0, None);
             }
-            let ink = d2d_color(theme.hud_text);
             self.draw_text_in(
                 text,
                 rect.mid_x(),
@@ -1339,7 +1539,7 @@ impl Presenter {
             *slot = (index, q_alpha(alpha, SCENE_ALPHA_STEPS));
         }
         let trail = trail_visible(doc.timing, phase, cam.settled, false);
-        let (lines, lines_len) = if doc.timing == crate::timing::RenderMode::Line {
+        let (lines, lines_len) = if doc.timing.scrolls() {
             q_lines(doc.track.line_window(at, false))
         } else {
             ([(0, 0, 0); motion::LineWindow::MAX], 0)
@@ -1418,7 +1618,10 @@ impl Presenter {
             }
         }
         if bar_visible {
-            self.draw_controls(&buffer, theme, doc.timing.timing_label())?;
+            let timing = doc.timing.timing_label();
+            let timing_enabled = timing.is_some()
+                && timing_pill_enabled(doc.timing, crate::fullscreen::word_synth_enabled());
+            self.draw_controls(&buffer, theme, timing, timing_enabled)?;
         }
         drop(buffer);
 
@@ -1436,7 +1639,9 @@ impl Presenter {
                 .and_then(|(l, i)| l.next_index(i));
             // Line mode reports its teleprompter progress as the additive
             // `scroll=` field; the word planes have none.
-            let scroll = (doc.timing == crate::timing::RenderMode::Line)
+            let scroll = doc
+                .timing
+                .scrolls()
                 .then(|| doc.track.line_scroll(at, false).progress);
             crate::trace(&crate::lyric_trace_line(
                 t,
@@ -1489,6 +1694,7 @@ impl Presenter {
             screen_w,
             screen_h,
             alpha,
+            None,
         );
     }
 
@@ -1505,6 +1711,7 @@ impl Presenter {
         screen_w: i32,
         screen_h: i32,
         alpha: f32,
+        status: Option<&str>,
     ) {
         let Some(lyrics) = doc.lyrics.as_deref() else {
             return;
@@ -1551,15 +1758,36 @@ impl Presenter {
         }
         let fit = self.fits[index].as_ref().expect("just filled");
         let (size, wrap) = (fit.size, fit.wrap.clone());
-        match wrap {
+        // The widest run drawn for this unit, measured separately from the
+        // layout: the status marker is placed outside it and never enters the
+        // text the ladder, the wrap or the cache key see.
+        let half = match wrap {
             Some((first, second)) => {
                 // The two line centres sit half a line above and below the
                 // unit centre, so the block stays centered on the plane point.
                 let half = size as f32 * 0.5;
                 self.draw_text(&first, sx, sy - half, size as f32, 700, alpha, true);
                 self.draw_text(&second, sx, sy + half, size as f32, 700, alpha, true);
+                let a = self.text.measure(&first, size as i32, 700) as f32;
+                let b = self.text.measure(&second, size as i32, 700) as f32;
+                a.max(b) * 0.5
             }
-            None => self.draw_text(text, sx, sy, size as f32, 700, alpha, true),
+            None => {
+                self.draw_text(text, sx, sy, size as f32, 700, alpha, true);
+                self.text.measure(text, size as i32, 700) as f32 * 0.5
+            }
+        };
+        if let Some(status) = status {
+            let px = (size as f32 * 0.5).max(10.0);
+            self.draw_text(
+                status,
+                status_origin(sx, half, size as f32),
+                sy,
+                px,
+                400,
+                alpha * 0.5,
+                false,
+            );
         }
     }
 
@@ -1747,6 +1975,44 @@ struct LiquidFrame {
     bass_amp: f32,
 }
 
+/// The shader's audio view: the legacy two `float4`s existing themes read,
+/// plus the six-band analysis. Every field is one HLSL `float4` register (or
+/// an array of them), so the Rust layout is the HLSL packing exactly.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Reaction {
+    /// bass3, mid3, treble3, impulse.
+    bands: [f32; 4],
+    /// seconds, phase, dominant 3-band, orientation.
+    wave: [f32; 4],
+    /// Six band levels: [0] = Kick, Bass, Guitar, Vocal; [1] = Violin, Hats.
+    levels: [[f32; 4]; 2],
+    onsets: [[f32; 4]; 2],
+    echo_life: [[f32; 4]; 2],
+    echo_amp: [[f32; 4]; 2],
+}
+
+impl From<crate::waves::Frame> for Reaction {
+    fn from(frame: crate::waves::Frame) -> Self {
+        // Band i lives at [i / 4][i % 4]; the second register's spare
+        // components stay zero.
+        let split = |values: [f32; crate::beat::BANDS]| {
+            [
+                [values[0], values[1], values[2], values[3]],
+                [values[4], values[5], 0.0, 0.0],
+            ]
+        };
+        Self {
+            bands: frame.bands,
+            wave: frame.wave,
+            levels: split(frame.bands6),
+            onsets: split(frame.onsets),
+            echo_life: split(frame.echo_life),
+            echo_amp: split(frame.echo_amp),
+        }
+    }
+}
+
 /// The shader's constant buffer, `cbuffer Params` in `liquid.hlsl`. `#[repr(C)]`
 /// with only `float4`s: the layout is the HLSL packing rule (16-byte slots).
 #[repr(C)]
@@ -1755,8 +2021,11 @@ struct LiquidParams {
     stops: [[f32; 4]; 4],
     /// drift, ripple phase, bass amp, aspect.
     motion: [f32; 4],
-    /// reduced motion, centre darkening, seconds, unused.
+    /// reduced motion, centre darkening, cover art present, theme index.
+    /// `Liquid::draw` fills the cover flag from the bound texture.
     flags: [f32; 4],
+    pools: [[f32; 4]; 6],
+    reaction: Reaction,
 }
 
 impl LiquidParams {
@@ -1789,6 +2058,8 @@ impl LiquidParams {
         Self {
             stops: palette.map(stop),
             motion: [drift, ripple_phase, bass_amp, aspect.max(0.01)],
+            pools: [[0.; 4]; 6],
+            reaction: Default::default(),
             flags: [if reduced { 1.0 } else { 0.0 }, 1.0, 0.0, 0.0],
         }
     }
@@ -1833,6 +2104,15 @@ fn d2d_color(c: [u8; 3]) -> D2D1_COLOR_F {
     }
 }
 
+/// A theme colour pulled towards the backdrop by `weight`, the same mix the
+/// GDI painter uses for the disabled timing pill (`blended`): foreground
+/// weight, then background. `weight` 1 is the colour itself, 0 the base.
+fn dimmed(c: [u8; 3], weight: f32, base: [u8; 3]) -> D2D1_COLOR_F {
+    let a = weight.clamp(0.0, 1.0);
+    let mix = |f: u8, b: u8| (f as f32 * a + b as f32 * (1.0 - a)).round() as u8;
+    d2d_color([mix(c[0], base[0]), mix(c[1], base[1]), mix(c[2], base[2])])
+}
+
 fn blob_bytes(blob: &ID3DBlob) -> &[u8] {
     unsafe {
         std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize())
@@ -1845,17 +2125,93 @@ fn blob_text(blob: &ID3DBlob) -> String {
         .to_string()
 }
 
-/// Compile one entry point of [`LIQUID_HLSL`] with D3DCompile.
-fn compile_stage(entry: &'static [u8], target: &'static [u8]) -> Result<ID3DBlob, String> {
-    compile_source(LIQUID_HLSL.as_bytes(), c"liquid.hlsl", entry, target)
+/// Compiled DXBC bytecode, cached for the process lifetime.
+///
+/// `D3DCompile` takes seconds on the liquid shader, and every fullscreen open
+/// used to create a fresh session and recompile the same static source: the
+/// 4-10 s stall before the presenter came up. The bytecode is immutable data,
+/// so one compile serves every session (and every test in the process).
+type StageCache = OnceLock<Result<Vec<u8>, String>>;
+
+static LIQUID_VS: StageCache = OnceLock::new();
+static LIQUID_PS: StageCache = OnceLock::new();
+static COMPOSITE_VS: StageCache = OnceLock::new();
+static COMPOSITE_PS: StageCache = OnceLock::new();
+
+/// Compile `entry`/`target` once and hand out the cached bytecode. A failed
+/// compile is cached too: the source is static, so retrying cannot succeed.
+fn cached_stage(
+    cache: &'static StageCache,
+    src: &[u8],
+    file: &CStr,
+    entry: &'static [u8],
+    target: &'static [u8],
+) -> Result<&'static [u8], String> {
+    let result = cache.get_or_init(|| {
+        let started = Instant::now();
+        let blob = compile_source(src, file, entry, target)?;
+        let bytes = blob_bytes(&blob).to_vec();
+        crate::trace(&format!(
+            "d3d11 shader {} {} {} compiled: {} bytes in {:.1} ms",
+            file.to_string_lossy(),
+            String::from_utf8_lossy(&entry[..entry.len() - 1]),
+            String::from_utf8_lossy(&target[..target.len() - 1]),
+            bytes.len(),
+            started.elapsed().as_secs_f32() * 1000.0,
+        ));
+        Ok(bytes)
+    });
+    match result {
+        Ok(bytes) => Ok(bytes),
+        Err(err) => Err(err.clone()),
+    }
 }
 
-/// Compile one entry point of [`COMPOSITE_HLSL`] with D3DCompile.
+/// Compile (or fetch from cache) one entry point of [`LIQUID_HLSL`].
+fn compile_stage(entry: &'static [u8], target: &'static [u8]) -> Result<&'static [u8], String> {
+    let cache = if entry == b"VSMain\0" && target == b"vs_5_0\0" {
+        &LIQUID_VS
+    } else if entry == b"PSMain\0" && target == b"ps_5_0\0" {
+        &LIQUID_PS
+    } else {
+        return Err("unsupported liquid shader stage".into());
+    };
+    cached_stage(cache, LIQUID_HLSL.as_bytes(), c"liquid.hlsl", entry, target)
+}
+
+/// Compile (or fetch from cache) one entry point of [`COMPOSITE_HLSL`].
 fn compile_composite_stage(
     entry: &'static [u8],
     target: &'static [u8],
-) -> Result<ID3DBlob, String> {
-    compile_source(COMPOSITE_HLSL.as_bytes(), c"composite.hlsl", entry, target)
+) -> Result<&'static [u8], String> {
+    let cache = if entry == b"VSMain\0" && target == b"vs_5_0\0" {
+        &COMPOSITE_VS
+    } else if entry == b"PSMain\0" && target == b"ps_5_0\0" {
+        &COMPOSITE_PS
+    } else {
+        return Err("unsupported composite shader stage".into());
+    };
+    cached_stage(
+        cache,
+        COMPOSITE_HLSL.as_bytes(),
+        c"composite.hlsl",
+        entry,
+        target,
+    )
+}
+
+/// Compile every stage ahead of the first fullscreen open. Runs on a
+/// background thread while the island is on screen, so opening fullscreen
+/// never pays for `D3DCompile` at all: the cache is already warm.
+pub fn prewarm_shaders() {
+    for (entry, target) in [
+        (b"VSMain\0" as &'static [u8], b"vs_5_0\0" as &'static [u8]),
+        (b"PSMain\0", b"ps_5_0\0"),
+    ] {
+        let _ = compile_stage(entry, target);
+        let _ = compile_composite_stage(entry, target);
+    }
+    crate::trace("d3d11 shader cache warm");
 }
 
 fn compile_source(
@@ -1934,30 +2290,29 @@ struct Liquid {
     cbuffer: ID3D11Buffer,
     raster: ID3D11RasterizerState,
     blend: ID3D11BlendState,
+    /// Linear, mirrored sampling for the cover art (the preview's texture
+    /// wrap), and the 1x1 texture bound when there is no cover.
+    art_sampler: ID3D11SamplerState,
+    art_fallback: ID3D11ShaderResourceView,
+    /// The current cover's view, or the fallback.
+    art_srv: ID3D11ShaderResourceView,
+    /// Generation of the cover `art_srv` was built from.
+    art_gen: u64,
+    /// Whether `art_srv` holds a real cover (the shader's `flags.z`).
+    art_ready: bool,
 }
 
 impl Liquid {
     fn new(device: &ID3D11Device) -> Result<Self, String> {
+        // Cached DXBC: only the first session in the process pays D3DCompile.
         let vs_code = compile_stage(b"VSMain\0", b"vs_5_0\0")?;
         let ps_code = compile_stage(b"PSMain\0", b"ps_5_0\0")?;
         let mut vs: Option<ID3D11VertexShader> = None;
         let mut ps: Option<ID3D11PixelShader> = None;
-        unsafe {
-            device.CreateVertexShader(
-                blob_bytes(&vs_code),
-                None::<&ID3D11ClassLinkage>,
-                Some(&mut vs),
-            )
-        }
-        .map_err(|err| format!("CreateVertexShader: {err}"))?;
-        unsafe {
-            device.CreatePixelShader(
-                blob_bytes(&ps_code),
-                None::<&ID3D11ClassLinkage>,
-                Some(&mut ps),
-            )
-        }
-        .map_err(|err| format!("CreatePixelShader: {err}"))?;
+        unsafe { device.CreateVertexShader(vs_code, None::<&ID3D11ClassLinkage>, Some(&mut vs)) }
+            .map_err(|err| format!("CreateVertexShader: {err}"))?;
+        unsafe { device.CreatePixelShader(ps_code, None::<&ID3D11ClassLinkage>, Some(&mut ps)) }
+            .map_err(|err| format!("CreatePixelShader: {err}"))?;
         let desc = D3D11_BUFFER_DESC {
             ByteWidth: std::mem::size_of::<LiquidParams>() as u32,
             Usage: D3D11_USAGE_DYNAMIC,
@@ -1971,6 +2326,32 @@ impl Liquid {
             .map_err(|err| format!("CreateBuffer(constant): {err}"))?;
         // One triangle covers the screen; no culling, no depth, no scissor.
         let raster = fullscreen_raster(device)?;
+        let sampler_desc = D3D11_SAMPLER_DESC {
+            Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+            AddressU: D3D11_TEXTURE_ADDRESS_MIRROR,
+            AddressV: D3D11_TEXTURE_ADDRESS_MIRROR,
+            AddressW: D3D11_TEXTURE_ADDRESS_MIRROR,
+            MipLODBias: 0.0,
+            MaxAnisotropy: 1,
+            ComparisonFunc: D3D11_COMPARISON_NEVER,
+            BorderColor: [0.0; 4],
+            MinLOD: 0.0,
+            MaxLOD: f32::MAX,
+        };
+        let mut art_sampler: Option<ID3D11SamplerState> = None;
+        unsafe { device.CreateSamplerState(&sampler_desc, Some(&mut art_sampler)) }
+            .map_err(|err| format!("CreateSamplerState(art): {err}"))?;
+        // Bind something at t0 even without a cover: the shader's procedural
+        // branch never samples it, but a null binding is the kind of state the
+        // AMD driver dislikes.
+        let art_fallback = upload_art(
+            device,
+            &Artwork {
+                width: 1,
+                height: 1,
+                pixels: vec![0xFF20_2028],
+            },
+        )?;
         // Opaque: no blending, every channel written. The factors are the
         // identity even though blending is off: a zeroed descriptor carries
         // invalid D3D11_BLEND values and the AMD driver then drops the draw.
@@ -1998,7 +2379,45 @@ impl Liquid {
             cbuffer: cbuffer.ok_or("CreateBuffer: none")?,
             raster,
             blend: blend.ok_or("CreateBlendState: none")?,
+            art_sampler: art_sampler.ok_or("CreateSamplerState(art): none")?,
+            art_fallback: art_fallback.clone(),
+            art_srv: art_fallback,
+            art_gen: 0,
+            art_ready: false,
         })
+    }
+
+    /// Re-upload the cover when the UI thread published a new one. Called once
+    /// per frame on the render thread: an unchanged generation costs one
+    /// atomic load, and the texture is rebuilt only on a track change.
+    fn sync_art(&mut self, device: &ID3D11Device, cell: &ArtCell) {
+        let Some((generation, art)) = cell.load_if_newer(self.art_gen) else {
+            return;
+        };
+        self.art_gen = generation;
+        match art {
+            Some(art) => match upload_art(device, &art) {
+                Ok(srv) => {
+                    crate::trace(&format!(
+                        "d3d11 cover uploaded {}x{} gen={generation}",
+                        art.width, art.height
+                    ));
+                    self.art_srv = srv;
+                    self.art_ready = true;
+                }
+                Err(err) => {
+                    crate::trace(&format!(
+                        "d3d11 cover upload failed: {err}; using the procedural look"
+                    ));
+                    self.art_srv = self.art_fallback.clone();
+                    self.art_ready = false;
+                }
+            },
+            None => {
+                self.art_srv = self.art_fallback.clone();
+                self.art_ready = false;
+            }
+        }
     }
 
     /// Draw the fullscreen triangle into `rtv` and leave the render target
@@ -2008,9 +2427,11 @@ impl Liquid {
         &self,
         context: &ID3D11DeviceContext,
         rtv: &ID3D11RenderTargetView,
-        params: LiquidParams,
+        mut params: LiquidParams,
         size: (u32, u32),
     ) -> Result<(), String> {
+        // flags.z tells the shader whether t0 is a real cover or the fallback.
+        params.flags[2] = if self.art_ready { 1.0 } else { 0.0 };
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         unsafe {
             context.Map(
@@ -2041,6 +2462,9 @@ impl Liquid {
             let cb = [Some(self.cbuffer.clone())];
             context.VSSetConstantBuffers(0, Some(&cb));
             context.PSSetConstantBuffers(0, Some(&cb));
+            // t0/s0: the cover art, or the 1x1 fallback when there is none.
+            context.PSSetShaderResources(0, Some(&[Some(self.art_srv.clone())]));
+            context.PSSetSamplers(0, Some(&[Some(self.art_sampler.clone())]));
             // Explicit opaque state, with every sample enabled: a zero sample
             // mask silently drops all writes.
             context.OMSetBlendState(&self.blend, None, u32::MAX);
@@ -2050,6 +2474,43 @@ impl Liquid {
         }
         Ok(())
     }
+}
+
+/// Upload a decoded cover as a BGRA texture and return its view.
+///
+/// [`Artwork`] words are `0xAARRGGBB`, which in little-endian memory is exactly
+/// B, G, R, A: the byte order `DXGI_FORMAT_B8G8R8A8_UNORM` expects, with the
+/// decoder's top-down rows. One immutable texture per cover; the next track
+/// replaces it.
+fn upload_art(device: &ID3D11Device, art: &Artwork) -> Result<ID3D11ShaderResourceView, String> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: art.width,
+        Height: art.height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_IMMUTABLE,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let data = D3D11_SUBRESOURCE_DATA {
+        pSysMem: art.pixels.as_ptr() as *const c_void,
+        SysMemPitch: art.width * 4,
+        SysMemSlicePitch: 0,
+    };
+    let mut texture: Option<ID3D11Texture2D> = None;
+    unsafe { device.CreateTexture2D(&desc, Some(&data), Some(&mut texture)) }
+        .map_err(|err| format!("CreateTexture2D(art): {err}"))?;
+    let texture = texture.ok_or("CreateTexture2D(art): none")?;
+    let mut srv: Option<ID3D11ShaderResourceView> = None;
+    unsafe { device.CreateShaderResourceView(&texture, None, Some(&mut srv)) }
+        .map_err(|err| format!("CreateShaderResourceView(art): {err}"))?;
+    srv.ok_or_else(|| "CreateShaderResourceView(art): none".to_string())
 }
 
 /// The text-layer composite: one fullscreen triangle that samples the layer
@@ -2064,26 +2525,15 @@ struct Composite {
 
 impl Composite {
     fn new(device: &ID3D11Device) -> Result<Self, String> {
+        // Cached DXBC: shared with every other session in the process.
         let vs_code = compile_composite_stage(b"VSMain\0", b"vs_5_0\0")?;
         let ps_code = compile_composite_stage(b"PSMain\0", b"ps_5_0\0")?;
         let mut vs: Option<ID3D11VertexShader> = None;
         let mut ps: Option<ID3D11PixelShader> = None;
-        unsafe {
-            device.CreateVertexShader(
-                blob_bytes(&vs_code),
-                None::<&ID3D11ClassLinkage>,
-                Some(&mut vs),
-            )
-        }
-        .map_err(|err| format!("CreateVertexShader(composite): {err}"))?;
-        unsafe {
-            device.CreatePixelShader(
-                blob_bytes(&ps_code),
-                None::<&ID3D11ClassLinkage>,
-                Some(&mut ps),
-            )
-        }
-        .map_err(|err| format!("CreatePixelShader(composite): {err}"))?;
+        unsafe { device.CreateVertexShader(vs_code, None::<&ID3D11ClassLinkage>, Some(&mut vs)) }
+            .map_err(|err| format!("CreateVertexShader(composite): {err}"))?;
+        unsafe { device.CreatePixelShader(ps_code, None::<&ID3D11ClassLinkage>, Some(&mut ps)) }
+            .map_err(|err| format!("CreatePixelShader(composite): {err}"))?;
         let sampler_desc = D3D11_SAMPLER_DESC {
             Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
             AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
@@ -2186,6 +2636,7 @@ const LAYOUT_CACHE: usize = 24;
 struct TextEngine {
     factory: IDWriteFactory,
     family: Vec<u16>,
+    lyric_family: Vec<u16>,
     locale: Vec<u16>,
     formats: Vec<TextSlot>,
     layouts: Vec<LayoutSlot>,
@@ -2212,6 +2663,7 @@ impl TextEngine {
                 return Ok(Self {
                     factory,
                     family,
+                    lyric_family: wide("Bahnschrift"),
                     locale,
                     formats: vec![TextSlot {
                         px: 12,
@@ -2236,7 +2688,11 @@ impl TextEngine {
         }
         let format = unsafe {
             self.factory.CreateTextFormat(
-                PCWSTR::from_raw(self.family.as_ptr()),
+                PCWSTR::from_raw(if weight == 700 {
+                    self.lyric_family.as_ptr()
+                } else {
+                    self.family.as_ptr()
+                }),
                 None::<&IDWriteFontCollection>,
                 DWRITE_FONT_WEIGHT(weight),
                 DWRITE_FONT_STYLE_NORMAL,
@@ -2603,6 +3059,29 @@ mod tests {
         assert_eq!(q_phase(MotionPhase::Idle), MotionPhase::Idle);
     }
 
+    /// The timing pill is live only where it can switch planes, the same
+    /// predicate the UI gates clicks on: a greyed pill is never clickable and
+    /// a live one is never inert.
+    #[test]
+    fn the_timing_pill_is_enabled_only_when_it_can_switch() {
+        use crate::timing::RenderMode;
+        assert!(timing_pill_enabled(RenderMode::Line, true));
+        assert!(timing_pill_enabled(RenderMode::Forced, true));
+        assert!(!timing_pill_enabled(RenderMode::Line, false));
+        assert!(!timing_pill_enabled(RenderMode::Forced, false));
+        assert!(!timing_pill_enabled(RenderMode::Word, true));
+        assert!(!timing_pill_enabled(RenderMode::Reading, true));
+    }
+
+    /// The approximate marker is placed from the drawn run, never inside it:
+    /// its origin is always past the text's right edge.
+    #[test]
+    fn the_status_marker_sits_outside_the_measured_text() {
+        for (half, px) in [(0.0, 10.0), (120.0, 48.0), (360.0, 190.0)] {
+            assert!(status_origin(640.0, half, px) > 640.0 + half);
+        }
+    }
+
     /// The 3.4b split: the text layer is keyed on the text state alone. The
     /// backdrop advancing (drift, ripple phase, bass) must never repaint it,
     /// while a text change must. The exhaustive destructure is the guard:
@@ -2775,6 +3254,28 @@ mod tests {
         );
     }
 
+    /// The cover handoff: a new generation carries the latest cover, an old
+    /// one is not re-read, and clearing the cover is itself a generation.
+    #[test]
+    fn the_art_cell_hands_the_latest_cover_across_generations() {
+        let cell = ArtCell::new();
+        assert!(cell.load_if_newer(0).is_none(), "nothing published yet");
+        let cover = Artwork {
+            width: 1,
+            height: 1,
+            pixels: vec![0xFF11_2233],
+        };
+        cell.store(Some(cover.clone()));
+        let (gen, art) = cell.load_if_newer(0).expect("a cover");
+        assert_eq!(gen, 1);
+        assert_eq!(art.expect("a cover").pixels, cover.pixels);
+        assert!(cell.load_if_newer(gen).is_none(), "already seen");
+        cell.store(None);
+        let (gen, art) = cell.load_if_newer(gen).expect("a clear");
+        assert!(art.is_none());
+        assert!(cell.load_if_newer(gen).is_none(), "the clear was seen too");
+    }
+
     /// The DWrite measurement is a real text measurement: wider at a bigger
     /// size, and the 2.3 ladder picks a rung where the text actually fits.
     #[test]
@@ -2838,6 +3339,24 @@ mod tests {
         compile_composite_stage(b"PSMain\0", b"ps_5_0\0").expect("pixel shader");
     }
 
+    /// The DXBC cache really caches: the second call hands back the same
+    /// bytes instead of recompiling. Pointer identity is the proof - a
+    /// recompile would allocate a fresh vector. This is the per-open stall:
+    /// every fullscreen toggle used to pay `D3DCompile` again.
+    #[test]
+    fn compiled_stages_are_cached_not_recompiled() {
+        let stages: [(&'static [u8], &'static [u8]); 2] =
+            [(b"VSMain\0", b"vs_5_0\0"), (b"PSMain\0", b"ps_5_0\0")];
+        for (entry, target) in stages {
+            let first = compile_stage(entry, target).expect("liquid stage");
+            let second = compile_stage(entry, target).expect("liquid stage");
+            assert_eq!(first.as_ptr(), second.as_ptr(), "liquid recompiled");
+            let first = compile_composite_stage(entry, target).expect("composite stage");
+            let second = compile_composite_stage(entry, target).expect("composite stage");
+            assert_eq!(first.as_ptr(), second.as_ptr(), "composite recompiled");
+        }
+    }
+
     /// The whole liquid pass on a real device, read back: the shader, the
     /// constant buffer, the states and the fullscreen triangle all have to work
     /// together before a single pixel changes. Skips without a D3D11 device.
@@ -2850,8 +3369,8 @@ mod tests {
             eprintln!("skipping: no D3D11 hardware device");
             return;
         };
-        let liquid = Liquid::new(&device).expect("pipeline");
-        let size = (64u32, 36u32);
+        let mut liquid = Liquid::new(&device).expect("pipeline");
+        let size = (160u32, 90u32);
         let desc = D3D11_TEXTURE2D_DESC {
             Width: size.0,
             Height: size.1,
@@ -2881,10 +3400,7 @@ mod tests {
             LiquidParams::new(palette, 0.7, 0.5, 0.4, size.0 as f32 / size.1 as f32, false);
         let mut rtv: Option<ID3D11RenderTargetView> = None;
         unsafe { device.CreateRenderTargetView(&target, None, Some(&mut rtv)) }.expect("rtv");
-        liquid
-            .draw(&context, &rtv.expect("rtv"), params, size)
-            .expect("draw");
-
+        let rtv = rtv.expect("rtv");
         // Read back through a staging copy.
         let mut stage_desc = desc;
         stage_desc.Usage = D3D11_USAGE_STAGING;
@@ -2893,28 +3409,199 @@ mod tests {
         let mut staging: Option<ID3D11Texture2D> = None;
         unsafe { device.CreateTexture2D(&stage_desc, None, Some(&mut staging)) }.expect("staging");
         let staging = staging.expect("staging");
-        unsafe { context.CopyResource(&staging, &target) };
-        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        unsafe { context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }.expect("map");
-        let mut max = 0u8;
-        let mut lit = 0;
-        for y in 0..size.1 as usize {
-            let row = unsafe {
-                std::slice::from_raw_parts(
-                    (mapped.pData as *const u8).add(y * mapped.RowPitch as usize),
-                    size.0 as usize * 4,
-                )
-            };
-            for px in row.chunks_exact(4) {
-                max = max.max(px[0]).max(px[1]).max(px[2]);
-                if px[..3].iter().any(|&c| c > 0) {
-                    lit += 1;
-                }
+        let readback = |liquid: &Liquid, params| {
+            liquid.draw(&context, &rtv, params, size).expect("draw");
+            let mut pixels = Vec::new();
+            unsafe { context.CopyResource(&staging, &target) };
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            unsafe { context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }.expect("map");
+            for y in 0..size.1 as usize {
+                let row = unsafe {
+                    std::slice::from_raw_parts(
+                        (mapped.pData as *const u8).add(y * mapped.RowPitch as usize),
+                        size.0 as usize * 4,
+                    )
+                };
+                pixels.extend_from_slice(row);
+            }
+            unsafe { context.Unmap(&staging, 0) };
+            pixels
+        };
+        assert!(readback(&liquid, params)
+            .chunks_exact(4)
+            .any(|px| px[..3].iter().any(|v| *v > 20)));
+        for index in crate::themes::SPEAKER..=crate::themes::NORDIC_AURORA {
+            let mut p = LiquidParams::new(
+                crate::themes::theme(index)
+                    .gradient
+                    .map(crate::palette::pack),
+                0.,
+                1.,
+                0.,
+                size.0 as f32 / size.1 as f32,
+                false,
+            );
+            p.flags[3] = index as f32;
+            p.reaction = Reaction::from(crate::waves::Frame {
+                bands: [0.55, 0.36, 0.2, 0.72],
+                wave: [3.6, 5.4, 0., 1.2],
+                bands6: [0.5, 0.3, 0.6, 0.4, 0.2, 0.8],
+                onsets: [0.4; crate::beat::BANDS],
+                echo_life: [0.6; crate::beat::BANDS],
+                echo_amp: [0.5; crate::beat::BANDS],
+                ..crate::waves::Frame::default()
+            });
+            let bass = readback(&liquid, p);
+
+            for impulse in [0.2, 0.8] {
+                // The impulse drives the legacy themes; the six-band levels
+                // drive every new preview theme. Move both so every index is
+                // exercised through a uniform it actually reads.
+                p.reaction.bands[3] = impulse;
+                p.reaction.levels = [[impulse; 4]; 2];
+                let other = readback(&liquid, p);
+                assert!(
+                    bass.iter()
+                        .zip(&other)
+                        .filter(|(a, b)| a.abs_diff(**b) > 4)
+                        .count()
+                        > bass.len() / 1000,
+                    "theme {index}"
+                );
+            }
+            p.flags[0] = 1.;
+            let still = readback(&liquid, p);
+            assert!(still.chunks_exact(4).all(|px| px == &still[..4]));
+        }
+
+        // flags.z is the cover-art flag, and the album-art look is its only
+        // reader: every legacy look (0..=6) must be pixel-identical whichever
+        // way it is set. This is the guard against a legacy theme quietly
+        // reading it as elapsed seconds again.
+        for index in 0..=crate::themes::PRISMATIC_SILK {
+            let mut p = LiquidParams::new(
+                crate::themes::theme(index)
+                    .gradient
+                    .map(crate::palette::pack),
+                0.7,
+                0.5,
+                0.4,
+                size.0 as f32 / size.1 as f32,
+                false,
+            );
+            p.flags[3] = index as f32;
+            p.flags[2] = 0.;
+            let without = readback(&liquid, p);
+            p.flags[2] = 1.;
+            let with = readback(&liquid, p);
+            assert_eq!(without, with, "flags.z is album-art only (theme {index})");
+        }
+
+        let tide = |levels| {
+            let mut p = LiquidParams::new(
+                crate::themes::THEMES[crate::themes::TIDE]
+                    .gradient
+                    .map(crate::palette::pack),
+                0.7,
+                1.,
+                0.,
+                size.0 as f32 / size.1 as f32,
+                false,
+            );
+            p.flags[3] = crate::themes::TIDE as f32;
+            p.pools = crate::mist::pools(p.motion[3], p.motion[0], levels);
+            readback(&liquid, p)
+        };
+        let idle = tide([0.; 3]);
+
+        for i in 0..3 {
+            let mut levels = [0.; 3];
+            levels[i] = 1.;
+            let frame = tide(levels);
+            assert!(
+                frame
+                    .iter()
+                    .zip(&idle)
+                    .filter(|(a, b)| a.abs_diff(**b) > 15)
+                    .count()
+                    > frame.len() / 100
+            );
+            let row = (size.1 / 2 * size.0 * 4) as usize;
+            assert!(frame[row..row + size.0 as usize * 4]
+                .chunks_exact(4)
+                .all(|px| px[..3].iter().all(|v| *v < 85)));
+        }
+
+        // Cover art: the album-art look samples t0, the generation handoff
+        // re-uploads once, and clearing the cover returns to the procedural
+        // look. Red and blue halves make "the texture is really sampled"
+        // visible in the readback.
+        //
+        // A presenter that just started has uploaded nothing, while the
+        // ArtCell may already hold a cover decoded while the mini island was
+        // showing. Starting at 0 is what guarantees that cover is uploaded on
+        // the first fullscreen frame instead of being skipped as "seen".
+        assert_eq!(liquid.art_gen, 0, "a fresh presenter has uploaded nothing");
+        let art = ArtCell::new();
+        // The size Chrome really serves for a YouTube cover: it must upload
+        // like any other thumbnail (see `d3d11 cover uploaded 150x83`).
+        let mut pixels = Vec::with_capacity(150 * 83);
+        for _ in 0..83 {
+            for x in 0..150 {
+                pixels.push(if x < 75 { 0xFFFF_0000 } else { 0xFF00_00FF });
             }
         }
-        unsafe { context.Unmap(&staging, 0) };
-        assert!(lit > 0, "the liquid pass drew nothing");
-        assert!(max > 20, "the liquid pass drew black (max {max})");
+        art.store(Some(Artwork {
+            width: 150,
+            height: 83,
+            pixels,
+        }));
+        assert!(
+            art.load_if_newer(0).is_some_and(|(gen, _)| gen >= 1),
+            "the cell already has a cover before the session starts"
+        );
+        let mut p = LiquidParams::new(
+            crate::themes::theme(crate::themes::ALBUM_ART)
+                .gradient
+                .map(crate::palette::pack),
+            0.7,
+            0.5,
+            0.4,
+            size.0 as f32 / size.1 as f32,
+            false,
+        );
+        p.flags[3] = crate::themes::ALBUM_ART as f32;
+        let procedural = readback(&liquid, p);
+        liquid.sync_art(&device, &art);
+        assert!(liquid.art_ready, "the cover uploaded");
+        let covered = readback(&liquid, p);
+        assert!(
+            procedural
+                .iter()
+                .zip(&covered)
+                .filter(|(a, b)| a.abs_diff(**b) > 4)
+                .count()
+                > procedural.len() / 10,
+            "the cover changes the album-art look"
+        );
+        // BGRA: both cover halves must appear, red-dominant and blue-dominant.
+        let red = covered
+            .chunks_exact(4)
+            .map(|px| px[2] as i32 - px[0] as i32)
+            .max()
+            .unwrap();
+        let blue = covered
+            .chunks_exact(4)
+            .map(|px| px[0] as i32 - px[2] as i32)
+            .max()
+            .unwrap();
+        assert!(red > 60 && blue > 60, "both halves sampled: {red} {blue}");
+        // The generation was consumed: nothing re-uploads until it moves.
+        assert!(art.load_if_newer(liquid.art_gen).is_none());
+        art.store(None);
+        liquid.sync_art(&device, &art);
+        assert!(!liquid.art_ready, "clearing the cover clears the flag");
+        assert_eq!(readback(&liquid, p), procedural, "back to the stops");
     }
 
     /// The composite pass on a real device, read back: a premultiplied
@@ -3012,6 +3699,38 @@ mod tests {
         }
     }
 
+    /// The six-band frame lands in the two-register arrays in band order, and
+    /// the uniform block stays a whole number of float4 slots.
+    #[test]
+    fn the_reaction_packs_the_six_bands_in_order() {
+        let frame = crate::waves::Frame {
+            bands: [0.5, 0.4, 0.3, 0.2],
+            wave: [1.0, 2.0, 1.0, 0.5],
+            bands6: [0.1, 0.2, 0.3, 0.4, 0.5, 0.6],
+            onsets: [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+            echo_life: [0.6, 0.5, 0.4, 0.3, 0.2, 0.1],
+            echo_amp: [0.0, 0.1, 0.2, 0.3, 0.4, 0.5],
+            impulse: 0.2,
+            phase: 2.0,
+            seconds: 1.0,
+        };
+        let reaction = Reaction::from(frame);
+        assert_eq!(reaction.bands, frame.bands);
+        assert_eq!(reaction.wave, frame.wave);
+        assert_eq!(
+            reaction.levels,
+            [[0.1, 0.2, 0.3, 0.4], [0.5, 0.6, 0.0, 0.0]]
+        );
+        assert_eq!(
+            reaction.onsets,
+            [[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 0.0, 0.0]]
+        );
+        assert_eq!(reaction.echo_life[0], [0.6, 0.5, 0.4, 0.3]);
+        assert_eq!(reaction.echo_amp[1], [0.4, 0.5, 0.0, 0.0]);
+        // The cbuffer is exactly the HLSL register count: 22 float4s.
+        assert_eq!(std::mem::size_of::<LiquidParams>(), 22 * 16);
+    }
+
     /// Reduced motion sends a still, dark gradient: no drift, no ripple, no
     /// bass surge, and the shader flag is set.
     #[test]
@@ -3062,5 +3781,84 @@ mod tests {
         let mist = crate::themes::THEMES[0].gradient.map(crate::palette::pack);
         assert_eq!(palette_or_mist([0; 4]), mist);
         assert_eq!(palette_or_mist([1, 2, 3, 4]), [1, 2, 3, 4]);
+    }
+
+    // --- session readiness -------------------------------------------------
+
+    fn session(
+        ready: mpsc::Receiver<Result<(), String>>,
+        active: bool,
+        alive: bool,
+        age: Duration,
+    ) -> Session {
+        Session {
+            stop: Arc::new(AtomicBool::new(false)),
+            alive: Arc::new(AtomicBool::new(alive)),
+            ready,
+            active,
+            started: Instant::now()
+                .checked_sub(age)
+                .expect("the test process is older than the age"),
+            join: None,
+        }
+    }
+
+    /// A slow init is "starting", not a failure: the UI keeps painting through
+    /// GDI until the render thread says it is up, then stops.
+    #[test]
+    fn a_slow_init_becomes_active_without_latching_a_failure() {
+        let (tx, rx) = mpsc::channel();
+        let mut s = session(rx, false, true, Duration::ZERO);
+        assert_eq!(s.poll(), Event::Starting);
+        assert!(!s.is_active());
+        tx.send(Ok(())).unwrap();
+        assert_eq!(s.poll(), Event::Started);
+        assert!(s.is_active());
+        assert_eq!(s.poll(), Event::Started);
+    }
+
+    /// An init error carries its message and is never mistaken for success.
+    #[test]
+    fn an_init_error_is_reported_with_its_message() {
+        let (tx, rx) = mpsc::channel();
+        let mut s = session(rx, false, true, Duration::ZERO);
+        tx.send(Err("D3D11CreateDevice: no GPU".into())).unwrap();
+        assert_eq!(s.poll(), Event::Failed("D3D11CreateDevice: no GPU".into()));
+        assert!(!s.is_active());
+    }
+
+    /// A thread that exits before reporting ready is a failure, not an
+    /// infinite "starting" state that would pin the UI to a dead surface.
+    #[test]
+    fn a_thread_that_exits_before_ready_is_a_failure() {
+        let (tx, rx) = mpsc::channel::<Result<(), String>>();
+        drop(tx);
+        let mut s = session(rx, false, false, Duration::ZERO);
+        assert!(matches!(s.poll(), Event::Failed(_)));
+    }
+
+    /// A presenter that dies after starting reports it, so the UI can hand the
+    /// surface back to GDI instead of leaving the last frame frozen.
+    #[test]
+    fn a_presenter_that_dies_after_start_reports_died() {
+        let (_tx, rx) = mpsc::channel();
+        let mut s = session(rx, true, false, Duration::ZERO);
+        assert_eq!(s.poll(), Event::Died);
+    }
+
+    /// The watchdog only fires after the generous deadline, so a driver call
+    /// that takes a few seconds is not mistaken for a failure.
+    #[test]
+    fn the_watchdog_gives_up_only_after_the_deadline() {
+        let (_tx, rx) = mpsc::channel();
+        let mut fresh = session(rx, false, true, Duration::from_millis(50));
+        assert_eq!(fresh.poll(), Event::Starting);
+
+        let (_tx, rx) = mpsc::channel();
+        let mut stale = session(rx, false, true, INIT_TIMEOUT + Duration::from_secs(1));
+        match stale.poll() {
+            Event::Failed(message) => assert!(message.contains("did not finish")),
+            other => panic!("expected a watchdog failure, got {other:?}"),
+        }
     }
 }

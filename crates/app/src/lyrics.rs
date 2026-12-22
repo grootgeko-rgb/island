@@ -13,6 +13,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::time::{Duration, Instant};
 
 /// Which script the listener wants to read.
 ///
@@ -149,12 +150,45 @@ const MIN_SCORE: f32 = 1.0;
 /// no timings, no karaoke band.
 const SCORE_SYNCED: f32 = 10.0;
 
+/// Body caps per endpoint: `/api/get` is one record, `/api/search` an array.
+const EXACT_BODY_LIMIT: usize = net::MAX_BODY;
+const SEARCH_BODY_LIMIT: usize = net::SEARCH_MAX_BODY;
+/// One LRCLIB request's budget. The worker is retried separately.
+const REQUEST_TIMEOUT_MS: i32 = 4000;
+/// LRCLIB validates `duration` to 1..=3600 seconds. A longer track is not a
+/// validation error to send: the parameter is simply omitted.
+const MAX_API_DURATION_MS: f64 = 3_600_000.0;
+/// One lookup is tried this many times when the failure was transient.
+const LOOKUP_ATTEMPTS: u32 = 2;
+/// Backoff before the retry. Bounded: a queued track must not wait behind a
+/// long ladder.
+const RETRY_BACKOFF_MS: u64 = 750;
+
 /// Lowercase alphanumerics only, so `"Nee Enna?"` and `"nee enna"` compare equal.
+/// Accented Latin letters fold to their base letter so an NFC "Café" and an
+/// NFD "Cafe\u{301}" from different providers compare equal.
 fn norm(s: &str) -> String {
     s.chars()
         .filter(|c| c.is_alphanumeric())
         .flat_map(|c| c.to_lowercase())
+        .map(fold_accent)
         .collect()
+}
+
+/// Fold the accented Latin letters SMTC and LRCLIB spell differently. Nothing
+/// outside Latin is touched, so Tamil, Devanagari and CJK keep their identity.
+fn fold_accent(c: char) -> char {
+    match c {
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => 'a',
+        'ç' => 'c',
+        'è' | 'é' | 'ê' | 'ë' => 'e',
+        'ì' | 'í' | 'î' | 'ï' => 'i',
+        'ñ' => 'n',
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' => 'o',
+        'ù' | 'ú' | 'û' | 'ü' => 'u',
+        'ý' | 'ÿ' => 'y',
+        other => other,
+    }
 }
 
 /// What fraction of the letters in this text are ASCII?
@@ -318,6 +352,46 @@ const VARIANT_TAGS: [&str; 13] = [
     "reverb",
 ];
 
+/// Split a title at its last dash separator: the tail is a provider
+/// annotation ("Remastered 2011", "Live"), not part of the name. Hyphen, en
+/// dash and em dash all occur in real metadata.
+fn dash_split(title: &str) -> Option<(&str, &str)> {
+    let mut found: Option<(usize, usize)> = None;
+    for sep in [" - ", " – ", " — "] {
+        if let Some(i) = title.rfind(sep) {
+            if found.is_none_or(|(j, _)| i > j) {
+                found = Some((i, sep.len()));
+            }
+        }
+    }
+    found.map(|(i, len)| (&title[..i], &title[i + len..]))
+}
+
+/// The title with parenthetical and dashed decoration removed, as text. Used
+/// for identity checks and for the loosest search variant.
+fn title_core_text(title: &str) -> String {
+    let mut out = String::new();
+    let mut depth = 0u32;
+    for ch in title.chars() {
+        match ch {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    let base = dash_split(&out).map(|(head, _)| head).unwrap_or(&out);
+    base.trim()
+        .trim_end_matches(['-', '–', '—'])
+        .trim()
+        .to_string()
+}
+
+/// The normalized title without decoration, for identity comparisons.
+fn title_core(title: &str) -> String {
+    norm(&title_core_text(title))
+}
+
 /// The bracketed and dashed tails of a title: `(Cover)`, `[Live]`, `- Remix`.
 fn title_segments(title: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -340,7 +414,7 @@ fn title_segments(title: &str) -> Vec<String> {
             _ => {}
         }
     }
-    if let Some((_, suffix)) = title.rsplit_once(" - ") {
+    if let Some((_, suffix)) = dash_split(title) {
         out.push(suffix.to_string());
     }
     out
@@ -368,6 +442,30 @@ fn recording_compatible(c: &Candidate, q: &Query) -> bool {
     (c.duration_ms - q.duration_ms).abs() <= 15_000.0
 }
 
+/// Title evidence. An exact match is full weight. A containment only counts
+/// when the shared text is a significant part of the longer title: a candidate
+/// that merely contains a fragment of the query ("Sera" for "Katchi Sera")
+/// earns nothing, instead of riding the script bonus past the exact match.
+fn title_overlap(qt: &str, ct: &str) -> f32 {
+    if qt == ct {
+        return 5.0;
+    }
+    let (short, long) = if qt.chars().count() <= ct.chars().count() {
+        (qt, ct)
+    } else {
+        (ct, qt)
+    };
+    if !long.contains(short) {
+        return 0.0;
+    }
+    let (s, l) = (short.chars().count(), long.chars().count());
+    if s >= 3 && s * 2 >= l {
+        2.5
+    } else {
+        0.0
+    }
+}
+
 fn score(c: &Candidate, q: &Query) -> f32 {
     let mut identity = 0.0;
 
@@ -388,14 +486,10 @@ fn score(c: &Candidate, q: &Query) -> f32 {
 
     let (qt, qa) = (norm(&q.title), norm(&q.artist));
     let (ct, ca) = (norm(&c.track), norm(&artist_core(&c.artist)));
+    let mut title_points = 0.0;
     if !qt.is_empty() && !ct.is_empty() {
-        identity += if ct == qt {
-            5.0
-        } else if ct.contains(&qt) || qt.contains(&ct) {
-            2.5
-        } else {
-            0.0
-        };
+        title_points = title_overlap(&qt, &ct);
+        identity += title_points;
     }
     if !qa.is_empty() && !ca.is_empty() {
         identity += if ca == qa {
@@ -450,16 +544,24 @@ fn score(c: &Candidate, q: &Query) -> f32 {
         s += 1.0;
     }
     if q.script != Script::Any && identity > 0.0 {
-        if let Some(t) = c.text() {
-            let ratio = latin_ratio(t);
-            // Three bands, not two. "Romanised" and "original script" are nudged
-            // apart; a mixed upload is left alone rather than being classified
-            // by whichever side happens to have one more letter.
-            let wants_latin = q.script == Script::Latin;
-            if ratio >= LATIN_MIN {
-                s += if wants_latin { 4.0 } else { -4.0 };
-            } else if ratio <= NATIVE_MAX {
-                s += if wants_latin { -4.0 } else { 4.0 };
+        // The script preference is a tie-break between records that already
+        // share a significant title token. Applying it to a fragment is how a
+        // Latin-script near-miss used to outrank the exact record.
+        if title_points > 0.0 || qt.is_empty() {
+            if let Some(t) = c.text() {
+                let ratio = latin_ratio(t);
+                // Three bands, not two. "Romanised" and "original script" are
+                // nudged apart; a mixed upload is left alone rather than being
+                // classified by whichever side happens to have one more letter.
+                let wants_latin = q.script == Script::Latin;
+                // Full weight only when the query title is actually present in
+                // the candidate title; a partial overlap gets a nudge.
+                let bonus = if ct.contains(&qt) { 4.0 } else { 1.0 };
+                if ratio >= LATIN_MIN {
+                    s += if wants_latin { bonus } else { -bonus };
+                } else if ratio <= NATIVE_MAX {
+                    s += if wants_latin { -bonus } else { bonus };
+                }
             }
         }
     }
@@ -469,7 +571,7 @@ fn score(c: &Candidate, q: &Query) -> f32 {
 /// The artist without provider decoration ("• 20M plays", "feat. …").
 fn artist_core(artist: &str) -> String {
     let mut s = artist.split('•').next().unwrap_or(artist);
-    for marker in [" feat. ", " feat ", " featuring ", " ft. "] {
+    for marker in [" feat. ", " feat ", " featuring ", " ft. ", " ft "] {
         if let Some((head, _)) = s.split_once(marker) {
             s = head;
         }
@@ -511,16 +613,45 @@ pub fn pick<'a>(cands: &'a [Candidate], q: &Query) -> Option<&'a Candidate> {
     (s >= MIN_SCORE).then_some(c)
 }
 
-/// Start the worker. Requests queue on a channel; a failed spawn simply leaves
-/// a receiver whose sender errors, which the caller already ignores.
-pub fn spawn() -> (Sender<Query>, Receiver<Fetched>) {
+/// Skip superseded requests between blocking network operations.
+pub fn spawn_with_trace(
+    trace: impl Fn(&str) + Send + 'static,
+    current: std::sync::Arc<std::sync::atomic::AtomicU64>,
+) -> (Sender<Query>, Receiver<Fetched>) {
     let (req_tx, req_rx) = channel::<Query>();
     let (res_tx, res_rx) = channel::<Fetched>();
     let _ = std::thread::Builder::new()
         .name("lyrics".into())
         .spawn(move || {
-            for q in req_rx {
-                let result = lookup(&q);
+            while let Ok(first) = req_rx.recv() {
+                // Latest wins: everything already queued behind this request
+                // is obsolete (a newer track or a newer generation).
+                let picked = Instant::now();
+                let (q, dropped) = latest(&req_rx, first);
+                trace(&format!(
+                    "queue drained={} kept_gen={} queue_ms={}",
+                    dropped,
+                    q.generation,
+                    picked.elapsed().as_millis()
+                ));
+                let started = Instant::now();
+                let obsolete =
+                    || current.load(std::sync::atomic::Ordering::Acquire) != q.generation;
+                if obsolete() {
+                    continue;
+                }
+                let result = lookup_with_retry(&q, &trace, &obsolete);
+                if obsolete() {
+                    continue;
+                }
+                trace(&format!(
+                    "request tag={:?} gen={} total_ms={} outcome={:?} failure={}",
+                    q.tag,
+                    q.generation,
+                    started.elapsed().as_millis(),
+                    result.outcome,
+                    result.failure.map(|k| k.label()).unwrap_or("none")
+                ));
                 let fetched = Fetched {
                     tag: q.tag,
                     generation: q.generation,
@@ -535,10 +666,50 @@ pub fn spawn() -> (Sender<Query>, Receiver<Fetched>) {
     (req_tx, res_rx)
 }
 
+/// Latest wins: while a lookup is about to start, every request already queued
+/// behind it is obsolete - the user is on a newer track or a newer generation.
+/// Keeping only the newest turns a burst into one lookup instead of a backlog.
+/// Returns the kept request and how many older ones were dropped.
+fn latest(rx: &Receiver<Query>, first: Query) -> (Query, usize) {
+    let mut kept = first;
+    let mut dropped = 0;
+    while let Ok(newer) = rx.try_recv() {
+        kept = newer;
+        dropped += 1;
+    }
+    (kept, dropped)
+}
+
+/// One lookup, retried with backoff only when the failure was transient.
+/// An oversized body, a parse failure or a 404 would come back identical.
+fn lookup_with_retry(q: &Query, trace: &impl Fn(&str), obsolete: &dyn Fn() -> bool) -> Lookup {
+    let mut attempt = 1;
+    loop {
+        let result = lookup(q, &mut |line| trace(line), obsolete);
+        let transient =
+            result.outcome == Outcome::Failed && result.failure.is_none_or(|kind| kind.transient());
+        if obsolete()
+            || result.failure == Some(net::FailureKind::RateLimited)
+            || !transient
+            || attempt >= LOOKUP_ATTEMPTS
+        {
+            return result;
+        }
+        let delay = RETRY_BACKOFF_MS * u64::from(attempt);
+        trace(&format!(
+            "retry attempt={attempt} delay_ms={delay} failure={}",
+            result.failure.map(|k| k.label()).unwrap_or("unknown")
+        ));
+        std::thread::sleep(Duration::from_millis(delay));
+        attempt += 1;
+    }
+}
+
 /// What one lookup produced.
 struct Lookup {
     lyrics: Option<Lyrics>,
     outcome: Outcome,
+    failure: Option<net::FailureKind>,
 }
 
 /// User corrections first, then the versioned cache, then the network.
@@ -546,28 +717,27 @@ struct Lookup {
 /// A cache file only exists once a lookup succeeded, so a hit is authoritative
 /// and a miss costs one request. Corrections are checked first and are never
 /// versioned away: they are the user's answer, not a cache entry.
-fn lookup(q: &Query) -> Lookup {
+fn lookup(q: &Query, trace: &mut dyn FnMut(&str), obsolete: &dyn Fn() -> bool) -> Lookup {
     if let Some(lyrics) = read_user(q) {
+        trace("cache user-correction hit");
         return Lookup {
             lyrics: Some(lyrics),
             outcome: Outcome::Found,
+            failure: None,
         };
     }
     let path = cache_path(&q.artist, &q.title, q.duration_ms, q.script);
     if !q.refresh {
         if let Some(lyrics) = read_cache(&path) {
+            trace(&format!("cache hit path={}", path.display()));
             return Lookup {
                 lyrics: Some(lyrics),
                 outcome: Outcome::Found,
+                failure: None,
             };
         }
     }
-    let fetched = fetch(q);
-    if fetched.outcome.cacheable() {
-        if let Some(selection) = fetched.selection.as_ref().filter(|s| s.cacheable()) {
-            write_cache(&path, selection);
-        }
-    }
+    let fetched = fetch_with(q, trace, obsolete);
     let lyrics = fetched.selection.as_ref().and_then(|s| {
         let mut lyrics = parse_payload(s.format, &s.text)?;
         // The stored quality is the authority: a word-timed document from a
@@ -575,9 +745,24 @@ fn lookup(q: &Query) -> Lookup {
         lyrics.timing = s.quality;
         Some(lyrics)
     });
+    // A record was chosen but its payload does not parse: that is a parse
+    // failure, never a "found".
+    let (outcome, failure) = if fetched.outcome == Outcome::Found && lyrics.is_none() {
+        (Outcome::Failed, Some(net::FailureKind::Parse))
+    } else {
+        (fetched.outcome, fetched.failure)
+    };
+    // Only a real answer with lyrics is written. A failure is never cached,
+    // and neither is a plain document (see Selection::cacheable).
+    if !obsolete() && outcome.cacheable() {
+        if let Some(selection) = fetched.selection.as_ref().filter(|s| s.cacheable()) {
+            write_cache(&path, selection);
+        }
+    }
     Lookup {
         lyrics,
-        outcome: fetched.outcome,
+        outcome,
+        failure,
     }
 }
 
@@ -595,6 +780,16 @@ pub fn parse_file(path: &std::path::Path) -> Option<Lyrics> {
 /// It used to be sent in milliseconds, which LRCLIB rejects as a validation
 /// error, so every exact lookup failed before it began.
 fn exact_url(q: &Query) -> String {
+    exact_url_with(q, true)
+}
+
+/// The same question without `album_name`, for the 404 fallback: an album
+/// spelled differently upstream must not hide the record.
+fn exact_url_without_album(q: &Query) -> String {
+    exact_url_with(q, false)
+}
+
+fn exact_url_with(q: &Query, album: bool) -> String {
     let mut url = format!(
         "https://lrclib.net/api/get?artist_name={}&track_name={}",
         enc(&q.artist),
@@ -602,13 +797,21 @@ fn exact_url(q: &Query) -> String {
     );
     // Both are optional in the API. Sending an empty album or a zero duration
     // turns a question into a validation error.
-    if !q.album.trim().is_empty() {
+    if album && !q.album.trim().is_empty() {
         url.push_str(&format!("&album_name={}", enc(&q.album)));
     }
-    if q.duration_ms > 0.0 {
+    // LRCLIB validates duration to 3600 s; a longer value is omitted rather
+    // than sent as a guaranteed rejection.
+    if q.duration_ms > 0.0 && q.duration_ms <= MAX_API_DURATION_MS {
         url.push_str(&format!("&duration={}", seconds(q.duration_ms)));
     }
     url
+}
+
+/// Only a 404 can mean "the album name was the problem": a timeout or a 5xx
+/// says nothing about the album, and without an album there is nothing to drop.
+fn should_retry_without_album(response: &net::Response, q: &Query) -> bool {
+    matches!(response, net::Response::Error(404)) && !q.album.trim().is_empty()
 }
 
 /// Milliseconds as the seconds string LRCLIB expects, with millisecond
@@ -628,6 +831,16 @@ fn search_url(q: &Query) -> String {
     format!(
         "https://lrclib.net/api/search?q={}",
         enc(format!("{} {}", q.artist, q.title).trim())
+    )
+}
+
+/// The structured search: LRCLIB can match the artist and track fields
+/// separately, which is what to fall back to when free text ranks nothing.
+fn search_structured_url(artist: &str, title: &str) -> String {
+    format!(
+        "https://lrclib.net/api/search?artist_name={}&track_name={}",
+        enc(artist),
+        enc(title)
     )
 }
 
@@ -685,6 +898,7 @@ impl Selection {
 struct Fetch {
     selection: Option<Selection>,
     outcome: Outcome,
+    failure: Option<net::FailureKind>,
 }
 
 /// Exact lookup first, then a search whose results are scored.
@@ -700,21 +914,49 @@ struct Fetch {
 /// A free-text search for an Indian film song returns the same song in every
 /// language it was dubbed into, so accepting any higher-scoring result there
 /// would trade Tamil lyrics for Telugu ones - worse than doing nothing.
-fn fetch(q: &Query) -> Fetch {
-    fetch_with(q, &mut |_| {})
-}
-
-fn fetch_with(q: &Query, trace: &mut dyn FnMut(&str)) -> Fetch {
-    let exact_response = net::get(&exact_url(q), 4000);
+fn fetch_with(q: &Query, trace: &mut dyn FnMut(&str), obsolete: &dyn Fn() -> bool) -> Fetch {
+    let timed_get = |url: &str, limit| {
+        let started = Instant::now();
+        let response = net::get_limited(url, REQUEST_TIMEOUT_MS, limit, obsolete);
+        (response, started.elapsed().as_millis())
+    };
+    let exact_request = exact_url(q);
+    let (exact_response, exact_ms) = timed_get(&exact_request, EXACT_BODY_LIMIT);
     trace(&format!(
         "exact {} {}",
-        exact_url(q),
+        exact_request,
         exact_response.label()
     ));
-    let exact = candidates_of(&exact_response);
+    trace_http(trace, "exact", &exact_request, &exact_response, exact_ms);
+    let mut exact = candidates_of(&exact_response);
+    let mut exact_responses = vec![exact_response];
+
+    // A 404 with an album in the query may simply mean the album is spelled
+    // differently upstream. Ask the same artist/title/length question once
+    // more without it - a general fallback, not a track rule.
+    if !obsolete() && should_retry_without_album(&exact_responses[0], q) {
+        let retry_request = exact_url_without_album(q);
+        let (retry_response, retry_ms) = timed_get(&retry_request, EXACT_BODY_LIMIT);
+        trace(&format!(
+            "exact retry {} {}",
+            retry_request,
+            retry_response.label()
+        ));
+        trace_http(
+            trace,
+            "exact-retry",
+            &retry_request,
+            &retry_response,
+            retry_ms,
+        );
+        exact.extend(candidates_of(&retry_response));
+        exact_responses.push(retry_response);
+    }
+
     trace(&format!("exact: {} candidate(s)", exact.len()));
     for c in &exact {
         trace(&describe(c, q));
+        trace_verdict(trace, c, q);
     }
 
     let exact_pick = pick(&exact, q);
@@ -722,60 +964,143 @@ fn fetch_with(q: &Query, trace: &mut dyn FnMut(&str)) -> Fetch {
         let close = q.duration_ms <= 0.0
             || c.duration_ms <= 0.0
             || (c.duration_ms - q.duration_ms).abs() <= 2_000.0;
-        if close && acceptable(c.text().unwrap_or(""), q.script) {
+        if close && c.synced.is_some() && acceptable(c.text().unwrap_or(""), q.script) {
+            let selection = select(c, q);
+            trace_chosen(trace, selection.as_ref());
             return Fetch {
-                selection: select(c, q),
+                selection,
                 outcome: Outcome::Found,
+                failure: None,
             };
         }
     }
 
-    let search_response = net::get(&search_url(q), 4000);
-    trace(&format!(
-        "search {} {}",
-        search_url(q),
-        search_response.label()
-    ));
-    let found = candidates_of(&search_response);
-    trace(&format!("search: {} candidate(s)", found.len()));
-    for c in &found {
-        trace(&describe(c, q));
+    let mut found: Vec<Candidate> = Vec::new();
+    let mut search_responses: Vec<net::Response> = Vec::new();
+    for (tier, request) in search_tiers(q) {
+        if obsolete()
+            || exact_responses
+                .iter()
+                .chain(&search_responses)
+                .any(|r| matches!(r, net::Response::Error(429)))
+        {
+            break;
+        }
+        let (response, ms) = timed_get(&request, SEARCH_BODY_LIMIT);
+        trace(&format!("search {} {}", request, response.label()));
+        trace_http(trace, tier, &request, &response, ms);
+        let cands = candidates_of(&response);
+        trace(&format!("search: {} candidate(s)", cands.len()));
+        let mut usable = 0usize;
+        for c in &cands {
+            trace(&describe(c, q));
+            trace_verdict(trace, c, q);
+            if reject_reason(c, q).is_none() {
+                usable += 1;
+            }
+        }
+        search_responses.push(response);
+        found.extend(cands.into_iter().filter(|c| reject_reason(c, q).is_none()));
+        // A tier that produced nothing usable is what the next, looser tier is
+        // for. Once one lands, further variants would only add noise.
+        if usable > 0
+            || (exact_pick.is_some()
+                && search_responses
+                    .last()
+                    .is_some_and(|r| r.kind().is_some_and(|k| k.transient())))
+        {
+            break;
+        }
     }
 
-    conclude(&exact_response, &search_response, q)
+    let mut responses: Vec<&net::Response> = exact_responses.iter().collect();
+    responses.extend(search_responses.iter());
+    let result = conclude(&exact, &found, q, &responses);
+    trace(&format!(
+        "outcome={:?} failure={}",
+        result.outcome,
+        result.failure.map(|k| k.label()).unwrap_or("none")
+    ));
+    trace_chosen(trace, result.selection.as_ref());
+    result
 }
 
 fn candidates_of(response: &net::Response) -> Vec<Candidate> {
-    response.body().map(candidates).unwrap_or_default()
+    response
+        .body()
+        .and_then(parse_candidates)
+        .unwrap_or_default()
 }
 
-/// Did the provider process the question? A 404 is an answer ("no such
-/// record"); a timeout, 429 or 5xx is not.
-fn answered(response: &net::Response) -> bool {
-    matches!(response, net::Response::Ok(_) | net::Response::Error(404))
+/// Parse a 2xx body. `None` is a parse failure: the body is not the JSON shape
+/// the endpoint promises, so nothing may be concluded from it.
+fn parse_candidates(body: &str) -> Option<Vec<Candidate>> {
+    let text = body.trim();
+    let shaped = if text.starts_with('[') {
+        text.ends_with(']')
+    } else if text.starts_with('{') {
+        text.ends_with('}')
+    } else {
+        text == "null"
+    };
+    shaped.then(|| candidates(text))
+}
+
+/// The first reason any of the questions was not answered. `None` means every
+/// response was a real answer (a 2xx that parses, or a 404) and there is simply
+/// no record.
+fn classify(responses: &[&net::Response]) -> Option<net::FailureKind> {
+    let mut failure = None;
+    for response in responses {
+        let kind = match response {
+            net::Response::Ok(body) => {
+                if parse_candidates(body).is_some() {
+                    continue;
+                }
+                net::FailureKind::Parse
+            }
+            net::Response::Error(404) => continue,
+            other => other.kind().unwrap_or(net::FailureKind::Network),
+        };
+        failure.get_or_insert(kind);
+    }
+    failure
 }
 
 /// The final classification, pure so it can be tested without a network.
 ///
 /// This is the rule that keeps a bad minute from becoming a bad memory: only a
 /// provider answer with no match is `Unavailable`; anything that failed on the
-/// way is `Failed`, which is never cached.
-fn conclude(exact_response: &net::Response, search_response: &net::Response, q: &Query) -> Fetch {
-    let exact = candidates_of(exact_response);
-    let found = candidates_of(search_response);
-    match choose(&exact, &found, q) {
-        Some(c) => Fetch {
-            selection: select(&c, q),
-            outcome: Outcome::Found,
+/// way is `Failed`, which is never cached. A parse failure is a failure, never
+/// a "found nothing".
+fn conclude(
+    exact: &[Candidate],
+    found: &[Candidate],
+    q: &Query,
+    responses: &[&net::Response],
+) -> Fetch {
+    if let Some(c) = choose(exact, found, q) {
+        let selection = select(&c, q);
+        let failure = selection.is_none().then_some(net::FailureKind::Parse);
+        return Fetch {
+            outcome: if failure.is_some() {
+                Outcome::Failed
+            } else {
+                Outcome::Found
+            },
+            selection,
+            failure,
+        };
+    }
+    let failure = classify(responses);
+    Fetch {
+        selection: None,
+        outcome: if failure.is_some() {
+            Outcome::Failed
+        } else {
+            Outcome::Unavailable
         },
-        None if !answered(exact_response) || !answered(search_response) => Fetch {
-            selection: None,
-            outcome: Outcome::Failed,
-        },
-        None => Fetch {
-            selection: None,
-            outcome: Outcome::Unavailable,
-        },
+        failure,
     }
 }
 
@@ -786,17 +1111,93 @@ fn choose(exact: &[Candidate], found: &[Candidate], q: &Query) -> Option<Candida
     let found_pick = pick(found, q);
     match (exact_pick, found_pick) {
         (Some(e), Some(f)) => {
-            // The search may only replace the exact record when it satisfies
-            // the listener's script preference and scores better. The exact
-            // endpoint is keyed by album and length but tolerates ~2 s and has
-            // returned a 194 s record for a 196 s query, so it is not gospel.
-            let replace = acceptable(f.text().unwrap_or(""), q.script) && score(f, q) > score(e, q);
+            // Mixed-script tracks can miss both script thresholds. Only
+            // relax the preference for a close, matching timed upgrade.
+            let original = latin_ratio(e.text().unwrap_or(""));
+            let candidate = latin_ratio(f.text().unwrap_or(""));
+            let timed_upgrade = e.synced.is_none()
+                && f.synced.is_some()
+                && !e.artist.is_empty()
+                && norm(&e.artist) == norm(&f.artist)
+                && norm(&e.track) == norm(&f.track)
+                && e.duration_ms > 0.
+                && (e.duration_ms - f.duration_ms).abs() <= 2000.
+                && (q.duration_ms <= 0. || (q.duration_ms - f.duration_ms).abs() <= 2000.)
+                && (NATIVE_MAX..LATIN_MIN).contains(&original)
+                && (NATIVE_MAX..LATIN_MIN).contains(&candidate)
+                && (original - candidate).abs() < 0.15
+                && reject_reason(f, q).is_none();
+            let replace = (e.synced.is_none() || f.synced.is_some())
+                && (timed_upgrade || acceptable(f.text().unwrap_or(""), q.script))
+                && score(f, q) > score(e, q);
             Some(if replace { f.clone() } else { e.clone() })
         }
         (Some(e), None) => Some(e.clone()),
         (None, Some(f)) => Some(f.clone()),
         (None, None) => None,
     }
+}
+
+/// The search tiers in order: free text (what LRCLIB ranks best), the
+/// structured artist/title pair, then up to two normalized variants that strip
+/// provider decoration. Bounded to four requests.
+fn search_tiers(q: &Query) -> Vec<(&'static str, String)> {
+    let mut tiers: Vec<(&'static str, String)> = vec![("free", search_url(q))];
+    push_tier(
+        &mut tiers,
+        "structured",
+        search_structured_url(&q.artist, &q.title),
+    );
+    let artist = artist_core(&q.artist);
+    let title = title_core_text(&q.title);
+    if artist != q.artist {
+        push_tier(
+            &mut tiers,
+            "artist-core",
+            search_structured_url(&artist, &q.title),
+        );
+    }
+    if !title.is_empty() && norm(&title) != norm(&q.title) {
+        push_tier(
+            &mut tiers,
+            "title-core",
+            search_structured_url(&artist, &title),
+        );
+    }
+    tiers
+}
+
+fn push_tier(tiers: &mut Vec<(&'static str, String)>, name: &'static str, url: String) {
+    if tiers.len() < 4 && !tiers.iter().any(|(_, u)| *u == url) {
+        tiers.push((name, url));
+    }
+}
+
+/// Why a search record is not admissible for this query, or `None`. Duration,
+/// variant tags and title identity are re-applied to every search tier, so a
+/// looser variant search cannot admit a different recording.
+fn reject_reason(c: &Candidate, q: &Query) -> Option<&'static str> {
+    if c.text().is_none() {
+        return Some("no-text");
+    }
+    if !recording_compatible(c, q) {
+        return Some("duration");
+    }
+    let wanted = variants(&q.title);
+    if variants(&c.track).iter().any(|tag| !wanted.contains(tag)) {
+        return Some("variant");
+    }
+    // Identity is satisfied when either the full normalized title or the
+    // undecorated core is a significant overlap. The two forms catch the two
+    // shapes real metadata takes: "Artist - Song" (full title) and
+    // "Song - Remastered 2011" (core).
+    let significant = |a: &str, b: &str| title_overlap(a, b) > 0.0;
+    if !significant(&norm(&q.title), &norm(&c.track))
+        && !significant(&title_core(&q.title), &title_core(&c.track))
+    {
+        return Some("title");
+    }
+    None
 }
 
 /// What the record's timings are worth for this track.
@@ -964,6 +1365,72 @@ fn describe(c: &Candidate, q: &Query) -> String {
     )
 }
 
+fn candidate_id(c: &Candidate) -> String {
+    c.id.map(|id| id.to_string()).unwrap_or_default()
+}
+
+/// Additive trace detail for one HTTP round: sanitized URL, status, bytes,
+/// failure kind and how long it took. The older `exact ...` / `search ...`
+/// lines are kept byte for byte.
+fn trace_http(
+    trace: &mut dyn FnMut(&str),
+    what: &str,
+    url: &str,
+    response: &net::Response,
+    ms: u128,
+) {
+    trace(&format!(
+        "http what={} status={} bytes={} kind={} ms={} url={}",
+        what,
+        response
+            .status()
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "-".into()),
+        response.bytes(),
+        response.kind().map(|k| k.label()).unwrap_or("none"),
+        ms,
+        sanitize_url(url)
+    ));
+}
+
+fn trace_verdict(trace: &mut dyn FnMut(&str), c: &Candidate, q: &Query) {
+    trace(&format!(
+        "cand detail id={} score={:.1} reject={}",
+        candidate_id(c),
+        score(c, q),
+        reject_reason(c, q).unwrap_or("accepted")
+    ));
+}
+
+fn trace_chosen(trace: &mut dyn FnMut(&str), selection: Option<&Selection>) {
+    if let Some(s) = selection {
+        trace(&format!(
+            "chosen id={} format={} quality={} record_duration_ms={:.0}",
+            s.record_id.map(|id| id.to_string()).unwrap_or_default(),
+            s.format.key(),
+            s.quality.label(),
+            s.record_duration_ms
+        ));
+    }
+}
+
+/// A URL with its parameter values elided: the trace keeps which question was
+/// asked (endpoint and parameter names) without repeating every title.
+fn sanitize_url(url: &str) -> String {
+    let Some((base, query)) = url.split_once('?') else {
+        return url.to_string();
+    };
+    let names: Vec<&str> = query
+        .split('&')
+        .filter_map(|pair| pair.split_once('=').map(|(name, _)| name))
+        .collect();
+    if names.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base}?{}", names.join("&"))
+    }
+}
+
 /// Diagnostic entry point for `--lyrics-for` / `--lyrics`: one lookup,
 /// narrating each step so a network failure is visible instead of looking like
 /// "this song has none", and showing which candidate won and why.
@@ -1013,7 +1480,7 @@ pub fn probe(q: &Query) -> Option<Lyrics> {
         }
     }
 
-    let fetched = fetch_with(q, &mut |line| println!("[lyrics] {line}"));
+    let fetched = fetch_with(q, &mut |line| println!("[lyrics] {line}"), &|| false);
     match &fetched.selection {
         Some(sel) => {
             println!(
@@ -1323,6 +1790,41 @@ mod tests {
         assert_eq!(text_from_json(body).as_deref(), Some("[00:01.00]timed"));
     }
 
+    /// Plain lyrics are a real answer: kept in memory and shown when the record
+    /// has no synced document. They are still never cached - a later timed
+    /// upload must be able to replace them.
+    #[test]
+    fn plain_lyrics_stay_available_when_synced_is_absent() {
+        let query = q(Script::Latin);
+        let plain = Candidate {
+            track: "Nee Enna".into(),
+            artist: "Anirudh Ravichander".into(),
+            duration_ms: 194_000.0,
+            synced: None,
+            plain: Some("line one\nline two".into()),
+            ..Default::default()
+        };
+        let selection = select(&plain, &query).expect("a plain selection");
+        assert_eq!(selection.format, PayloadFormat::Plain);
+        assert!(
+            !selection.cacheable(),
+            "plain is kept in memory, never on disk"
+        );
+        let lyrics = parse_payload(selection.format, &selection.text).expect("plain lyrics");
+        assert!(!lyrics.is_synced());
+        assert_eq!(lyrics.lines.len(), 2);
+
+        // A synced document for the same record still wins.
+        let synced = Candidate {
+            synced: Some("[00:01.00]timed".into()),
+            ..plain
+        };
+        assert_eq!(
+            select(&synced, &query).expect("a synced selection").format,
+            PayloadFormat::Synced
+        );
+    }
+
     #[test]
     fn parsing_falls_back_to_plain_text() {
         let synced = parse_any("[00:01.00]a\n[00:05.00]b").expect("timed lyrics");
@@ -1360,6 +1862,67 @@ mod tests {
         assert_eq!(seconds(0.0), "0");
     }
 
+    /// LRCLIB validates `duration` to 3600 s. Above that the parameter is
+    /// omitted rather than sent as a guaranteed validation error, and the
+    /// 15 s recording-compatibility rule is unchanged.
+    #[test]
+    fn an_out_of_range_duration_is_omitted_but_still_compared() {
+        let mut query = q(Script::Latin);
+        query.duration_ms = 3_600_000.0;
+        assert!(exact_url(&query).contains("duration=3600"));
+        query.duration_ms = 3_600_001.0;
+        assert!(
+            !exact_url(&query).contains("duration="),
+            "a >3600 s value must not reach LRCLIB: {}",
+            exact_url(&query)
+        );
+        query.duration_ms = 0.0;
+        assert!(!exact_url(&query).contains("duration="));
+
+        // The 15 s compatibility rule still applies to a long recording.
+        query.duration_ms = 194_000.0;
+        let at = |duration_ms| Candidate {
+            duration_ms,
+            ..Default::default()
+        };
+        assert!(recording_compatible(&at(194_000.0 + 14_999.0), &query));
+        assert!(recording_compatible(&at(194_000.0 - 15_000.0), &query));
+        assert!(!recording_compatible(&at(194_000.0 + 15_001.0), &query));
+        // An unknown length is not evidence against a record.
+        assert!(recording_compatible(&at(0.0), &query));
+    }
+
+    /// A 404 on the album-qualified exact request is retried once without the
+    /// album. Nothing else is: a timeout or a 5xx says nothing about the album.
+    #[test]
+    fn a_404_with_an_album_falls_back_to_the_album_less_question() {
+        let mut query = q(Script::Latin);
+        query.album = "Some Album".into();
+        query.duration_ms = 194_000.0;
+        assert!(exact_url(&query).contains("album_name="));
+        let retry = exact_url_without_album(&query);
+        assert!(!retry.contains("album_name="));
+        assert!(retry.contains("artist_name="));
+        assert!(retry.contains("track_name="));
+        assert!(retry.contains("duration=194"));
+
+        assert!(should_retry_without_album(
+            &net::Response::Error(404),
+            &query
+        ));
+        assert!(!should_retry_without_album(&net::Response::Failed, &query));
+        assert!(!should_retry_without_album(&net::Response::Timeout, &query));
+        assert!(!should_retry_without_album(
+            &net::Response::Error(503),
+            &query
+        ));
+        query.album.clear();
+        assert!(!should_retry_without_album(
+            &net::Response::Error(404),
+            &query
+        ));
+    }
+
     /// A served 404 is an answer; a timeout or a rate limit is not. Only the
     /// first may be remembered as "this song has no lyrics", and neither may be
     /// cached. This is the regression test for a bad network minute being
@@ -1369,30 +1932,68 @@ mod tests {
         let query = q(Script::Latin);
         let none = net::Response::Error(404);
         let failed = net::Response::Failed;
+        let timeout = net::Response::Timeout;
         let rate_limited = net::Response::Error(429);
         let broken = net::Response::Error(503);
+        let oversized = net::Response::Oversized {
+            status: 200,
+            bytes: 600_000,
+        };
+        let garbled = net::Response::Ok("{\"trackName\":".into());
         let empty = net::Response::Ok("[]".into());
-        let decide =
-            |exact: &net::Response, search: &net::Response| conclude(exact, search, &query).outcome;
+        let decide = |exact: &net::Response, search: &net::Response| {
+            conclude(&[], &[], &query, &[exact, search])
+        };
         assert_eq!(
-            decide(&none, &none),
+            decide(&none, &none).outcome,
             Outcome::Unavailable,
             "both requests were answered: the track really has none"
         );
-        assert_eq!(decide(&failed, &none), Outcome::Failed);
-        assert_eq!(decide(&none, &failed), Outcome::Failed);
+        assert_eq!(decide(&failed, &none).outcome, Outcome::Failed);
+        assert_eq!(decide(&none, &failed).outcome, Outcome::Failed);
         assert_eq!(
-            decide(&rate_limited, &empty),
+            decide(&rate_limited, &empty).outcome,
             Outcome::Failed,
             "429 says nothing about the track"
         );
-        assert_eq!(decide(&broken, &empty), Outcome::Failed);
+        assert_eq!(decide(&broken, &empty).outcome, Outcome::Failed);
+
+        // The failure kinds stay distinct instead of collapsing into Failed.
+        assert_eq!(decide(&none, &none).failure, None);
+        assert_eq!(
+            decide(&timeout, &empty).failure,
+            Some(net::FailureKind::Timeout)
+        );
+        assert_eq!(
+            decide(&rate_limited, &empty).failure,
+            Some(net::FailureKind::RateLimited)
+        );
+        assert_eq!(
+            decide(&broken, &empty).failure,
+            Some(net::FailureKind::Server)
+        );
+        assert_eq!(
+            decide(&oversized, &empty).failure,
+            Some(net::FailureKind::Oversized)
+        );
+        assert_eq!(
+            decide(&garbled, &empty).failure,
+            Some(net::FailureKind::Parse),
+            "a body that is not JSON must never be reported as a miss"
+        );
 
         // A success on either side is still an answer.
         let json = r#"[{"trackName":"Nee Enna","artistName":"Anirudh Ravichander","albumName":"Album","duration":194.0,"syncedLyrics":"[00:01.00]a"}]"#;
         let ok = net::Response::Ok(json.into());
-        assert_eq!(decide(&none, &ok), Outcome::Found);
-        assert_eq!(decide(&ok, &failed), Outcome::Found);
+        let cands = candidates(json);
+        assert_eq!(
+            conclude(&[], &cands, &query, &[&none, &ok]).outcome,
+            Outcome::Found
+        );
+        assert_eq!(
+            conclude(&cands, &[], &query, &[&ok, &failed]).outcome,
+            Outcome::Found
+        );
     }
 
     /// A provider flag is not a document. Word sweeping is allowed only when
@@ -1626,6 +2227,75 @@ mod tests {
         // native one for no reason.
         assert!(!is_latin("Hey என்க கோலி soda'வே"));
         assert!(latin_ratio("Hey என்க கோலி soda'வே") < 0.85);
+    }
+
+    /// Provider decoration and Unicode spelling differences must not split one
+    /// recording into two identities.
+    #[test]
+    fn featured_artists_remasters_punctuation_and_unicode_normalize() {
+        assert_eq!(
+            artist_core("Sai Abhyankkar feat. Sushin Shyam"),
+            "Sai Abhyankkar"
+        );
+        assert_eq!(
+            artist_core("Sai Abhyankkar ft. Someone • 20M plays"),
+            "Sai Abhyankkar"
+        );
+        assert_eq!(
+            title_core_text("Katchi Sera (From \"Katchi Sera\")"),
+            "Katchi Sera"
+        );
+        assert_eq!(
+            title_core_text("Katchi Sera - Remastered 2011"),
+            "Katchi Sera"
+        );
+        assert_eq!(title_core_text("Katchi Sera – Live"), "Katchi Sera");
+        assert_eq!(norm("Nee Enna?"), norm("nee enna"));
+        // Accents fold, so NFC and NFD spellings from different providers meet.
+        assert_eq!(norm("Café"), norm("Cafe"));
+        assert_eq!(norm("Cafe\u{301}"), norm("cafe"));
+        assert_eq!(norm("Beyoncé"), norm("beyonce"));
+        // Non-Latin text keeps its identity (marks are dropped symmetrically).
+        assert_eq!(norm("நீ என்ன"), norm("நீ என்ன"));
+        assert!(!norm("நீ என்ன").is_empty());
+    }
+
+    #[test]
+    fn mixed_script_plain_hit_can_upgrade_to_matching_timed_record() {
+        let query = Query {
+            title: "Aigiri Nandini".into(),
+            artist: "Brodha V".into(),
+            album: "Aigiri Nandini".into(),
+            duration_ms: 240000.,
+            ..q(Script::Latin)
+        };
+        let plain = Candidate {
+            track: query.title.clone(),
+            artist: query.artist.clone(),
+            album: query.album.clone(),
+            duration_ms: query.duration_ms,
+            plain: Some("abcdef कखगघ".into()),
+            ..Default::default()
+        };
+        let mut timed = Candidate {
+            album: "Aigiri Nandini - Single".into(),
+            synced: Some("[00:01.00]abcdef कखगघ".into()),
+            ..plain.clone()
+        };
+        assert!(!acceptable(timed.text().unwrap(), query.script));
+        let pick = |t: &Candidate| {
+            choose(
+                std::slice::from_ref(&plain),
+                std::slice::from_ref(t),
+                &query,
+            )
+            .unwrap()
+            .synced
+            .is_some()
+        };
+        assert!(pick(&timed));
+        timed.artist = "Cover band".into();
+        assert!(!pick(&timed));
     }
 
     /// The property that makes the script preference safe to ship. LRCLIB
@@ -1974,5 +2644,101 @@ mod tests {
             None,
             "wrong song, wrong length, no title match"
         );
+    }
+
+    /// The Katchi Sera class, synthetically: a record titled with a fragment of
+    /// the query must not outrank the exact title/artist record just because
+    /// its lyrics are Latin script. The fragment gets no significant title
+    /// token and no full script bonus.
+    #[test]
+    fn a_fragment_cannot_outrank_an_exact_match_on_script_alone() {
+        let mut query = q(Script::Latin);
+        query.artist = "Sai Abhyankkar".into();
+        query.title = "Katchi Sera".into();
+        query.album = String::new();
+        query.duration_ms = 180_000.0;
+        let fragment = Candidate {
+            id: Some(1),
+            track: "Sera".into(),
+            artist: "Sai Abhyankkar".into(),
+            duration_ms: 180_000.0,
+            synced: Some("[00:10.00]Sera".into()),
+            ..Default::default()
+        };
+        let exact = Candidate {
+            id: Some(2),
+            track: "Katchi Sera".into(),
+            artist: "Sai Abhyankkar".into(),
+            duration_ms: 180_000.0,
+            synced: Some("[00:10.00]காட்சி சேரா".into()),
+            ..Default::default()
+        };
+        // The fragment is listed first, so only scoring can reject it.
+        let set = [fragment.clone(), exact.clone()];
+        let picked = pick(&set, &query).expect("a pick");
+        assert_eq!(
+            picked.id,
+            Some(2),
+            "the Latin fragment must not beat the exact title"
+        );
+        assert!(
+            score(&exact, &query) > score(&fragment, &query),
+            "exact={} fragment={}",
+            score(&exact, &query),
+            score(&fragment, &query)
+        );
+    }
+
+    /// Latest wins: a backlog of obsolete requests is drained before a lookup
+    /// starts, keeping only the newest generation.
+    #[test]
+    fn the_queue_keeps_only_the_latest_request() {
+        let (tx, rx) = channel::<Query>();
+        let mut a = q(Script::Latin);
+        a.tag = "a".into();
+        a.generation = 1;
+        let mut b = q(Script::Latin);
+        b.tag = "b".into();
+        b.generation = 2;
+        let mut c = q(Script::Latin);
+        c.tag = "c".into();
+        c.generation = 3;
+        tx.send(a.clone()).unwrap();
+        tx.send(b).unwrap();
+        tx.send(c).unwrap();
+        let first = rx.recv().unwrap();
+        assert_eq!(first.tag, "a");
+        let (kept, dropped) = latest(&rx, first);
+        assert_eq!(kept.tag, "c", "the newest request wins");
+        assert_eq!(dropped, 2);
+        drop(tx);
+        assert!(rx.try_recv().is_err(), "nothing older is left behind");
+    }
+
+    /// A plain document on disk stays a miss (so a timed upload can replace
+    /// it) and is kept, not deleted; only timed payloads round-trip.
+    #[test]
+    fn a_plain_cache_entry_is_kept_but_not_trusted() {
+        let plain = Selection {
+            format: PayloadFormat::Plain,
+            text: "a\nb".into(),
+            quality: TimingQuality::Plain,
+            record_id: Some(1),
+            record_duration_ms: 1.0,
+        };
+        assert!(!plain.cacheable());
+        let synced = Selection {
+            format: PayloadFormat::Synced,
+            ..plain.clone()
+        };
+        assert!(synced.cacheable());
+
+        let dir = scratch_dir().join(format!("island-plain-cache-{}", std::process::id()));
+        let path = dir.join("plain.lrc");
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(&path, encode_cache(&plain)).unwrap();
+        assert!(read_cache(&path).is_none());
+        assert!(path.exists(), "a miss must not delete the file");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
