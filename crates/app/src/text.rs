@@ -62,6 +62,9 @@ pub struct TextRaster {
     current: Option<(i32, i32)>,
     /// Extent of the last `rasterise` call, in pixels.
     extent: (i32, i32),
+    /// UTF-16 view of the string being measured or drawn, reused: every text
+    /// run used to allocate its own `Vec<u16>` twice (measure, then draw).
+    wide: Vec<u16>,
 }
 
 struct FontSlot {
@@ -87,6 +90,7 @@ impl TextRaster {
                 fonts: Vec::new(),
                 current: None,
                 extent: (0, 0),
+                wide: Vec::with_capacity(128),
             }
         }
     }
@@ -95,9 +99,17 @@ impl TextRaster {
     pub fn measure(&mut self, text: &str, px: f32, weight: u16) -> i32 {
         let px = px.round().max(6.0) as i32;
         self.select_font(px, weight as i32);
-        let wide: Vec<u16> = text.encode_utf16().collect();
+        self.wide.clear();
+        self.wide.extend(text.encode_utf16());
         let mut size = SIZE { cx: 0, cy: 0 };
-        unsafe { GetTextExtentPoint32W(self.dc, wide.as_ptr(), wide.len() as i32, &mut size) };
+        unsafe {
+            GetTextExtentPoint32W(
+                self.dc,
+                self.wide.as_ptr(),
+                self.wide.len() as i32,
+                &mut size,
+            )
+        };
         size.cx
     }
 
@@ -107,10 +119,16 @@ impl TextRaster {
         let px = px.round().max(6.0) as i32;
         self.select_font(px, weight as i32);
 
-        let wide: Vec<u16> = text.encode_utf16().collect();
+        self.wide.clear();
+        self.wide.extend(text.encode_utf16());
         unsafe {
             let mut size = SIZE { cx: 0, cy: 0 };
-            GetTextExtentPoint32W(self.dc, wide.as_ptr(), wide.len() as i32, &mut size);
+            GetTextExtentPoint32W(
+                self.dc,
+                self.wide.as_ptr(),
+                self.wide.len() as i32,
+                &mut size,
+            );
 
             // Clear only the region we are about to draw into.
             let cw = size.cx.clamp(0, self.cap.0);
@@ -120,7 +138,7 @@ impl TextRaster {
                 ptr::write_bytes(self.bits.add(row), 0, cw as usize);
             }
 
-            TextOutW(self.dc, 0, 0, wide.as_ptr(), wide.len() as i32);
+            TextOutW(self.dc, 0, 0, self.wide.as_ptr(), self.wide.len() as i32);
             // Clamped to the mask: `coverage` indexes `y * cap.0 + x`, so an
             // extent wider than the DIB would read the next row's pixels (and
             // run off the allocation on the last row). Nothing currently asks

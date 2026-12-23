@@ -51,7 +51,7 @@ use island_core::layout;
 use island_core::playback::{Decision, DemoSource, PlaybackSource, PositionClock, Snapshot};
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -100,6 +100,17 @@ const TIMER_WATCH: usize = 4;
 const TIMER_POLL: usize = 5;
 /// How often to ask Windows what is playing, while the island is on screen.
 const POLL_MS: u32 = 500;
+/// The same poll, faster, while something is actually playing or right after a
+/// session/track/state change: a paused-to-playing switch should be noticed in
+/// a fraction of a second, not up to half of one. Parked (hidden) the island
+/// has no poll timer at all, so this never costs idle CPU.
+const PLAYING_POLL_MS: u32 = 250;
+/// One follow-up poll after a transition, to let a browser finish publishing
+/// its new timeline. Still only while visible.
+const SETTLE_POLL_MS: u32 = 150;
+/// The lyric worker's wake-up message: a reply is waiting in the channel, so
+/// drain it now instead of waiting for the next poll tick.
+pub(crate) const WM_APP_LYRICS: u32 = 0x8000 + 2;
 /// The fullscreen animation tick: one 15.625 ms system tick (~64 Hz). A 16 ms
 /// request rounds up to two ticks (~32 Hz delivery), which no paint speed can
 /// fix; 15 ms lands on the first tick.
@@ -692,6 +703,16 @@ struct App {
     lyrics_refresh: bool,
     lyrics_tx: Sender<lyrics::Query>,
     latest_request: Arc<AtomicU64>,
+    /// Window the lyric worker posts to when a reply is ready: 0 until the
+    /// island window exists, so the worker never posts to nothing.
+    wake_hwnd: Arc<AtomicIsize>,
+    /// Documents kept in memory so Spotify -> YouTube -> Spotify restores the
+    /// words with no disk read and no network.
+    lyric_memory: lyrics::MemoryCache,
+    /// Memory-cache key of the request in flight, saved when its reply lands.
+    pending_memory_key: String,
+    /// A session/track/state transition just happened: poll once more quickly.
+    poll_soon: bool,
     // A hung WinHTTP call may outlive its request. Permit one replacement
     // without accumulating threads when the whole network stack stalls.
     retired_worker: Weak<AtomicU64>,
@@ -819,7 +840,9 @@ impl App {
             let mut clock = PositionClock::new(t_start);
             playback_log.poll(observation, &mut clock, &snap, t_start, true);
             let latest_request = Arc::new(AtomicU64::new(0));
-            let (lyrics_tx, lyrics_rx) = lyrics::spawn_with_trace(trace, latest_request.clone());
+            let wake_hwnd = Arc::new(AtomicIsize::new(0));
+            let (lyrics_tx, lyrics_rx) =
+                lyrics::spawn_with_trace(trace, latest_request.clone(), wake_hwnd.clone());
             let settings = settings::load();
             Self {
                 mem_dc,
@@ -871,6 +894,10 @@ impl App {
                 reading: None,
                 lyrics_refresh: false,
                 latest_request,
+                wake_hwnd,
+                lyric_memory: lyrics::MemoryCache::default(),
+                pending_memory_key: String::new(),
+                poll_soon: false,
                 retired_worker: Weak::new(),
                 pending_since: t_start,
                 retry_at: None,
@@ -995,20 +1022,17 @@ impl App {
         let duration_ms = self.snap.track.as_ref().map_or(0.0, |t| t.duration_ms);
         self.prepare_reading();
         // Idle sources say so plainly instead of pretending to play something.
+        // Borrowed, not cloned: the scene only reads them, and the snapshot
+        // outlives the frame.
         let title = match self.snap.track.as_ref() {
-            Some(t) if !t.title.is_empty() => t.title.clone(),
-            Some(_) => "Untitled".to_string(),
-            None => "Nothing playing".to_string(),
+            Some(t) if !t.title.is_empty() => t.title.as_str(),
+            Some(_) => "Untitled",
+            None => "Nothing playing",
         };
         let artist = match self.snap.track.as_ref() {
-            Some(t) if !t.artist.is_empty() => t.artist.clone(),
-            _ => {
-                if self.snap.track.is_some() {
-                    String::new()
-                } else {
-                    "Open Spotify to begin".to_string()
-                }
-            }
+            Some(t) if !t.artist.is_empty() => t.artist.as_str(),
+            Some(_) => "",
+            None => "Open Spotify to begin",
         };
         // The current lyric line, owned here so the scene can borrow it. The
         // demo loop only runs under --demo; real playback resolves the line
@@ -1018,13 +1042,21 @@ impl App {
         // the listener's output latency, so the bar keeps telling the truth
         // about the track while the words land on the beat they are sung to.
         let at_ms = hud::effective_ms(position_ms, self.lyric_offset, self.track_offset);
-        let (lyric_text, lyric_next, lyric_fill);
+        // Borrowed when it can be: the document outlives the frame, so only
+        // the approximate marker's prefix is actually owned.
+        let (lyric_text, lyric_next, lyric_fill): (
+            Option<std::borrow::Cow<'_, str>>,
+            Option<std::borrow::Cow<'_, str>>,
+            f32,
+        );
         let mut lyric_sel = None;
         if let Some(demo) = self.lyric.as_mut() {
             let t = self.t_start.elapsed().as_secs_f32();
             demo.fill = (t % 6.0) / 6.0;
-            lyric_text = Some(demo.text.clone());
-            lyric_next = Some(demo.next.clone());
+            // Owned: the demo is the one branch that mutates `self` (its fill)
+            // while the frame still reads it, and it is two short strings.
+            lyric_text = Some(std::borrow::Cow::Owned(demo.text.clone()));
+            lyric_next = Some(std::borrow::Cow::Owned(demo.next.clone()));
             lyric_fill = demo.fill;
         } else {
             match self
@@ -1037,11 +1069,13 @@ impl App {
                 Some((l, view)) => {
                     let text = &l.lines[view.index].text;
                     lyric_text = Some(if self.reading.is_some() {
-                        format!("≈ {text}")
+                        std::borrow::Cow::Owned(format!("≈ {text}"))
                     } else {
-                        text.clone()
+                        std::borrow::Cow::Borrowed(text.as_str())
                     });
-                    lyric_next = view.next.map(|j| l.lines[j].text.clone());
+                    lyric_next = view
+                        .next
+                        .map(|j| std::borrow::Cow::Borrowed(l.lines[j].text.as_str()));
                     lyric_fill = if self.reading.is_some() {
                         1.
                     } else {
@@ -1104,15 +1138,15 @@ impl App {
         let scene = Scene {
             expand: self.expand.value,
             shown: self.shown.value,
-            title: &title,
-            artist: &artist,
+            title,
+            artist,
             progress: self.clock.progress(now, duration_ms),
             position_ms,
             duration_ms,
             meter: meter_levels(playing, self.t_start.elapsed().as_secs_f32()),
             playing,
             lyric: lyric_text.as_ref().map(|text| layout::LyricView {
-                text: text.as_str(),
+                text: text.as_ref(),
                 next: lyric_next.as_deref(),
                 fill: lyric_fill,
             }),
@@ -1353,12 +1387,21 @@ impl App {
                 if self.want_visible {
                     self.refresh();
                     self.arm_anim();
-                    // A pending cover retry needs a poll sooner than the
-                    // regular cadence; everything else stays at POLL_MS.
+                    // Playing, or a session/track/state that just changed, is
+                    // followed faster than a paused one; a pending cover retry
+                    // can ask for an even earlier tick. Parked: no timer at all.
+                    let base = if self.poll_soon {
+                        SETTLE_POLL_MS
+                    } else if self.snap.is_playing() {
+                        PLAYING_POLL_MS
+                    } else {
+                        POLL_MS
+                    };
+                    self.poll_soon = false;
                     let poll_ms = self
                         .source
                         .artwork_retry_in()
-                        .map_or(POLL_MS, |wait| (wait.as_millis() as u32).clamp(50, POLL_MS));
+                        .map_or(base, |wait| (wait.as_millis() as u32).clamp(50, base));
                     unsafe { SetTimer(self.hwnd_island, TIMER_POLL, poll_ms, None) };
                 }
             }
@@ -1383,13 +1426,13 @@ impl App {
                 .map(|t| (t.title.clone(), t.artist.clone())),
             self.snap.position_ms,
             self.clock.is_running(),
+            self.snap.session.clone(),
         );
 
         // Anchor on the instant the reading was *requested*, not on when it
-        // landed. A snapshot is several cross-process round trips — and a cover
-        // decode on a track change — so anchoring at the end made the island's
-        // clock permanently that much behind the audio, which is exactly how a
-        // lyric line ends up a little late.
+        // landed. A snapshot is several cross-process round trips, so anchoring
+        // at the end made the island's clock permanently that much behind the
+        // audio, which is exactly how a lyric line ends up a little late.
         let read_at = Instant::now();
         let (snap, observation) = self.source.read(self.playback_log.enabled());
         self.snap = snap;
@@ -1398,16 +1441,21 @@ impl App {
         // pause would.
         self.playback_log
             .poll(observation, &mut self.clock, &self.snap, read_at, false);
-        // Decoding a cover costs a round trip, so take the new one only when
-        // the source says it changed: a track change, a placeholder replaced
-        // by the real cover, or the cover going away.
+        // Ask for lyrics before touching the cover. The WinRT thumbnail decode
+        // is a cross-process round trip; starting the lyric request first keeps
+        // the words from waiting behind it.
+        self.sync_lyrics();
+        // Decode a due thumbnail first: a no-op when none is due, which is why
+        // it can run on every poll. The generation is read only after it, so a
+        // fresh cover is never missed; the pixels are cloned only when the
+        // generation actually moved.
+        self.source.artwork();
         let generation = self.source.artwork_generation();
         if self.cover_gen != Some(generation) {
             let cover = self.source.artwork().cloned();
             let real = self.source.artwork_is_real();
             self.adopt_cover(generation, cover, real);
         }
-        self.sync_lyrics();
 
         trace(&format!(
             "poll state={:?} pos={:.0} dur={:.0} running={} presenting={} frames={}",
@@ -1427,6 +1475,19 @@ impl App {
                     .map(|t| (t.title.clone(), t.artist.clone()))
             || before.3 != self.clock.is_running()
             || (before.2 - self.snap.position_ms).abs() >= 1.0;
+        // A session, track or play/pause change is worth one settle poll; a
+        // mere position advance is not, or the fast cadence would never end.
+        if before.0 != self.snap.state
+            || before.1
+                != self
+                    .snap
+                    .track
+                    .as_ref()
+                    .map(|t| (t.title.clone(), t.artist.clone()))
+            || before.4 != self.snap.session
+        {
+            self.poll_soon = true;
+        }
         self.dirty |= changed;
         // The render thread may have become ready or died since the last poll;
         // either way the surface stays painted. Then tell it where playback is.
@@ -1539,6 +1600,13 @@ impl App {
                 generation: self.lyrics_generation,
             })
         });
+        // A cooldown belongs to the recording that failed. Another track must
+        // not inherit it: a miss on a YouTube video cannot delay the lookup
+        // after the listener returns to Spotify.
+        let current_tag = query.as_ref().map(|q| q.tag.as_str());
+        if self.retry_at.is_some() && current_tag != Some(self.lyrics_key.as_str()) {
+            self.retry_at = None;
+        }
         if self
             .retry_at
             .is_some_and(|deadline| Instant::now() >= deadline)
@@ -1546,8 +1614,35 @@ impl App {
             self.lyrics_key.clear();
             self.retry_at = None;
         }
+        // Returning to a track heard moments ago: the words are already in
+        // memory. This is the A -> B -> A skip, answered with no disk read and
+        // no network; an in-flight request for the old track is retired so its
+        // reply cannot land later.
+        let mut served_from_memory = false;
+        if let Some(q) = query.as_ref().filter(|q| !q.refresh) {
+            let key = lyrics::memory_key(&q.artist, &q.title, q.duration_ms, &q.album, q.script);
+            if let Some(cached) = self.lyric_memory.get(&key) {
+                self.lyrics_generation += 1;
+                self.latest_request
+                    .store(self.lyrics_generation, Ordering::Release);
+                self.lyrics_key = q.tag.clone();
+                self.lyrics_pending.clear();
+                self.pending_memory_key.clear();
+                self.retry_at = None;
+                self.lyrics = Some(cached);
+                self.d3d_doc_dirty = true;
+                self.dirty = true;
+                self.lyrics_refresh = false;
+                served_from_memory = true;
+                trace("lyrics memory hit");
+            }
+        }
         match query {
-            Some(q) if q.tag != self.lyrics_key && q.tag != self.lyrics_pending => {
+            Some(q)
+                if !served_from_memory
+                    && q.tag != self.lyrics_key
+                    && q.tag != self.lyrics_pending =>
+            {
                 self.lyrics_generation += 1;
                 let mut q = q;
                 q.generation = self.lyrics_generation;
@@ -1555,6 +1650,8 @@ impl App {
                 self.retry_at = None;
                 self.lyrics_pending = q.tag.clone();
                 self.pending_since = Instant::now();
+                self.pending_memory_key =
+                    lyrics::memory_key(&q.artist, &q.title, q.duration_ms, &q.album, q.script);
                 self.lyrics = None;
                 self.d3d_doc_dirty = true;
                 self.dirty = true;
@@ -1570,6 +1667,7 @@ impl App {
                 self.retry_at = None;
                 self.lyrics_key.clear();
                 self.lyrics_pending.clear();
+                self.pending_memory_key.clear();
                 self.lyrics = None;
                 self.d3d_doc_dirty = true;
                 self.dirty = true;
@@ -1605,6 +1703,12 @@ impl App {
             if fetched.outcome == lyrics::Outcome::Failed {
                 self.retry_at = Some(Instant::now() + Duration::from_secs(10));
             }
+            let memory_key = std::mem::take(&mut self.pending_memory_key);
+            if let Some(found) = fetched.lyrics.as_ref() {
+                if !memory_key.is_empty() {
+                    self.lyric_memory.put(memory_key, found.clone());
+                }
+            }
             self.lyrics = fetched.lyrics;
             self.lyrics_pending.clear();
             self.d3d_doc_dirty = true;
@@ -1615,12 +1719,22 @@ impl App {
         }
     }
 
+    /// A lyric reply is waiting: drain it at once instead of at the next poll.
+    /// Only the visible island arms a frame; a hidden one stays idle.
+    fn on_lyrics_wake(&mut self) {
+        self.sync_lyrics();
+        if self.want_visible {
+            self.arm_anim();
+        }
+    }
+
     fn restart_lyrics(&mut self) {
         trace("lyrics worker disconnected or overdue, restarting");
         self.latest_request.store(0, Ordering::Release);
         self.latest_request = Arc::new(AtomicU64::new(0));
         (self.lyrics_tx, self.lyrics_rx) =
-            lyrics::spawn_with_trace(trace, self.latest_request.clone());
+            lyrics::spawn_with_trace(trace, self.latest_request.clone(), self.wake_hwnd.clone());
+        self.pending_memory_key.clear();
         self.lyrics_key = std::mem::take(&mut self.lyrics_pending);
         self.retry_at = Some(Instant::now() + Duration::from_secs(1));
     }
@@ -2949,6 +3063,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             0
         }
+        WM_APP_LYRICS => {
+            let app = app_ptr(hwnd);
+            if !app.is_null() {
+                (*app).on_lyrics_wake();
+            }
+            0
+        }
         WM_LBUTTONDOWN => {
             let app = app_ptr(hwnd);
             if !app.is_null() {
@@ -3812,6 +3933,10 @@ fn main() {
         (*app).hwnd_island = hwnd_island;
         (*app).hwnd_sensor = hwnd_sensor;
         (*app).hwnd_full = hwnd_full;
+        // From now on a finished lyric lookup can wake the UI thread.
+        (*app)
+            .wake_hwnd
+            .store(hwnd_island as isize, Ordering::Release);
         // The DPI is only knowable once there is a window, and the first paint
         // has to happen at the right scale or the card resizes on its first
         // frame. `App::new` cannot do this: it runs before `CreateWindowExW`.
@@ -3881,9 +4006,12 @@ fn main() {
         // here is what keeps the first fullscreen open from paying for it.
         // Skipped when this process would never start the D3D presenter.
         if want_d3d(fullscreen::reduced_motion(), false, force_gdi()) {
+            // The active theme compiles first: the first fullscreen open shows
+            // it, and the other eleven warm behind it.
+            let active = (*app).theme;
             if let Err(err) = std::thread::Builder::new()
                 .name("shader-warm".into())
-                .spawn(d3d::prewarm_shaders)
+                .spawn(move || d3d::prewarm_shaders(active))
             {
                 eprintln!("[m0] warn: shader prewarm thread: {err}");
             }
@@ -3996,16 +4124,28 @@ mod tests {
             }
             app.snap.track = Some(track.clone());
             app.sync_lyrics();
-            let returned = requests.try_recv().unwrap();
+            // The earlier document for this track is still in memory, so it is
+            // restored at once and the skipped request is retired instead of a
+            // new one being queued.
+            let returned = requests.try_recv().ok();
             assert_ne!(
                 app.latest_request.load(Ordering::Acquire),
                 skipped.generation
             );
             send(skipped, lyrics::Outcome::Found);
             app.sync_lyrics();
-            assert!(app.lyrics.is_none());
-            send(returned, lyrics::Outcome::Found);
-            app.sync_lyrics();
+            match returned {
+                Some(returned) => {
+                    // A queued request clears the band until it answers.
+                    assert!(app.lyrics.is_none());
+                    send(returned, lyrics::Outcome::Found);
+                    app.sync_lyrics();
+                }
+                None => {
+                    // Memory-served: the stale reply could not replace it.
+                    assert!(app.lyrics.is_some());
+                }
+            }
             assert!(app.lyrics.is_some());
         }
         app.snap.track.as_mut().unwrap().title.push('D');

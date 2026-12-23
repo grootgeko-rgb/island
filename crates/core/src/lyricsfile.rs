@@ -212,6 +212,12 @@ pub fn parse_lyricsfile(raw: &str) -> Option<LyricsFile> {
         return None;
     }
     out.sort_by_key(|l| l.at_ms);
+    // `word_at` binary-searches a line's words, so they must be in time order
+    // too: a provider that emits them out of order would otherwise make the
+    // word sweep jump backwards.
+    for line in &mut out {
+        line.words.sort_by_key(|w| w.at_ms);
+    }
     Some(LyricsFile { lines: out })
 }
 /// The key an entry is written with, if it is written as one.
@@ -468,5 +474,23 @@ mod tests {
         assert_eq!(lines[0].at_ms, 5_300);
         assert_eq!(lines[0].text, "And nobody knows why");
         assert_eq!(lines[0].end_ms, Some(9_650));
+    }
+
+    /// Lines and words are sorted before use: a document written out of order
+    /// must not make the active line or the word sweep jump backwards.
+    #[test]
+    fn out_of_order_lines_and_words_are_sorted() {
+        let doc = "lines:\n- text: second\n  start_ms: 2000\n  words:\n  - text: 'b '\n    start_ms: 2400\n  - text: 'a '\n    start_ms: 2100\n- text: first\n  start_ms: 1000\n";
+        let f = parse_lyricsfile(doc).expect("a document");
+        assert_eq!(
+            f.lines.iter().map(|l| l.at_ms).collect::<Vec<_>>(),
+            vec![1_000, 2_000]
+        );
+        assert_eq!(
+            f.lines[1].words.iter().map(|w| w.at_ms).collect::<Vec<_>>(),
+            vec![2_100, 2_400]
+        );
+        assert_eq!(f.word_at(1, 2_300), Some(0));
+        assert_eq!(f.word_at(1, 2_400), Some(1));
     }
 }

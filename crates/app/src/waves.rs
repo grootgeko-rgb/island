@@ -140,6 +140,28 @@ impl Motion {
     }
 }
 
+/// Per-pixel scalars every software field shares: the normalized position,
+/// its polar form and the two wave terms the preview fields read.
+struct Field {
+    x: f32,
+    y: f32,
+    r: f32,
+    theta: f32,
+    ripple: f32,
+    band_term: f32,
+}
+
+/// The frame's animation scalars, unpacked once per frame.
+struct Anim {
+    t: f32,
+    phase: f32,
+    band: f32,
+    low: f32,
+    mid: f32,
+    high: f32,
+    hit: f32,
+}
+
 // Software fallback for machines without Direct3D. Use the same time,
 // pulse, dominant frequency and palettes with a cheaper scalar field. The
 // cover is optional: the album-art look samples it directly when present.
@@ -154,6 +176,88 @@ pub fn render_art(
     let palette = &themes::theme(theme).gradient;
     let [t, phase, band, angle] = frame.wave;
     let [low, mid, high, hit] = frame.bands;
+    let anim = Anim {
+        t,
+        phase,
+        band,
+        low,
+        mid,
+        high,
+        hit,
+    };
+    // The theme is resolved once, not per pixel: each arm is a plain function
+    // of the shared per-pixel and per-frame scalars.
+    let field: fn(&Field, &Anim) -> f32 = match theme {
+        themes::SMOKE => |p, a| {
+            let d = p.x.hypot(p.y)
+                - 0.36
+                - 0.038 * (p.theta * 3. + a.t).sin()
+                - 0.05 * p.ripple
+                - 0.035 * a.low;
+            (-130. * d * d).exp() * (0.72 + 0.25 * (p.theta * 4. - a.phase + 24. * d).cos())
+        },
+        // The preview themes, simplified for the 240x135 GDI
+        // fallback: same palette, cheap scalar field, same band drives.
+        themes::ASCII_HORIZON => |p, a| {
+            let horizon = (-4.2 * (p.y - 0.14 * (p.x * 2.1 + a.phase).sin()).abs()).exp();
+            let glyph = ((p.x * 45. + 2. * a.band).sin() * (p.y * 45. - a.phase * 2.).cos()).abs();
+            0.10 + 0.52 * horizon + 0.40 * glyph * (0.35 + 0.65 * a.mid) + 0.20 * p.band_term
+        },
+        themes::PRISMATIC_SILK => |p, a| {
+            let fold = (p.x * 4.8 + p.y * 2.6 + a.phase * 1.6).sin()
+                + 0.42 * (p.y * 8.5 - p.x * 3.2 - a.phase * 2.).cos();
+            0.34 + 0.30 * fold + 0.22 * a.high * (p.x - p.y + a.phase).sin() + 0.20 * p.band_term
+        },
+        themes::CAESAR_BURGUNDY => |p, a| {
+            let satin = (p.x * 5.2 + p.y * 2.8 + a.phase).sin()
+                + 0.55 * (p.x * 2.9 - p.y * 4.6 - a.phase * 0.8).cos();
+            0.30 + 0.28 * satin + 0.18 * a.low * (p.x + p.y * 2.).sin() + 0.20 * p.band_term
+        },
+        themes::PAINTED_SKY => |p, a| {
+            // The buffer's y is top-down, so the sky is at -y.
+            let sky = (0.5 - p.y).clamp(0., 1.);
+            let cloud = 0.5 + 0.5 * (p.x * 3.1 - a.phase * 0.3 + p.y * 2.2).sin();
+            let star = if (p.x * 13.5 + p.y * 7.0).sin() > 0.82 {
+                0.35 * (1. + a.mid)
+            } else {
+                0.
+            };
+            0.22 + 0.55 * sky + 0.25 * cloud * (0.4 + 0.6 * a.low) + star + 0.15 * p.band_term
+        },
+        themes::ALBUM_ART => |p, a| {
+            // No cover texture in the fallback: prism orbs tinted by the
+            // theme's own stops, the same shape as the shader's cover path.
+            let orb =
+                (-((p.x * p.x + p.y * p.y) * 6.)).exp() * (0.5 + 0.5 * (p.x * 3. + a.phase).sin());
+            0.30 + 0.28 * (p.x * 2.4 - p.y * 3.4 + a.phase * 0.5).sin()
+                + orb * (0.5 + 0.5 * a.mid)
+                + 0.20 * p.band_term
+        },
+        themes::LANTERN_MIST => |p, a| {
+            let ridge = -0.30 + 0.07 * (p.x * 2.6 + 0.8).sin();
+            let above: f32 = if p.y < ridge { 1. } else { 0. };
+            let ember = (-((p.x * p.x + (p.y + 0.1) * (p.y + 0.1)) * 30.)).exp();
+            0.14 + 0.42 * above + 0.30 * ember * (0.5 + 0.5 * a.low) + 0.20 * p.band_term
+        },
+        themes::NORDIC_AURORA => |p, a| {
+            let curtain =
+                (-((p.y - 0.22 + 0.08 * (p.x * 2.1 + a.phase * 0.35).sin()).powi(2)) * 16.).exp();
+            let second =
+                (-((p.y + 0.24 + 0.06 * (p.x * 1.7 - a.phase * 0.3).cos()).powi(2)) * 14.).exp();
+            0.12 + 0.55
+                * (curtain + 0.7 * second)
+                * (0.4 + 0.6 * (0.5 + 0.5 * (p.x * 1.4 + a.phase).sin()))
+                + 0.20 * a.high * (p.x * 22.).sin()
+                + 0.20 * p.band_term
+        },
+        _ => |p, a| {
+            let ring = (p.r - (1. - a.hit) * 0.72) * 9.;
+            0.32 + (p.r * 19. - a.phase * 2.8 + p.ripple).cos() * (0.18 + 0.24 * a.low)
+                + (p.theta * 10. + a.phase).sin() * (0.08 + 0.16 * a.mid)
+                + (p.r * 68. - 9. * a.t).sin() * a.high * 0.12
+                + a.hit * (-ring * ring).exp() * 0.5
+        },
+    };
     for (i, pixel) in buf.chunks_exact_mut(4).enumerate() {
         let x = ((i % WIDTH) as f32 + 0.5) / WIDTH as f32 - 0.5;
         let y = ((i / WIDTH) as f32 + 0.5) / HEIGHT as f32 - 0.5;
@@ -161,76 +265,15 @@ pub fn render_art(
         let theta = y.atan2(x);
         let ripple = hit * (theta * (3. + 3. * band) + angle - phase).sin();
         let band_term = (theta * (2. + 2. * band) + phase).sin();
-        let v = match theme {
-            themes::SMOKE => {
-                let d = x.hypot(y)
-                    - 0.36
-                    - 0.038 * (theta * 3. + t).sin()
-                    - 0.05 * ripple
-                    - 0.035 * low;
-                (-130. * d * d).exp() * (0.72 + 0.25 * (theta * 4. - phase + 24. * d).cos())
-            }
-            // The preview themes, simplified for the 240x135 GDI
-            // fallback: same palette, cheap scalar field, same band drives.
-            themes::ASCII_HORIZON => {
-                let horizon = (-4.2 * (y - 0.14 * (x * 2.1 + phase).sin()).abs()).exp();
-                let glyph = ((x * 45. + 2. * band).sin() * (y * 45. - phase * 2.).cos()).abs();
-                0.10 + 0.52 * horizon + 0.40 * glyph * (0.35 + 0.65 * mid) + 0.20 * band_term
-            }
-            themes::PRISMATIC_SILK => {
-                let fold = (x * 4.8 + y * 2.6 + phase * 1.6).sin()
-                    + 0.42 * (y * 8.5 - x * 3.2 - phase * 2.).cos();
-                0.34 + 0.30 * fold + 0.22 * high * (x - y + phase).sin() + 0.20 * band_term
-            }
-            themes::CAESAR_BURGUNDY => {
-                let satin = (x * 5.2 + y * 2.8 + phase).sin()
-                    + 0.55 * (x * 2.9 - y * 4.6 - phase * 0.8).cos();
-                0.30 + 0.28 * satin + 0.18 * low * (x + y * 2.).sin() + 0.20 * band_term
-            }
-            themes::PAINTED_SKY => {
-                // The buffer's y is top-down, so the sky is at -y.
-                let sky = (0.5 - y).clamp(0., 1.);
-                let cloud = 0.5 + 0.5 * (x * 3.1 - phase * 0.3 + y * 2.2).sin();
-                let star = if (x * 13.5 + y * 7.0).sin() > 0.82 {
-                    0.35 * (1. + mid)
-                } else {
-                    0.
-                };
-                0.22 + 0.55 * sky + 0.25 * cloud * (0.4 + 0.6 * low) + star + 0.15 * band_term
-            }
-            themes::ALBUM_ART => {
-                // No cover texture in the fallback: prism orbs tinted by the
-                // theme's own stops, the same shape as the shader stub.
-                let orb = (-((x * x + y * y) * 6.)).exp() * (0.5 + 0.5 * (x * 3. + phase).sin());
-                0.30 + 0.28 * (x * 2.4 - y * 3.4 + phase * 0.5).sin()
-                    + orb * (0.5 + 0.5 * mid)
-                    + 0.20 * band_term
-            }
-            themes::LANTERN_MIST => {
-                let ridge = -0.30 + 0.07 * (x * 2.6 + 0.8).sin();
-                let above: f32 = if y < ridge { 1. } else { 0. };
-                let ember = (-((x * x + (y + 0.1) * (y + 0.1)) * 30.)).exp();
-                0.14 + 0.42 * above + 0.30 * ember * (0.5 + 0.5 * low) + 0.20 * band_term
-            }
-            themes::NORDIC_AURORA => {
-                let curtain =
-                    (-((y - 0.22 + 0.08 * (x * 2.1 + phase * 0.35).sin()).powi(2)) * 16.).exp();
-                let second =
-                    (-((y + 0.24 + 0.06 * (x * 1.7 - phase * 0.3).cos()).powi(2)) * 14.).exp();
-                0.12 + 0.55
-                    * (curtain + 0.7 * second)
-                    * (0.4 + 0.6 * (0.5 + 0.5 * (x * 1.4 + phase).sin()))
-                    + 0.20 * high * (x * 22.).sin()
-                    + 0.20 * band_term
-            }
-            _ => {
-                let ring = (r - (1. - hit) * 0.72) * 9.;
-                0.32 + (r * 19. - phase * 2.8 + ripple).cos() * (0.18 + 0.24 * low)
-                    + (theta * 10. + phase).sin() * (0.08 + 0.16 * mid)
-                    + (r * 68. - 9. * t).sin() * high * 0.12
-                    + hit * (-ring * ring).exp() * 0.5
-            }
+        let p = Field {
+            x,
+            y,
+            r,
+            theta,
+            ripple,
+            band_term,
         };
+        let v = field(&p, &anim);
         let level = v * (0.28 + 0.72 * (y.abs() * 3.6).min(1.));
         let [red, green, blue] = match art {
             // The cover replaces the palette for the album-art look, lit by

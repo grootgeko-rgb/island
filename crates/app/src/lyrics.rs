@@ -155,6 +155,12 @@ const EXACT_BODY_LIMIT: usize = net::MAX_BODY;
 const SEARCH_BODY_LIMIT: usize = net::SEARCH_MAX_BODY;
 /// One LRCLIB request's budget. The worker is retried separately.
 const REQUEST_TIMEOUT_MS: i32 = 4000;
+/// One lookup's total budget, shared by every tier and retry: exact, the
+/// album-less retry and all search variants. Without a shared deadline each
+/// request could spend the full per-request timeout and a four-tier search
+/// could hold the worker for tens of seconds while the listener is already on
+/// the next track.
+const LOOKUP_DEADLINE_MS: u64 = 9_000;
 /// LRCLIB validates `duration` to 1..=3600 seconds. A longer track is not a
 /// validation error to send: the parameter is simply omitted.
 const MAX_API_DURATION_MS: f64 = 3_600_000.0;
@@ -163,6 +169,42 @@ const LOOKUP_ATTEMPTS: u32 = 2;
 /// Backoff before the retry. Bounded: a queued track must not wait behind a
 /// long ladder.
 const RETRY_BACKOFF_MS: u64 = 750;
+/// How many tracks the in-memory lyric cache keeps. Small on purpose: it is
+/// there to make an immediate A -> B -> A skip free, not to be a second disk
+/// cache.
+pub const MEMORY_CACHE_TRACKS: usize = 32;
+
+/// The wall-clock budget of one lookup, checked before every tier and every
+/// attempt and handed to the blocking reads through the `obsolete` closure.
+#[derive(Clone, Copy, Debug)]
+struct Deadline {
+    end: Instant,
+}
+
+impl Deadline {
+    fn in_ms(ms: u64) -> Self {
+        Deadline {
+            end: Instant::now() + Duration::from_millis(ms),
+        }
+    }
+
+    /// Time left, or `None` once the budget is spent.
+    fn remaining(&self) -> Option<Duration> {
+        let now = Instant::now();
+        (now < self.end).then(|| self.end - now)
+    }
+
+    fn expired(&self) -> bool {
+        self.remaining().is_none()
+    }
+
+    /// The timeout for one request: the smaller of what is left and the
+    /// per-request cap. `None` when there is no usable time left.
+    fn timeout_ms(&self, cap: i32) -> Option<i32> {
+        let ms = self.remaining()?.as_millis().min(cap.max(0) as u128) as i32;
+        (ms > 0).then_some(ms)
+    }
+}
 
 /// Lowercase alphanumerics only, so `"Nee Enna?"` and `"nee enna"` compare equal.
 /// Accented Latin letters fold to their base letter so an NFC "Café" and an
@@ -188,6 +230,71 @@ fn fold_accent(c: char) -> char {
         'ù' | 'ú' | 'û' | 'ü' => 'u',
         'ý' | 'ÿ' => 'y',
         other => other,
+    }
+}
+
+/// Identity of a track in the in-memory lyric cache. Normalized text, the
+/// length rounded to seconds (the same recording is reported with a few ms of
+/// drift between players) and the script preference, which changes which
+/// document is wanted.
+pub fn memory_key(
+    artist: &str,
+    title: &str,
+    duration_ms: f64,
+    album: &str,
+    script: Script,
+) -> String {
+    format!(
+        "{}|{}|{}|{}|{}",
+        norm(artist),
+        norm(title),
+        (duration_ms.max(0.0) / 1000.0).round() as i64,
+        norm(album),
+        script.key()
+    )
+}
+
+/// A small in-memory LRU of loaded lyric documents.
+///
+/// The disk cache already answers a repeated track, but it is still a file
+/// read and a parse on the UI thread's poll. Spotify -> YouTube -> Spotify
+/// within a few seconds should restore the words instantly, with no disk or
+/// network at all. Capacity is bounded so a long session cannot grow it.
+#[derive(Debug)]
+pub struct MemoryCache {
+    /// Most recently used first.
+    entries: Vec<(String, Lyrics)>,
+    capacity: usize,
+}
+
+impl MemoryCache {
+    pub fn new(capacity: usize) -> Self {
+        MemoryCache {
+            entries: Vec::new(),
+            capacity: capacity.max(1),
+        }
+    }
+
+    /// The document for `key`, moved to the front when found.
+    pub fn get(&mut self, key: &str) -> Option<Lyrics> {
+        let index = self.entries.iter().position(|(k, _)| k == key)?;
+        let entry = self.entries.remove(index);
+        let lyrics = entry.1.clone();
+        self.entries.insert(0, entry);
+        Some(lyrics)
+    }
+
+    /// Remember `lyrics` for `key`, replacing an older copy of it.
+    pub fn put(&mut self, key: String, lyrics: Lyrics) {
+        self.entries.retain(|(k, _)| *k != key);
+        self.entries.insert(0, (key, lyrics));
+        self.entries.truncate(self.capacity);
+    }
+}
+
+impl Default for MemoryCache {
+    fn default() -> Self {
+        MemoryCache::new(MEMORY_CACHE_TRACKS)
     }
 }
 
@@ -476,11 +583,14 @@ fn score(c: &Candidate, q: &Query) -> f32 {
         identity += if d <= 2.0 {
             8.0
         } else if d <= 5.0 {
-            5.0
+            4.0
         } else if d <= 10.0 {
-            2.0
+            // A different edit, not a rounding difference: do not reward it.
+            -2.0
         } else {
-            -6.0
+            // 10-15 s is still "compatible" (a remaster, a cold intro), but it
+            // must lose to anything closer and never be chosen on timings.
+            -8.0
         };
     }
 
@@ -614,9 +724,14 @@ pub fn pick<'a>(cands: &'a [Candidate], q: &Query) -> Option<&'a Candidate> {
 }
 
 /// Skip superseded requests between blocking network operations.
+///
+/// `wake` is the UI window (as a raw handle value, 0 before one exists): when a
+/// reply is ready the worker posts [`crate::WM_APP_LYRICS`] so the UI drains it
+/// immediately instead of waiting up to one poll interval.
 pub fn spawn_with_trace(
     trace: impl Fn(&str) + Send + 'static,
     current: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    wake: std::sync::Arc<std::sync::atomic::AtomicIsize>,
 ) -> (Sender<Query>, Receiver<Fetched>) {
     let (req_tx, req_rx) = channel::<Query>();
     let (res_tx, res_rx) = channel::<Fetched>();
@@ -661,6 +776,19 @@ pub fn spawn_with_trace(
                 if res_tx.send(fetched).is_err() {
                     break;
                 }
+                // Wake the UI now: the poll timer may be up to 500 ms away, and
+                // a finished lookup should reach the band on the next message.
+                let hwnd = wake.load(std::sync::atomic::Ordering::Acquire);
+                if hwnd != 0 {
+                    unsafe {
+                        windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                            hwnd as *mut std::ffi::c_void,
+                            crate::WM_APP_LYRICS,
+                            0,
+                            0,
+                        );
+                    }
+                }
             }
         });
     (req_tx, res_rx)
@@ -682,17 +810,16 @@ fn latest(rx: &Receiver<Query>, first: Query) -> (Query, usize) {
 
 /// One lookup, retried with backoff only when the failure was transient.
 /// An oversized body, a parse failure or a 404 would come back identical.
+///
+/// One deadline covers the whole lookup, retries included: each attempt is
+/// handed the same budget, so a retry cannot double the time a skipped track
+/// keeps the worker busy.
 fn lookup_with_retry(q: &Query, trace: &impl Fn(&str), obsolete: &dyn Fn() -> bool) -> Lookup {
+    let deadline = Deadline::in_ms(LOOKUP_DEADLINE_MS);
     let mut attempt = 1;
     loop {
-        let result = lookup(q, &mut |line| trace(line), obsolete);
-        let transient =
-            result.outcome == Outcome::Failed && result.failure.is_none_or(|kind| kind.transient());
-        if obsolete()
-            || result.failure == Some(net::FailureKind::RateLimited)
-            || !transient
-            || attempt >= LOOKUP_ATTEMPTS
-        {
+        let result = lookup(q, &mut |line| trace(line), obsolete, deadline);
+        if deadline.expired() || !retryable_lookup(&result, attempt, obsolete()) {
             return result;
         }
         let delay = RETRY_BACKOFF_MS * u64::from(attempt);
@@ -700,7 +827,11 @@ fn lookup_with_retry(q: &Query, trace: &impl Fn(&str), obsolete: &dyn Fn() -> bo
             "retry attempt={attempt} delay_ms={delay} failure={}",
             result.failure.map(|k| k.label()).unwrap_or("unknown")
         ));
-        std::thread::sleep(Duration::from_millis(delay));
+        // Sliced: a skip during the backoff returns at once instead of holding
+        // the worker (and the next track) for the whole delay.
+        if !net::sleep_cancellable(Duration::from_millis(delay), obsolete) {
+            return result;
+        }
         attempt += 1;
     }
 }
@@ -712,12 +843,29 @@ struct Lookup {
     failure: Option<net::FailureKind>,
 }
 
+/// Whether a finished attempt may be repeated: only a transient failure, only
+/// while the request is still current, and never a rate limit (the server said
+/// "later", not "again now"). A 404, a 400, a parse failure or an oversized
+/// body would come back byte-for-byte identical, so they are not retried.
+fn retryable_lookup(result: &Lookup, attempt: u32, obsolete: bool) -> bool {
+    !obsolete
+        && attempt < LOOKUP_ATTEMPTS
+        && result.outcome == Outcome::Failed
+        && result.failure != Some(net::FailureKind::RateLimited)
+        && result.failure.is_none_or(|kind| kind.transient())
+}
+
 /// User corrections first, then the versioned cache, then the network.
 ///
 /// A cache file only exists once a lookup succeeded, so a hit is authoritative
 /// and a miss costs one request. Corrections are checked first and are never
 /// versioned away: they are the user's answer, not a cache entry.
-fn lookup(q: &Query, trace: &mut dyn FnMut(&str), obsolete: &dyn Fn() -> bool) -> Lookup {
+fn lookup(
+    q: &Query,
+    trace: &mut dyn FnMut(&str),
+    obsolete: &dyn Fn() -> bool,
+    deadline: Deadline,
+) -> Lookup {
     if let Some(lyrics) = read_user(q) {
         trace("cache user-correction hit");
         return Lookup {
@@ -737,7 +885,7 @@ fn lookup(q: &Query, trace: &mut dyn FnMut(&str), obsolete: &dyn Fn() -> bool) -
             };
         }
     }
-    let fetched = fetch_with(q, trace, obsolete);
+    let fetched = fetch_with(q, trace, obsolete, deadline);
     let lyrics = fetched.selection.as_ref().and_then(|s| {
         let mut lyrics = parse_payload(s.format, &s.text)?;
         // The stored quality is the authority: a word-timed document from a
@@ -914,43 +1062,75 @@ struct Fetch {
 /// A free-text search for an Indian film song returns the same song in every
 /// language it was dubbed into, so accepting any higher-scoring result there
 /// would trade Tamil lyrics for Telugu ones - worse than doing nothing.
-fn fetch_with(q: &Query, trace: &mut dyn FnMut(&str), obsolete: &dyn Fn() -> bool) -> Fetch {
+fn fetch_with(
+    q: &Query,
+    trace: &mut dyn FnMut(&str),
+    obsolete: &dyn Fn() -> bool,
+    deadline: Deadline,
+) -> Fetch {
+    // One cancellation test for every request: the track moving on and the
+    // shared deadline running out both stop the lookup before the next tier.
+    let stop = || obsolete() || deadline.expired();
     let timed_get = |url: &str, limit| {
+        let timeout = deadline.timeout_ms(REQUEST_TIMEOUT_MS)?;
         let started = Instant::now();
-        let response = net::get_limited(url, REQUEST_TIMEOUT_MS, limit, obsolete);
-        (response, started.elapsed().as_millis())
+        let response = net::get_limited(url, timeout, limit, &stop);
+        Some((response, started.elapsed().as_millis()))
     };
+    // Every URL actually asked, so the exact request, its album-less retry and
+    // the search variants can never send the same question twice.
+    let mut sent: Vec<String> = Vec::new();
+
     let exact_request = exact_url(q);
-    let (exact_response, exact_ms) = timed_get(&exact_request, EXACT_BODY_LIMIT);
-    trace(&format!(
-        "exact {} {}",
-        exact_request,
-        exact_response.label()
-    ));
-    trace_http(trace, "exact", &exact_request, &exact_response, exact_ms);
-    let mut exact = candidates_of(&exact_response);
-    let mut exact_responses = vec![exact_response];
+    sent.push(exact_request.clone());
+    let mut exact: Vec<Candidate> = Vec::new();
+    let mut exact_responses: Vec<net::Response> = Vec::new();
+    match timed_get(&exact_request, EXACT_BODY_LIMIT) {
+        Some((exact_response, exact_ms)) => {
+            trace(&format!(
+                "exact {} {}",
+                exact_request,
+                exact_response.label()
+            ));
+            trace_http(trace, "exact", &exact_request, &exact_response, exact_ms);
+            exact = candidates_of(&exact_response);
+            exact_responses.push(exact_response);
+        }
+        // No time left before the first request: report a timeout so the
+        // outcome is a failure, never "this song has no lyrics".
+        None => exact_responses.push(net::Response::Timeout),
+    }
 
     // A 404 with an album in the query may simply mean the album is spelled
     // differently upstream. Ask the same artist/title/length question once
-    // more without it - a general fallback, not a track rule.
-    if !obsolete() && should_retry_without_album(&exact_responses[0], q) {
+    // more without it - a general fallback, not a track rule. This is the
+    // only retry a non-transient status gets.
+    if !stop()
+        && exact_responses
+            .first()
+            .is_some_and(|r| should_retry_without_album(r, q))
+    {
         let retry_request = exact_url_without_album(q);
-        let (retry_response, retry_ms) = timed_get(&retry_request, EXACT_BODY_LIMIT);
-        trace(&format!(
-            "exact retry {} {}",
-            retry_request,
-            retry_response.label()
-        ));
-        trace_http(
-            trace,
-            "exact-retry",
-            &retry_request,
-            &retry_response,
-            retry_ms,
-        );
-        exact.extend(candidates_of(&retry_response));
-        exact_responses.push(retry_response);
+        sent.push(retry_request.clone());
+        match timed_get(&retry_request, EXACT_BODY_LIMIT) {
+            Some((retry_response, retry_ms)) => {
+                trace(&format!(
+                    "exact retry {} {}",
+                    retry_request,
+                    retry_response.label()
+                ));
+                trace_http(
+                    trace,
+                    "exact-retry",
+                    &retry_request,
+                    &retry_response,
+                    retry_ms,
+                );
+                exact.extend(candidates_of(&retry_response));
+                exact_responses.push(retry_response);
+            }
+            None => exact_responses.push(net::Response::Timeout),
+        }
     }
 
     trace(&format!("exact: {} candidate(s)", exact.len()));
@@ -978,7 +1158,7 @@ fn fetch_with(q: &Query, trace: &mut dyn FnMut(&str), obsolete: &dyn Fn() -> boo
     let mut found: Vec<Candidate> = Vec::new();
     let mut search_responses: Vec<net::Response> = Vec::new();
     for (tier, request) in search_tiers(q) {
-        if obsolete()
+        if stop()
             || exact_responses
                 .iter()
                 .chain(&search_responses)
@@ -986,7 +1166,16 @@ fn fetch_with(q: &Query, trace: &mut dyn FnMut(&str), obsolete: &dyn Fn() -> boo
         {
             break;
         }
-        let (response, ms) = timed_get(&request, SEARCH_BODY_LIMIT);
+        if sent.contains(&request) {
+            trace(&format!("search skip duplicate tier={tier} url={request}"));
+            continue;
+        }
+        sent.push(request.clone());
+        let Some((response, ms)) = timed_get(&request, SEARCH_BODY_LIMIT) else {
+            // The shared budget ran out mid-tier: a failure, not a miss.
+            search_responses.push(net::Response::Timeout);
+            break;
+        };
         trace(&format!("search {} {}", request, response.label()));
         trace_http(trace, tier, &request, &response, ms);
         let cands = candidates_of(&response);
@@ -1480,7 +1669,12 @@ pub fn probe(q: &Query) -> Option<Lyrics> {
         }
     }
 
-    let fetched = fetch_with(q, &mut |line| println!("[lyrics] {line}"), &|| false);
+    let fetched = fetch_with(
+        q,
+        &mut |line| println!("[lyrics] {line}"),
+        &|| false,
+        Deadline::in_ms(LOOKUP_DEADLINE_MS),
+    );
     match &fetched.selection {
         Some(sel) => {
             println!(
@@ -2139,6 +2333,108 @@ mod tests {
         );
     }
 
+    /// The A -> B -> A skip: the second visit is served from memory, with no
+    /// disk read and no network, and the least recently used track is dropped
+    /// at capacity.
+    #[test]
+    fn the_memory_cache_restores_a_track_after_a_skip_away_and_back() {
+        let key_a = memory_key("Artist", "Song A", 194_000.0, "Album", Script::Latin);
+        let key_b = memory_key("Artist", "Song B", 200_000.0, "Album", Script::Latin);
+        let a = Lyrics::plain("a");
+        let b = Lyrics::plain("b");
+        let mut cache = MemoryCache::new(2);
+        assert_eq!(cache.get(&key_a), None);
+        cache.put(key_a.clone(), a.clone());
+        cache.put(key_b.clone(), b.clone());
+        assert_eq!(cache.get(&key_b), Some(b));
+        assert_eq!(cache.get(&key_a), Some(a));
+        // Case, padding and sub-second duration drift do not split the key.
+        assert_eq!(
+            memory_key(" artist ", "SONG A", 194_400.0, "album", Script::Latin),
+            key_a
+        );
+        // A different script is a different document.
+        assert_ne!(
+            memory_key("Artist", "Song A", 194_000.0, "Album", Script::Native),
+            key_a
+        );
+        // At capacity the least recently used entry goes: A was just hit, so B
+        // is the one evicted.
+        cache.put(
+            memory_key("Other", "Song C", 10_000.0, "", Script::Latin),
+            Lyrics::plain("c"),
+        );
+        assert!(cache.get(&key_b).is_none());
+        assert!(cache.get(&key_a).is_some());
+    }
+
+    /// One deadline covers every tier and retry; once spent, no request is
+    /// started and the outcome is a failure, never a "no lyrics" answer.
+    #[test]
+    fn the_lookup_deadline_is_shared_and_eventually_spent() {
+        let deadline = Deadline::in_ms(50);
+        assert!(!deadline.expired());
+        let timeout = deadline.timeout_ms(REQUEST_TIMEOUT_MS).unwrap();
+        assert!((1..=50).contains(&timeout), "got {timeout}");
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(deadline.expired());
+        assert_eq!(deadline.remaining(), None);
+        assert_eq!(deadline.timeout_ms(REQUEST_TIMEOUT_MS), None);
+    }
+
+    /// Only transient failures are retried, and only while the request is
+    /// current. A 404 is a served answer: the same question would repeat it.
+    #[test]
+    fn a_served_404_is_not_retried() {
+        let result = |outcome, failure| Lookup {
+            lyrics: None,
+            outcome,
+            failure,
+        };
+        use net::FailureKind;
+        assert!(!retryable_lookup(
+            &result(Outcome::Unavailable, Some(FailureKind::Unavailable)),
+            1,
+            false
+        ));
+        assert!(!retryable_lookup(
+            &result(Outcome::Failed, Some(FailureKind::Rejected)),
+            1,
+            false
+        ));
+        assert!(!retryable_lookup(
+            &result(Outcome::Failed, Some(FailureKind::Parse)),
+            1,
+            false
+        ));
+        assert!(!retryable_lookup(
+            &result(Outcome::Failed, Some(FailureKind::RateLimited)),
+            1,
+            false
+        ));
+        assert!(retryable_lookup(
+            &result(Outcome::Failed, Some(FailureKind::Timeout)),
+            1,
+            false
+        ));
+        assert!(retryable_lookup(
+            &result(Outcome::Failed, Some(FailureKind::Network)),
+            1,
+            false
+        ));
+        // No second retry, and never after the request became obsolete.
+        assert!(!retryable_lookup(
+            &result(Outcome::Failed, Some(FailureKind::Timeout)),
+            2,
+            false
+        ));
+        assert!(!retryable_lookup(
+            &result(Outcome::Failed, Some(FailureKind::Timeout)),
+            1,
+            true
+        ));
+    }
+
     /// The cache tests need somewhere writable. `CARGO_TARGET_TMPDIR` is set by
     /// cargo for integration tests only, so fall back to a directory next to the
     /// test binary — the system temp dir is refused on some hardened setups.
@@ -2520,6 +2816,33 @@ mod tests {
         assert!(
             picked.text().unwrap().contains("right"),
             "the album cut should win, got {picked:?}"
+        );
+    }
+
+    /// A near-miss edit (9 s off) must never outrank the exact-length record,
+    /// even when listed first, and its timings are labelled estimated rather
+    /// than trusted as line sync.
+    #[test]
+    fn a_different_length_edit_never_outranks_the_exact_recording() {
+        let query = q(Script::Latin);
+        let cand = |id, duration_ms, text: &str| Candidate {
+            id: Some(id),
+            track: "Nee Enna".into(),
+            artist: "Anirudh Ravichander".into(),
+            album: "Album".into(),
+            duration_ms,
+            synced: Some(text.into()),
+            ..Default::default()
+        };
+        let off = cand(1, query.duration_ms + 9_000.0, "[00:01.00]off");
+        let exact = cand(2, query.duration_ms, "[00:01.00]exact");
+        let both = [off.clone(), exact];
+        let got = pick(&both, &query).expect("a pick");
+        assert_eq!(got.id, Some(2), "the exact length must win");
+        assert_eq!(quality_for(&off, &query), TimingQuality::Estimated);
+        assert_eq!(
+            quality_for(&cand(3, query.duration_ms, "x"), &query),
+            TimingQuality::LineSync
         );
     }
 

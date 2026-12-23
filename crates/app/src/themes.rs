@@ -1,16 +1,15 @@
 //! Named fullscreen themes.
 //!
-//! Each theme provides a four-stop gradient, ink, accent, overlay,
-//! ghost/neighbor alpha, and HUD colours. Values are literals pinned by
-//! tests; only album-art-derived liquid accents are WCAG-clamped
-//! (`palette.rs`).
+//! Each theme provides a four-stop gradient, ink, accent, ghost/neighbor
+//! alpha, and HUD colours. Values are literals pinned by tests; only
+//! album-art-derived liquid accents are WCAG-clamped (`palette.rs`).
 
 /// One named fullscreen look.
 ///
-/// A few fields are inventory rather than inputs to the current renderer
-/// (`overlay` is the theme's full-screen tint, `ghost`/`neighbor` are the
-/// same numbers the shared motion formulas already use). They are kept as real
-/// tokens so the mapping is complete and testable, hence the allow.
+/// `ghost`/`neighbor` are inventory rather than inputs to the current
+/// renderer: they are the same numbers the shared motion formulas already
+/// use. They are kept as real tokens so the mapping is complete and
+/// testable, hence the allow.
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NamedTheme {
@@ -22,8 +21,6 @@ pub struct NamedTheme {
     pub text: [u8; 3],
     /// Karaoke fill / accent: the third gradient stop.
     pub accent: [u8; 3],
-    /// The theme's full-screen tint over the shader (`RGBA`).
-    pub overlay: [u8; 4],
     /// Ghost alpha of the unit being left: at settle 0 and at settle 1.
     pub ghost: (f32, f32),
     /// Alpha of every other neighbour.
@@ -31,7 +28,6 @@ pub struct NamedTheme {
     pub hud_bg: [u8; 3],
     pub hud_border: [u8; 3],
     pub hud_text: [u8; 3],
-    pub hud_secondary: [u8; 3],
 }
 
 impl NamedTheme {
@@ -108,13 +104,11 @@ const fn reactive(name: &'static str, gradient: [[u8; 3]; 4]) -> NamedTheme {
         gradient,
         text: [255, 250, 255],
         accent: gradient[2],
-        overlay: [8, 5, 15, 80],
         ghost: (0.13, 0.71),
         neighbor: 0.09,
         hud_bg: [27, 27, 32],
         hud_border: [54, 54, 61],
         hud_text: [250, 250, 250],
-        hud_secondary: [170, 170, 181],
     }
 }
 
@@ -129,13 +123,11 @@ pub const THEMES: [NamedTheme; 12] = [
         ],
         text: [0x10, 0x12, 0x22],
         accent: [0xff, 0xb8, 0x00],
-        overlay: [0xf6, 0xf1, 0xe7, 0x42],
         ghost: (0.13, 0.71),
         neighbor: 0.09,
         hud_bg: [0x1b, 0x1b, 0x20],
         hud_border: [0x36, 0x36, 0x3d],
         hud_text: [0xfa, 0xfa, 0xfa],
-        hud_secondary: [0xaa, 0xaa, 0xb5],
     },
     NamedTheme {
         name: "ASCII · Night",
@@ -147,26 +139,22 @@ pub const THEMES: [NamedTheme; 12] = [
         ],
         text: [0xd9, 0xfb, 0xff],
         accent: [0x47, 0xc6, 0xff],
-        overlay: [0x08, 0x09, 0x0c, 0x44],
         ghost: (0.13, 0.71),
         neighbor: 0.09,
         hud_bg: [0x1b, 0x1b, 0x20],
         hud_border: [0x36, 0x36, 0x3d],
         hud_text: [0xfa, 0xfa, 0xfa],
-        hud_secondary: [0xaa, 0xaa, 0xb5],
     },
     NamedTheme {
         name: "Tide · Liquid Beats",
         gradient: [[5, 9, 26], [72, 75, 255], [24, 235, 214], [255, 78, 124]],
         text: [244, 255, 255],
         accent: [24, 235, 214],
-        overlay: [5, 9, 26, 90],
         ghost: (0.13, 0.71),
         neighbor: 0.09,
         hud_bg: [27, 27, 32],
         hud_border: [54, 54, 61],
         hud_text: [250, 250, 250],
-        hud_secondary: [170, 170, 181],
     },
     reactive(
         "Speaker Liquid",

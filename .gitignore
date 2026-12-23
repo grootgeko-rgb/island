@@ -1,2 +1,4 @@
 .tools/
 target/
+# ISLAND_TRACE=1 capture files
+trace*.log

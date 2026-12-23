@@ -24,6 +24,7 @@ use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionPlaybackStatus,
     GlobalSystemMediaTransportControlsSessionTimelineProperties as TimelineProperties,
 };
+use windows::Storage::Streams::IRandomAccessStreamReference;
 
 pub struct SmtcSource {
     manager: Option<GlobalSystemMediaTransportControlsSessionManager>,
@@ -45,6 +46,9 @@ pub struct SmtcSource {
     /// that appears later (Chrome downloads it after the metadata) triggers an
     /// immediate re-read instead of waiting for the schedule.
     thumb_available: bool,
+    /// The current session's thumbnail reference, kept from the metadata read
+    /// so the expensive decode can run later, off the lyric-request path.
+    pending_thumb: Option<IRandomAccessStreamReference>,
     /// The last published timestamp already traced past the 5 s horizon.
     traced_age: Option<f64>,
 }
@@ -63,6 +67,7 @@ impl SmtcSource {
             last: Snapshot::default(),
             cover: CoverTracker::default(),
             thumb_available: false,
+            pending_thumb: None,
             traced_age: None,
         }
     }
@@ -202,9 +207,20 @@ fn first_playing(flags: &[bool]) -> Option<usize> {
 }
 
 /// Identity of a track, for deciding when cached artwork is stale.
+///
+/// Album and rounded length are part of it: two recordings can share a title
+/// and artist (a single and an album cut, a studio and a live take), and the
+/// old title|artist key made the second one inherit the first one's cover
+/// instead of restarting [`CoverTracker::begin`].
 fn track_key(track: Option<&Track>) -> String {
     match track {
-        Some(t) => format!("{}|{}", t.title, t.artist),
+        Some(t) => format!(
+            "{}|{}|{}|{}",
+            t.title,
+            t.artist,
+            t.album,
+            (t.duration_ms.max(0.0) / 1000.0).round() as i64
+        ),
         None => String::new(),
     }
 }
@@ -542,6 +558,10 @@ impl SmtcSource {
                     hstring_to_string(props.Artist()),
                     hstring_to_string(props.AlbumTitle()),
                 );
+                // Only the reference is taken here; opening the stream and
+                // decoding the bitmap is a cross-process round trip and runs
+                // in `artwork()`, after the lyric request is dispatched.
+                self.pending_thumb = props.Thumbnail().ok();
                 fetched = Some(props);
                 triple
             }
@@ -575,21 +595,16 @@ impl SmtcSource {
         // or an icon: keep reading on a short, bounded schedule and re-read at
         // once when a thumbnail appears. Any decoded thumbnail is the cover,
         // whatever its size. Decoding is a round trip into another process, so
-        // it only runs when the tracker says it is due, never on every poll.
+        // it is left to `artwork()`, which the UI calls after dispatching the
+        // lyric request - never on the path that starts a lookup.
         let now = Instant::now();
         let key = track_key(track.as_ref());
         self.cover.begin(&key, now);
-        if let Some(props) = fetched.as_ref() {
-            let available = props.Thumbnail().is_ok();
-            if available && !self.thumb_available {
-                self.cover.force_due(now);
-            }
-            self.thumb_available = available;
+        let available = self.pending_thumb.is_some();
+        if available && !self.thumb_available {
+            self.cover.force_due(now);
         }
-        if self.cover.due(now) {
-            let thumbnail = fetched.as_ref().and_then(art::fetch);
-            self.cover.accept(thumbnail, now);
-        }
+        self.thumb_available = available;
         if let Some(track) = track.as_mut() {
             track.has_art = self.cover.art().is_some();
         }
@@ -697,6 +712,14 @@ impl PlaybackSource for SmtcSource {
     }
 
     fn artwork(&mut self) -> Option<&Artwork> {
+        // The decode is a cross-process round trip. It runs here, after the UI
+        // has already dispatched the lyric request for this track, and only
+        // when the tracker says a read is due.
+        let now = Instant::now();
+        if self.cover.due(now) {
+            let fetched = self.pending_thumb.as_ref().and_then(crate::art::fetch);
+            self.cover.accept(fetched, now);
+        }
         self.cover.art()
     }
 
@@ -1066,12 +1089,83 @@ mod tests {
         assert!((clock.position_ms(t2) - 1_200.0).abs() < 1e-6);
     }
 
+    /// Spotify -> YouTube -> Spotify: returning to a Playing session must be a
+    /// clean SessionChanged that adopts the player's own position at once,
+    /// instead of carrying the estimate built while the other app was in front.
+    #[test]
+    fn returning_to_a_playing_spotify_session_resets_the_clock_without_lag() {
+        use island_core::playback::{Decision, PositionClock};
+        use std::time::{Duration, Instant};
+
+        let track = Track {
+            title: "Some Song".into(),
+            artist: "Some Artist".into(),
+            album: "Some Album".into(),
+            duration_ms: 200_000.0,
+            has_art: false,
+        };
+        let snap = |app: &str, position_ms, updated_ms| Snapshot {
+            track: Some(track.clone()),
+            state: PlaybackState::Playing,
+            position_ms,
+            position_streams: false,
+            source: app.into(),
+            session: session_id(app, Some(&track)),
+            updated_ms: Some(updated_ms),
+        };
+        let base = Instant::now();
+        let mut clock = PositionClock::new(base);
+        let spotify = snap("Spotify.exe", 30_000.0, 1_797_678_800_000.0);
+        assert_eq!(clock.anchor_explained(&spotify, base), Decision::First);
+        let t1 = base + Duration::from_secs(2);
+        assert!((clock.position_ms(t1) - 32_000.0).abs() < 1.0);
+
+        let youtube = snap("chrome.exe", 5_000.0, 1_797_678_802_000.0);
+        assert_eq!(
+            clock.anchor_explained(&youtube, t1),
+            Decision::SessionChanged
+        );
+        assert!((clock.position_ms(t1) - 5_000.0).abs() < 1.0);
+
+        let back = snap("Spotify.exe", 34_000.0, 1_797_678_804_000.0);
+        let t2 = base + Duration::from_secs(4);
+        assert_eq!(clock.anchor_explained(&back, t2), Decision::SessionChanged);
+        assert!(
+            (clock.position_ms(t2) - 34_000.0).abs() < 1.0,
+            "the returning session's position must replace the stale estimate"
+        );
+    }
+
     fn cover(w: u32, h: u32, px: u32) -> Artwork {
         Artwork {
             width: w,
             height: h,
             pixels: vec![px; (w * h) as usize],
         }
+    }
+
+    /// Two distinct recordings with the same title and artist must not share
+    /// a cover cache entry: the album or the length separates them.
+    #[test]
+    fn the_track_key_tells_apart_recordings_with_the_same_names() {
+        let base = Track {
+            title: "Same Song".into(),
+            artist: "Same Artist".into(),
+            album: "Album".into(),
+            duration_ms: 193_000.0,
+            has_art: false,
+        };
+        let mut live = base.clone();
+        live.album = "Live".into();
+        let mut album_cut = base.clone();
+        album_cut.duration_ms = 220_000.0;
+        assert_ne!(track_key(Some(&base)), track_key(Some(&live)));
+        assert_ne!(track_key(Some(&base)), track_key(Some(&album_cut)));
+        // Sub-second jitter is the same recording; no track is the empty key.
+        let mut jitter = base.clone();
+        jitter.duration_ms = 193_400.0;
+        assert_eq!(track_key(Some(&base)), track_key(Some(&jitter)));
+        assert_eq!(track_key(None), "");
     }
 
     /// The reported bug: a 150x83 Chrome/YouTube thumbnail is a real cover.

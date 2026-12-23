@@ -12,6 +12,7 @@
 
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::{Mutex, OnceLock};
 use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
@@ -210,6 +211,124 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// The agent string WinHTTP keeps for the session's lifetime. LRCLIB asks
+/// clients to identify themselves; WinHTTP sends nothing by default.
+const AGENT: &str = "island/0.1 (Windows music island)";
+
+/// A WinHTTP handle with an owner: closed exactly once, when it drops.
+///
+/// The handles are raw pointers, so the `Send`/`Sync` promises are made here:
+/// WinHTTP documents session and connect handles as usable from several
+/// threads, and request handles stay on the thread that opened them.
+struct Handle(*mut c_void);
+
+// SAFETY: see the type's comment. The pointer is only ever passed back to
+// WinHTTP, and `Drop` is the single place it is closed.
+unsafe impl Send for Handle {}
+unsafe impl Sync for Handle {}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { WinHttpCloseHandle(self.0) };
+        }
+    }
+}
+
+/// One process-wide WinHTTP session, kept open across requests.
+///
+/// Opening a session per GET was what made every lyric request pay a fresh
+/// TCP/TLS handshake to lrclib.net: WinHTTP pools connections inside a
+/// session, and closing it after each call threw the pool away. The session
+/// lives as long as the process (a static is never dropped), and the wrapper's
+/// `Drop` still closes it properly for any non-static use.
+struct Client {
+    session: Handle,
+    /// The agent string must outlive the session that was opened with it.
+    _agent: Vec<u16>,
+    /// Connect handles are cached per (host, port) for the same reason: the
+    /// connection pool belongs to them. Entries are never removed, so a raw
+    /// pointer handed out stays valid for the process lifetime.
+    connects: Mutex<Vec<(String, u16, Handle)>>,
+}
+
+static CLIENT: OnceLock<Option<Client>> = OnceLock::new();
+
+fn client() -> Option<&'static Client> {
+    CLIENT
+        .get_or_init(|| {
+            let agent = wide(AGENT);
+            // SAFETY: the agent string lives in the Client next to the handle.
+            let session = unsafe {
+                WinHttpOpen(
+                    agent.as_ptr(),
+                    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                    ptr::null(),
+                    ptr::null(),
+                    0,
+                )
+            };
+            if session.is_null() {
+                return None;
+            }
+            Some(Client {
+                session: Handle(session),
+                _agent: agent,
+                connects: Mutex::new(Vec::new()),
+            })
+        })
+        .as_ref()
+}
+
+impl Client {
+    /// A connect handle for `host:port`, created once and then reused so its
+    /// pooled connections survive between requests.
+    fn connect(&self, host: &str, port: u16) -> *mut c_void {
+        let mut connects = self
+            .connects
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((_, _, handle)) = connects
+            .iter()
+            .find(|(cached, cached_port, _)| cached == host && *cached_port == port)
+        {
+            return handle.0;
+        }
+        let host_w = wide(host);
+        // SAFETY: `host_w` is a live wide string for the call; the session is open.
+        let connect = unsafe { WinHttpConnect(self.session.0, host_w.as_ptr(), port, 0) };
+        if connect.is_null() {
+            return ptr::null_mut();
+        }
+        connects.push((host.to_string(), port, Handle(connect)));
+        connect
+    }
+}
+
+/// Sleep, but wake up and give up as soon as `obsolete` says the work is no
+/// longer wanted.
+///
+/// A plain `sleep` is how a skipped track kept the lyrics worker blocked for
+/// up to a second of backoff, and the next track waited behind it. The sleep is
+/// taken in short slices so cancellation is noticed within 50 ms; returns
+/// `false` when the wait was abandoned.
+pub fn sleep_cancellable(total: std::time::Duration, obsolete: &dyn Fn() -> bool) -> bool {
+    const SLICE: std::time::Duration = std::time::Duration::from_millis(50);
+    if obsolete() {
+        return false;
+    }
+    let mut left = total;
+    while left > std::time::Duration::ZERO {
+        let slice = left.min(SLICE);
+        std::thread::sleep(slice);
+        left -= slice;
+        if obsolete() {
+            return false;
+        }
+    }
+    true
+}
+
 /// Split `https://host/path?query` into the pieces WinHTTP wants.
 pub fn split_url(url: &str) -> Option<(String, u16, String)> {
     let rest = url.strip_prefix("https://")?;
@@ -240,8 +359,11 @@ pub fn get_limited(
     for attempt in 0..ATTEMPTS {
         if attempt > 0 {
             // A short pause keeps a retry from landing on the same overloaded
-            // moment without making the worker feel hung.
-            std::thread::sleep(std::time::Duration::from_millis(250));
+            // moment without making the worker feel hung. Sliced, so a skip
+            // cancels the retry at once instead of after the whole pause.
+            if obsolete() || !sleep_cancellable(std::time::Duration::from_millis(250), obsolete) {
+                break;
+            }
         }
         if obsolete() {
             break;
@@ -259,36 +381,22 @@ fn get_once(url: &str, timeout_ms: i32, max_body: usize, obsolete: &dyn Fn() -> 
     let Some((host, port, target)) = split_url(url) else {
         return Response::Failed;
     };
-    const AGENT: &str = "island/0.1 (Windows music island)";
-    let agent = wide(AGENT);
-    let host_w = wide(&host);
     let verb = wide("GET");
     let target_w = wide(&target);
-    // LRCLIB asks clients to identify themselves; WinHTTP sends nothing by default.
     let headers = wide(&format!(
         "User-Agent: {AGENT}\r\nAccept: application/json\r\n"
     ));
 
-    // SAFETY: every handle is checked before use and closed on every path out,
-    // and each buffer outlives the call that reads it.
+    // SAFETY: every handle is checked before use, each buffer outlives the call
+    // that reads it, and the request handle is closed on every path out. The
+    // session and connect handles are owned by the process-wide client.
     unsafe {
-        let session = WinHttpOpen(
-            agent.as_ptr(),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            ptr::null(),
-            ptr::null(),
-            0,
-        );
-        if session.is_null() {
+        let Some(client) = client() else {
             return failure();
-        }
-        WinHttpSetTimeouts(session, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
-
-        let connect = WinHttpConnect(session, host_w.as_ptr(), port, 0);
+        };
+        let connect = client.connect(&host, port);
         if connect.is_null() {
-            let response = failure();
-            WinHttpCloseHandle(session);
-            return response;
+            return failure();
         }
 
         let request = WinHttpOpenRequest(
@@ -301,11 +409,13 @@ fn get_once(url: &str, timeout_ms: i32, max_body: usize, obsolete: &dyn Fn() -> 
             WINHTTP_FLAG_SECURE,
         );
         if request.is_null() {
-            let response = failure();
-            WinHttpCloseHandle(connect);
-            WinHttpCloseHandle(session);
-            return response;
+            return failure();
         }
+
+        // Per-request, not per-session: the timeout belongs to this attempt,
+        // and the shared session must not carry one attempt's budget into the
+        // next.
+        WinHttpSetTimeouts(request, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
 
         let response = fetch(
             request,
@@ -315,8 +425,6 @@ fn get_once(url: &str, timeout_ms: i32, max_body: usize, obsolete: &dyn Fn() -> 
             obsolete,
         );
         WinHttpCloseHandle(request);
-        WinHttpCloseHandle(connect);
-        WinHttpCloseHandle(session);
         response
     }
 }
@@ -513,6 +621,52 @@ mod tests {
         assert!(FailureKind::RateLimited.transient());
         assert!(!FailureKind::Oversized.transient());
         assert!(!FailureKind::Unavailable.transient());
+    }
+
+    /// The backoff between attempts must abandon as soon as the request is
+    /// obsolete: a skipped track cannot wait out the whole pause.
+    #[test]
+    fn a_backoff_sleep_is_cancelled_by_an_obsolete_request() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let flag = Arc::new(AtomicBool::new(false));
+        let setter = flag.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            setter.store(true, Ordering::Release);
+        });
+        let started = Instant::now();
+        let finished =
+            sleep_cancellable(Duration::from_millis(750), &|| flag.load(Ordering::Acquire));
+        assert!(!finished, "an obsolete wait reports that it gave up");
+        assert!(
+            started.elapsed() < Duration::from_millis(400),
+            "the sleep was not sliced: {:?}",
+            started.elapsed()
+        );
+
+        // Already obsolete: no sleep at all.
+        let started = Instant::now();
+        assert!(!sleep_cancellable(Duration::from_millis(750), &|| true));
+        assert!(started.elapsed() < Duration::from_millis(100));
+
+        // A short wait that nobody cancels runs to its end and says so.
+        assert!(sleep_cancellable(Duration::from_millis(30), &|| false));
+    }
+
+    /// A 404 is a served answer: the same question would come back identical,
+    /// so it is never retried. A timeout or a 5xx is transient and is.
+    #[test]
+    fn only_transient_responses_are_worth_retrying() {
+        assert!(!Response::Error(404).retryable());
+        assert!(!Response::Error(400).retryable());
+        assert!(!Response::Error(429).retryable());
+        assert!(Response::Error(503).retryable());
+        assert!(Response::Timeout.retryable());
+        assert!(Response::Failed.retryable());
+        assert!(!Response::Ok("[]".into()).retryable());
     }
 
     /// The body is classified before anything is parsed: a capped, cut-short

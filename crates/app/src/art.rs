@@ -11,8 +11,7 @@ use windows::core::Interface;
 use windows::Graphics::Imaging::{
     BitmapAlphaMode, BitmapDecoder, BitmapPixelFormat, SoftwareBitmap,
 };
-use windows::Media::Control::GlobalSystemMediaTransportControlsSessionMediaProperties;
-use windows::Storage::Streams::Buffer;
+use windows::Storage::Streams::{Buffer, IRandomAccessStreamReference};
 use windows::Win32::System::WinRT::IBufferByteAccess;
 
 /// Covers are shown at ~112 logical px; 320 keeps them crisp at any DPI without
@@ -40,11 +39,14 @@ pub fn hash(art: &Artwork) -> u64 {
     h
 }
 
-/// Fetch and decode the current session's thumbnail.
-pub fn fetch(props: &GlobalSystemMediaTransportControlsSessionMediaProperties) -> Option<Artwork> {
+/// Fetch and decode a thumbnail reference.
+///
+/// Taking the reference rather than the media properties lets the caller hold
+/// it from the metadata read and run the decode later, off the critical path
+/// that starts a lyric lookup.
+pub fn fetch(thumb: &IRandomAccessStreamReference) -> Option<Artwork> {
     // `Thumbnail` is absent for plenty of browser sessions; that is normal, not
-    // an error worth reporting.
-    let thumb = props.Thumbnail().ok()?;
+    // an error worth reporting - the caller has already checked for a reference.
     let stream = thumb.OpenReadAsync().ok()?.join().ok()?;
     let decoder = BitmapDecoder::CreateAsync(&stream).ok()?.join().ok()?;
 

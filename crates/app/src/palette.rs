@@ -11,8 +11,6 @@
 //! All colours are sRGB triples. The shader receives them as `0xRRGGBB`
 //! words; nothing here depends on the track, so any cover exercises it.
 
-#![allow(dead_code)]
-
 use island_core::Artwork;
 
 /// The Mist palette, dark to light, mirrored by

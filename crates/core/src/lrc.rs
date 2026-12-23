@@ -112,7 +112,12 @@ impl Lyrics {
     /// Parse an LRC document. Returns `None` if it contains no timestamps at
     /// all — the caller then falls back to [`Lyrics::plain`].
     pub fn parse_lrc(raw: &str) -> Option<Lyrics> {
-        let mut offset_ms: i64 = 0;
+        // The offset tag applies to the whole document, wherever it appears.
+        // Applying it while streaming (the old way) shifted only the lines
+        // after it: a file that appends `[offset:…]` at the end kept every
+        // earlier line unshifted, which is how a document can come out with
+        // its lines out of order.
+        let offset_ms = document_offset(raw);
         let mut entries: Vec<Line> = Vec::new();
 
         for raw_line in raw.lines() {
@@ -123,20 +128,26 @@ impl Lyrics {
             while rest.starts_with('[') {
                 let Some(close) = rest.find(']') else { break };
                 let tag = rest[1..close].trim();
-                rest = &rest[close + 1..];
 
-                if let Some(off) = tag.strip_prefix("offset:") {
-                    if let Ok(v) = off.trim().parse::<i64>() {
-                        offset_ms = v;
-                    }
+                if tag.starts_with("offset:") {
+                    // Already applied to every line by `document_offset`.
+                    rest = &rest[close + 1..];
                     continue;
                 }
 
                 match parse_timestamp(tag) {
-                    Some(ms) => stamps.push(ms),
-                    // `[ar:…]`, `[ti:…]`, `[by:…]` etc. — drop the whole line.
+                    Some(ms) => {
+                        stamps.push(ms);
+                        rest = &rest[close + 1..];
+                    }
+                    // `[ar:…]`, `[ti:…]`, `[by:…]` etc. before any timestamp
+                    // are metadata: drop the whole line. After a timestamp a
+                    // bracketed word is lyric text (`[Chorus]`), so it is left
+                    // in `rest` instead of silently losing the line.
                     None => {
-                        is_metadata = true;
+                        if stamps.is_empty() {
+                            is_metadata = true;
+                        }
                         break;
                     }
                 }
@@ -426,6 +437,27 @@ impl Lyrics {
         let filled = done as f32 + current_chars as f32 * within;
         Some((filled / total as f32).clamp(0.0, 1.0))
     }
+}
+
+/// The document's `[offset:…]` tag: the last one wins, and it is read before
+/// any line is timed so its position in the file cannot matter.
+fn document_offset(raw: &str) -> i64 {
+    let mut offset = 0;
+    for line in raw.lines() {
+        let mut rest = line.trim_start();
+        while let Some(open) = rest.strip_prefix('[') {
+            let Some(close) = open.find(']') else { break };
+            if let Some(v) = open[..close]
+                .trim()
+                .strip_prefix("offset:")
+                .and_then(|v| v.trim().parse::<i64>().ok())
+            {
+                offset = v;
+            }
+            rest = &open[close + 1..];
+        }
+    }
+    offset
 }
 
 /// `mm:ss`, `mm:ss.xx`, `hh:mm:ss.xxx`. Returns milliseconds.
@@ -772,6 +804,65 @@ mod tests {
         assert_eq!(l.lines[0].at_ms, 10_000);
         assert_eq!(l.lines[1].at_ms, 20_000);
         assert_eq!(l.lines[2].at_ms, 3_723_500);
+    }
+
+    /// A line tagged with several timestamps becomes one cue per tag, and the
+    /// document is stably sorted by time: equal starts keep their file order
+    /// and merge in it, so a chorus repeat can never shuffle the active line.
+    #[test]
+    fn multi_timestamp_lines_expand_every_tag_and_sort_stably() {
+        let raw = "[00:30.00][00:10.00]Chorus\n[00:20.00]Verse\n[00:10.00]Same start\n";
+        let l = Lyrics::parse_lrc(raw).unwrap();
+        let at: Vec<(u64, &str)> = l.lines.iter().map(|x| (x.at_ms, x.text.as_str())).collect();
+        assert_eq!(
+            at,
+            vec![
+                (10_000, "Chorus Same start"),
+                (20_000, "Verse"),
+                (30_000, "Chorus"),
+            ]
+        );
+    }
+
+    #[test]
+    fn out_of_order_documents_are_sorted_by_time() {
+        let raw = "[00:30.00]third\n[00:10.00]first\n[00:20.00]second\n";
+        let l = Lyrics::parse_lrc(raw).unwrap();
+        assert_eq!(
+            l.lines.iter().map(|x| x.at_ms).collect::<Vec<_>>(),
+            vec![10_000, 20_000, 30_000]
+        );
+        assert_eq!(
+            l.index_at(25_000).map(|i| l.lines[i].text.as_str()),
+            Some("second")
+        );
+    }
+
+    /// A bracketed section marker after the timestamp (`[Chorus]`) is lyric
+    /// text, not metadata: dropping the line left a hole in the document.
+    #[test]
+    fn a_bracketed_section_marker_after_a_timestamp_stays_lyric_text() {
+        let raw = "[ar:X]\n[00:10.00][Chorus] Sing it\n[00:20.00]next\n";
+        let l = Lyrics::parse_lrc(raw).unwrap();
+        assert_eq!(l.len(), 2);
+        assert_eq!(l.lines[0].text, "[Chorus] Sing it");
+        assert_eq!(l.lines[1].text, "next");
+    }
+
+    /// The offset tag is document-wide: one appended at the end must shift the
+    /// lines before it too. Applying it only to later lines reordered the file.
+    #[test]
+    fn an_offset_tag_applies_to_the_whole_document_wherever_it_appears() {
+        let raw = "[00:10.00]before\n[offset:500]\n[00:20.00]after\n";
+        let l = Lyrics::parse_lrc(raw).unwrap();
+        assert_eq!(l.lines[0].at_ms, 10_500);
+        assert_eq!(l.lines[1].at_ms, 20_500);
+
+        // Last tag wins, as before.
+        let raw = "[offset:500]\n[00:10.00]a\n[offset:-250]\n[00:20.00]b\n";
+        let l = Lyrics::parse_lrc(raw).unwrap();
+        assert_eq!(l.lines[0].at_ms, 9_750);
+        assert_eq!(l.lines[1].at_ms, 19_750);
     }
 
     #[test]

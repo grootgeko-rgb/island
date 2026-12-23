@@ -520,6 +520,10 @@ impl MistSurface {
     /// Render the small buffer, then stretch it over the whole back buffer.
     /// `SRCCOPY` with the DC's default `COLORONCOLOR` stretch mode: nearest
     /// pixel, no halftone averaging.
+    ///
+    /// The look is chosen by the explicit theme index, never by comparing
+    /// gradient arrays: two themes may legitimately share a stop, and a
+    /// palette comparison would then paint the wrong one.
     #[allow(clippy::too_many_arguments)]
     fn paint(
         &mut self,
@@ -528,25 +532,28 @@ impl MistSurface {
         h: i32,
         drift: f32,
         audio: (Option<(f32, f32)>, [f32; 3]),
-        palette: &[[u8; 3]; 4],
+        theme_index: usize,
         art: Option<&Artwork>,
     ) -> bool {
         let len = crate::mist::WIDTH * crate::mist::HEIGHT * 4;
         let buf = unsafe { std::slice::from_raw_parts_mut(self.bits, len) };
-        if let Some(index) = (crate::themes::SPEAKER..=crate::themes::NORDIC_AURORA)
-            .find(|i| crate::themes::theme(*i).gradient == *palette)
-        {
+        if (crate::themes::SPEAKER..=crate::themes::NORDIC_AURORA).contains(&theme_index) {
             crate::waves::render_art(
                 buf,
                 w as f32 / h as f32,
-                index,
+                theme_index,
                 self.waves.sample(audio.1),
                 art,
             );
-        } else if *palette == crate::themes::THEMES[crate::themes::TIDE].gradient {
+        } else if theme_index == crate::themes::TIDE {
             crate::mist::render_tide(buf, w as f32 / h as f32, drift, audio.1);
         } else {
-            self.mist.render(buf, drift, audio.0, palette);
+            self.mist.render(
+                buf,
+                drift,
+                audio.0,
+                &crate::themes::theme(theme_index).gradient,
+            );
         }
         unsafe {
             StretchDIBits(
@@ -628,12 +635,29 @@ pub struct Fullscreen {
     /// Whether forced-word synthesis is available, read once: the painter
     /// consults it every frame the bar is up, and it is a process constant.
     synth_enabled: bool,
-    /// Four gradient stops of that theme: the plasma's palette.
-    palette: [[u8; 3]; 4],
+    /// The bar's labels, refilled in place: no per-frame `Vec<String>`.
+    labels: controls::Labels,
+    /// The control bar's pill brushes and pens, keyed by the colour they were
+    /// made for: the row alternates enabled and disabled pills, so one slot
+    /// per colour would thrash. A handful at most, remade on a theme switch.
+    bar_fills: Vec<(COLORREF, HBRUSH)>,
+    bar_pens: Vec<(COLORREF, HPEN)>,
+    /// The offset pill's backing brush per alpha bucket, so its fade does not
+    /// create and delete a brush every frame.
+    pill_brushes: [Option<HBRUSH>; PILL_ALPHA_STEPS + 1],
     /// Base backdrop and ink of that theme.
     bg_rgb: (u8, u8, u8),
     ink: (u8, u8, u8),
 }
+
+/// Alpha buckets for the offset pill's cached brushes: 1/16 is far below
+/// what the eye resolves on a 300 ms fade.
+const PILL_ALPHA_STEPS: usize = 16;
+
+/// Cap of the bar's per-colour GDI object caches: the row uses at most the
+/// enabled and disabled colour of one theme, so this is never reached in
+/// practice and only bounds a pathological palette.
+const MAX_CACHED_GDI: usize = 8;
 
 impl Fullscreen {
     pub fn new() -> Self {
@@ -679,7 +703,10 @@ impl Fullscreen {
                 theme_key: None,
                 theme_index: 0,
                 synth_enabled: word_synth_enabled(),
-                palette: crate::themes::THEMES[0].gradient,
+                labels: controls::Labels::default(),
+                bar_fills: Vec::new(),
+                bar_pens: Vec::new(),
+                pill_brushes: [None; PILL_ALPHA_STEPS + 1],
                 bg_rgb: BG,
                 ink: INK,
             }
@@ -717,34 +744,128 @@ impl Fullscreen {
         }
         self.theme_key = Some(index);
         self.theme_index = index;
-        self.palette = theme.gradient;
         self.bg_rgb = rgb(theme.base());
         self.ink = rgb(theme.text);
         let (ink, bg) = (rgb(theme.trail()), self.bg_rgb);
         crate::trace(&format!(
             "fullscreen theme index={index} name={} stop0=#{:02x}{:02x}{:02x}",
-            theme.name, self.palette[0][0], self.palette[0][1], self.palette[0][2]
+            theme.name, theme.gradient[0][0], theme.gradient[0][1], theme.gradient[0][2]
         ));
+        // Every cached object was made for the old colours.
+        self.drop_cached_gdi();
         unsafe {
+            // A failed create keeps the previous object: drawing with a null
+            // handle would silently lose the backdrop, and GDI out-of-memory
+            // is far more likely to be transient than the old brush is wrong.
             let brush = CreateSolidBrush(solid(bg));
-            DeleteObject(self.bg);
-            self.bg = brush;
-            let mist = CreateSolidBrush(solid(bg));
-            DeleteObject(self.mist_bg);
-            self.mist_bg = mist;
-            for pen in &self.pens {
-                DeleteObject(*pen);
+            if !brush.is_null() {
+                DeleteObject(self.bg);
+                self.bg = brush;
             }
-            self.pens = (0..TRAIL_PENS)
-                .map(|step| {
-                    CreatePen(
-                        PS_SOLID,
-                        TRAIL_WIDTH as i32,
-                        shade_of(trail_pen_alpha(step), ink, bg),
-                    )
-                })
-                .collect();
+            let mist = CreateSolidBrush(solid(bg));
+            if !mist.is_null() {
+                DeleteObject(self.mist_bg);
+                self.mist_bg = mist;
+            }
+            // All-or-nothing: a partially built pen set would mix old and new
+            // inks, and deleting the old pens while one is still referenced
+            // would be worse than keeping the old set.
+            let mut fresh = Vec::with_capacity(TRAIL_PENS);
+            for step in 0..TRAIL_PENS {
+                let pen = CreatePen(
+                    PS_SOLID,
+                    TRAIL_WIDTH as i32,
+                    shade_of(trail_pen_alpha(step), ink, bg),
+                );
+                if pen.is_null() {
+                    break;
+                }
+                fresh.push(pen);
+            }
+            if fresh.len() == TRAIL_PENS {
+                for pen in self.pens.drain(..) {
+                    DeleteObject(pen);
+                }
+                self.pens = fresh;
+            } else {
+                for pen in fresh {
+                    DeleteObject(pen);
+                }
+            }
         }
+    }
+
+    /// Delete every GDI object cached for the bar and the pill. Called when
+    /// the theme changes (their colours are stale) and when fullscreen closes.
+    fn drop_cached_gdi(&mut self) {
+        unsafe {
+            for (_, brush) in self.bar_fills.drain(..) {
+                DeleteObject(brush);
+            }
+            for (_, pen) in self.bar_pens.drain(..) {
+                DeleteObject(pen);
+            }
+            for slot in &mut self.pill_brushes {
+                if let Some(brush) = slot.take() {
+                    DeleteObject(brush);
+                }
+            }
+        }
+    }
+
+    /// The cached brush for `color`, created once per colour.
+    fn bar_brush(&mut self, color: COLORREF) -> HBRUSH {
+        if let Some((_, brush)) = self.bar_fills.iter().find(|(c, _)| *c == color) {
+            return *brush;
+        }
+        let brush = unsafe { CreateSolidBrush(color) };
+        if brush.is_null() {
+            return ptr::null_mut();
+        }
+        // The bar only ever uses a couple of colours; a cap turns a runaway
+        // palette into one eviction instead of a leak.
+        if self.bar_fills.len() >= MAX_CACHED_GDI {
+            let (_, old) = self.bar_fills.remove(0);
+            unsafe { DeleteObject(old) };
+        }
+        self.bar_fills.push((color, brush));
+        brush
+    }
+
+    /// The cached pen for `color`, created once per colour.
+    fn bar_pen(&mut self, color: COLORREF) -> HPEN {
+        if let Some((_, pen)) = self.bar_pens.iter().find(|(c, _)| *c == color) {
+            return *pen;
+        }
+        let pen = unsafe { CreatePen(PS_SOLID, 1, color) };
+        if pen.is_null() {
+            return ptr::null_mut();
+        }
+        if self.bar_pens.len() >= MAX_CACHED_GDI {
+            let (_, old) = self.bar_pens.remove(0);
+            unsafe { DeleteObject(old) };
+        }
+        self.bar_pens.push((color, pen));
+        pen
+    }
+
+    /// The offset pill's backing brush for an alpha bucket, created on first
+    /// use and reused while the bucket repeats.
+    fn pill_brush(&mut self, alpha: f32) -> HBRUSH {
+        let bucket = ((alpha * 0.85).clamp(0.0, 1.0) * PILL_ALPHA_STEPS as f32).round() as usize;
+        if let Some(brush) = self.pill_brushes[bucket] {
+            return brush;
+        }
+        let color = blended(
+            (0x12, 0x12, 0x18),
+            bucket as f32 / PILL_ALPHA_STEPS as f32,
+            self.bg_rgb,
+        );
+        let brush = unsafe { CreateSolidBrush(color) };
+        if !brush.is_null() {
+            self.pill_brushes[bucket] = Some(brush);
+        }
+        brush
     }
 
     /// The theme's ink at `alpha`, over its backdrop.
@@ -979,15 +1100,19 @@ impl Fullscreen {
         if self.measure(text, px, 400).0 as f32 <= max_w {
             return text.to_string();
         }
+        // Grow one kept prefix and one reused probe: no per-character clone,
+        // so measuring the ellipsis costs no allocation after the first.
         let mut out = String::new();
+        let mut probe = String::new();
         for ch in text.chars() {
-            let mut probe = out.clone();
-            probe.push(ch);
+            out.push(ch);
+            probe.clear();
+            probe.push_str(&out);
             probe.push('…');
             if self.measure(&probe, px, 400).0 as f32 > max_w {
+                out.pop();
                 break;
             }
-            out.push(ch);
         }
         out.push('…');
         out
@@ -1005,28 +1130,34 @@ impl Fullscreen {
         theme_name: &str,
         timing: Option<&str>,
     ) -> Option<controls::Action> {
-        let labels = controls::labels(theme_name, timing);
-        let refs: Vec<(controls::Action, &str)> =
-            labels.iter().map(|(a, s)| (*a, s.as_str())).collect();
+        let mut labels = std::mem::take(&mut self.labels);
+        labels.update(theme_name, timing);
+        let (refs, len) = labels.refs();
         let mut measure = |s: &str, px: i32| self.measure(s, px, 600).0 as f32;
-        let buttons = controls::layout(w, h, &refs, &mut measure);
-        controls::hit(&buttons, x, y)
+        let buttons = controls::layout(w, h, &refs[..len], &mut measure);
+        let hit = controls::hit(&buttons, x, y);
+        self.labels = labels;
+        hit
     }
 
-    /// The control bar: a row of pills, drawn only while it is up. Its brushes
-    /// and pen are created and deleted inside this draw, and its fonts are
+    /// The control bar: a row of pills, drawn only while it is up. Its brush
+    /// and pen are cached until their colour changes, and its fonts are
     /// dropped with the session (`release`).
     fn draw_controls(&mut self, theme: &NamedTheme, mode: RenderMode) {
         let (w, h) = self.size;
         let timing = mode.timing_label();
         let timing_enabled = timing.is_some() && timing_pill_enabled(mode, self.synth_enabled);
-        let labels = controls::labels(theme.name, timing);
-        let refs: Vec<(controls::Action, &str)> =
-            labels.iter().map(|(a, s)| (*a, s.as_str())).collect();
+        // Taken out so the strings can be borrowed while `self` is borrowed
+        // mutably by the GDI calls; put back with its buffers at the end.
+        let mut labels = std::mem::take(&mut self.labels);
+        labels.update(theme.name, timing);
+        let (refs, len) = labels.refs();
         let mut measure = |s: &str, px: i32| self.measure(s, px, 600).0 as f32;
-        let buttons = controls::layout(w, h, &refs, &mut measure);
+        let buttons = controls::layout(w, h, &refs[..len], &mut measure);
         let px = controls::font_px(h) as f32;
-        for ((action, text), (_, rect)) in labels.iter().zip(buttons) {
+        for index in 0..len {
+            let (action, text) = refs[index];
+            let (_, rect) = buttons[index];
             // The same gate the click path consults: a pill with nothing to
             // switch is drawn greyed in its slot, never hidden or moved, so
             // the row never reflows.
@@ -1044,9 +1175,9 @@ impl Fullscreen {
                     blended(rgb(theme.hud_text), 0.35, self.bg_rgb),
                 )
             };
+            let brush = self.bar_brush(fill);
+            let pen = self.bar_pen(border);
             unsafe {
-                let brush = CreateSolidBrush(fill);
-                let pen = CreatePen(PS_SOLID, 1, border);
                 let prev_brush = SelectObject(self.dc, brush);
                 let prev_pen = SelectObject(self.dc, pen);
                 RoundRect(
@@ -1060,11 +1191,10 @@ impl Fullscreen {
                 );
                 SelectObject(self.dc, prev_brush);
                 SelectObject(self.dc, prev_pen);
-                DeleteObject(brush);
-                DeleteObject(pen);
             }
             self.draw(text, rect.mid_x(), rect.mid_y(), px, 600, ink, true);
         }
+        self.labels = labels;
     }
 
     /// Free the back buffer. Called when fullscreen closes: the surface is
@@ -1082,6 +1212,8 @@ impl Fullscreen {
         self.ripple_amp = 0.0;
         self.drift = 0.0;
         self.last_paint = None;
+        // The bar and pill objects belong to the open session too.
+        self.drop_cached_gdi();
         // Fonts belong to the session too: the bar's labels create them while
         // it is open, and Esc gives every GDI handle back.
         unsafe {
@@ -1288,16 +1420,16 @@ impl Fullscreen {
                 let ph = th + pad_y * 2;
                 let x = (w - pw) / 2;
                 let top = h - 30 - chrome as i32 - 26 - ph - lift as i32;
+                // The backing fades with the pill, so its brush is cached per
+                // alpha bucket instead of being created and deleted per frame.
+                let brush = self.pill_brush(alpha);
                 unsafe {
-                    let brush =
-                        CreateSolidBrush(blended((0x12, 0x12, 0x18), alpha * 0.85, self.bg_rgb));
                     let pen = GetStockObject(NULL_PEN);
                     let prev_brush = SelectObject(self.dc, brush);
                     let prev_pen = SelectObject(self.dc, pen);
                     RoundRect(self.dc, x, top, x + pw, top + ph, ph, ph);
                     SelectObject(self.dc, prev_brush);
                     SelectObject(self.dc, prev_pen);
-                    DeleteObject(brush);
                 }
                 self.draw(
                     text,
@@ -1367,7 +1499,7 @@ impl Fullscreen {
             h,
             self.drift,
             (ripple, levels),
-            &self.palette,
+            self.theme_index,
             art,
         )
     }
@@ -1399,6 +1531,7 @@ impl Fullscreen {
 
 impl Drop for Fullscreen {
     fn drop(&mut self) {
+        self.drop_cached_gdi();
         unsafe {
             SelectObject(self.dc, GetStockObject(BLACK_PEN));
             for pen in &self.pens {

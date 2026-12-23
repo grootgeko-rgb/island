@@ -135,9 +135,6 @@ impl RenderMode {
 
     /// The approximate-timing marker for the renderer to draw beside the
     /// lyrics, outside the measured text. `None` when the timing is exact.
-    // Wired by the renderer (workers 3A/3B); until then the binary has no
-    // non-test caller.
-    #[allow(dead_code)]
     pub fn status(self) -> Option<&'static str> {
         if self.approximate() {
             Some("≈")

@@ -2,6 +2,11 @@
 // buffer, two octaves of domain warp around a bass ripple, and a four-stop
 // palette gradient with a specular peak and a darkened centre so the lyric
 // text keeps its contrast.
+//
+// Every named theme is its own pixel-shader entry point (PSRiso ... PSAurora)
+// over these shared helpers. The old single PSMain dispatched on flags.w, which
+// made one shader carry the register pressure of all twelve looks; with one
+// entry per theme the compiler only sees the code a theme actually runs.
 
 cbuffer Params : register(b0)
 {
@@ -10,7 +15,10 @@ cbuffer Params : register(b0)
     float4 stop2;
     float4 stop3;
     float4 motion; // x drift (rad), y ripple phase, z bass amp, w aspect
-    float4 flags;  // x reduced motion, y centre darkening, z cover art present, w named theme
+    // x reduced motion, z cover art present. y is unused (it used to be centre
+    // darkening) and w carries the theme index for the Rust-side entry-point
+    // dispatch: both stay in the layout so the Rust buffer keeps this packing.
+    float4 flags;
     float4 pools[6]; // xy centre, z radius, w audio envelope
     float4 bands; // legacy 3-band view: bass, mid, treble and impulse
     float4 wave; // legacy: time, phase, dominant band and orientation
@@ -716,27 +724,29 @@ float3 themePaintedClouds(float2 q, float t)
 }
 
 /* ---------------- THEME 11: ALBUM ART · LIQUID PRISM ---------------------- */
-// Stub: the preview samples the live cover through u_art, but the D3D11
-// presenter has no cover texture yet (art.rs decodes SMTC thumbnails for the
-// GDI island only). This keeps the liquid glass and orbiting orbs, tinted from
-// the four stops, so the theme index stays stable until a cover SRV is wired.
 // The live cover: t0 is the current track's texture (or a 1x1 fallback when
 // flags.z says there is none). Rows arrive top-down from the decoder while the
-// preview's uv space is y-up, so v is flipped once here - and every blur
-// offset with it.
+// preview's uv space is y-up, so v is flipped once here, in sampleArt.
 Texture2D artTex : register(t0);
 SamplerState artSamp : register(s0);
 
+float3 sampleArt(float2 uv)
+{
+    return artTex.Sample(artSamp, float2(uv.x, 1.0 - uv.y)).rgb;
+}
+
+// A cheap blur of the cover: five bilinear taps (the centre plus the four
+// diagonals at the blur radius) instead of the old nine-tap ring. The orbs
+// below take a single tap, so one album-art pixel costs at most 14 texture
+// fetches (5 + 5 for the two refracted layers, 4 for the quadrant orbs).
 float3 sampleBlurredArt(float2 uv, float blurR)
 {
-    float2 auv = float2(uv.x, 1.0 - uv.y);
-    float3 acc = artTex.Sample(artSamp, auv).rgb * 0.20;
-    [unroll] for (int i = 0; i < 8; i++)
-    {
-        float a = float(i) * 0.78539816;
-        float2 off = float2(cos(a), sin(a)) * blurR;
-        acc += artTex.Sample(artSamp, auv + float2(off.x, -off.y)).rgb * 0.10;
-    }
+    float o = blurR * 0.70710678;
+    float3 acc = sampleArt(uv) * 0.20;
+    acc += sampleArt(uv + float2( o,  o)) * 0.20;
+    acc += sampleArt(uv + float2(-o,  o)) * 0.20;
+    acc += sampleArt(uv + float2( o, -o)) * 0.20;
+    acc += sampleArt(uv + float2(-o, -o)) * 0.20;
     return acc;
 }
 
@@ -814,8 +824,10 @@ float3 themeAlbumArt(float2 q, float t)
             0.5 + 0.28 * cos(fk * 1.5708 + t * 0.045),
             0.5 + 0.28 * sin(fk * 1.5708 - t * 0.038)
         );
+        // One tap: the orb is a soft aura, so the blur below would be
+        // invisible while costing eight more fetches per orb.
         float3 orbCol = hasArt
-            ? sampleBlurredArt(sampleSpot, 0.16)
+            ? sampleArt(sampleSpot)
             : lerp(stop2.rgb, stop3.rgb, 0.5 + 0.5 * sin(fk * 1.5708 + t * 0.045));
         float om = (orbCol.r + orbCol.g + orbCol.b) / 3.0;
         orbCol = max(lerp(om.xxx, orbCol, 1.65), 0.0);
@@ -926,94 +938,198 @@ float3 themeAurora(float2 q, float t)
     return col;
 }
 
-float4 PSMain(VSOut i) : SV_Target
+// ---------------------------------------------------------------------------
+// Shared per-pixel setup and post.
+// ---------------------------------------------------------------------------
+
+// What every entry point derives first: the reduced-motion flag, the
+// animation time (zero under reduced motion) and the centred, aspect-corrected
+// coordinate the looks draw in.
+struct Ctx
 {
-    bool reduced = flags.x > 0.5;
-    float t = reduced ? 0.0 : motion.x;
-    float2 q = (i.uv - 0.5) * float2(motion.w, 1.0);
-    if (flags.w > 4.5) {
-        // The preview's post, shared by all seven looks: ACES, a 0.85 ceiling,
-        // the centre reading-band mask and screen-space grain.
-        if (reduced) return float4(stop0.rgb, 1);
-        float2 nq = float2(q.x, -q.y); // preview space: +y up, D3D uv is top-down
-        float3 col;
-        float3 darkFloor = stop0.rgb;
-        if (flags.w < 5.5)       col = themeAscii(nq, wave.x);
-        else if (flags.w < 6.5)  col = themePrismaticSilk(nq, wave.x);
-        else if (flags.w < 7.5)  col = themeCaesarSilk(nq, wave.x);
-        else if (flags.w < 8.5)  col = themePaintedClouds(nq, wave.x);
-        else if (flags.w < 9.5)  { col = themeAlbumArt(nq, wave.x); darkFloor = col * 0.38; }
-        else if (flags.w < 10.5) col = themeLanternMist(nq, wave.x);
-        else                    col = themeAurora(nq, wave.x);
-        col = (col * (2.51 * col + 0.03)) / (col * (2.43 * col + 0.59) + 0.14);
-        col = clamp(col, 0.0, 0.85);
-        float mask = smoothstep(0.025, 0.21, abs(q.y));
-        float3 outCol = lerp(darkFloor, col, 0.24 + 0.76 * mask);
-        float grain = frac(52.982 * frac(dot(floor(i.pos.xy), float2(0.06711056, 0.00583715)))) - 0.5;
-        outCol += grain * 0.022;
-        return float4(clamp(outCol, 0.0, 1.0), 1);
-    }
-    if (flags.w > 2.5) {
-        if (reduced) return float4(stop0.rgb,1);
-        float grain=frac(52.982*frac(dot(floor(i.pos.xy),float2(0.06711056,0.00583715))))-0.5;
-        if (flags.w >= 3.5 && flags.w < 4.5) {
-            // Smoke Ring keeps its post: filmic curve, 0.82
-            // ceiling, centre reading-band mask and grain.
-            float3 ring=smokeRing(float2(q.x/min(1.48,motion.w),q.y));
-            ring=(ring*(2.51*ring+0.03))/(ring*(2.43*ring+0.59)+0.14);
-            ring=clamp(ring,0.0,0.82);
-            float mask=smoothstep(0.025,0.21,abs(q.y));
-            return float4(saturate(lerp(stop0.rgb,ring,0.24+0.76*mask)+grain*0.022),1);
-        }
-        float3 rgb = speaker(2*q);
-        float mask=smoothstep(0.025,0.22,abs(q.y));
-        return float4(saturate(lerp(stop0.rgb,rgb,0.22+0.78*mask)+grain*0.025),1);
-    }
-    if (flags.w > 1.5) {
-        if (reduced) return float4(stop0.rgb,1);
-        return float4(saturate(tide(q,t)),1);
-    }
-    float2 uv_warped = reduced
-        ? q
-        : q + flow_warp(q, t) + radial_bass_surge(q, motion.y, motion.z);
+    bool reduced;
+    float t;
+    float2 q;
+};
+
+Ctx context(VSOut i)
+{
+    Ctx c;
+    c.reduced = flags.x > 0.5;
+    c.t = c.reduced ? 0.0 : motion.x;
+    c.q = (i.uv - 0.5) * float2(motion.w, 1.0);
+    return c;
+}
+
+// The preview's y-up space: +y up while D3D's uv is top-down.
+float2 preview_q(Ctx c)
+{
+    return float2(c.q.x, -c.q.y);
+}
+
+float grain_at(float2 pos)
+{
+    return frac(52.982 * frac(dot(floor(pos), float2(0.06711056, 0.00583715)))) - 0.5;
+}
+
+// The preview themes' shared post: ACES, the 0.85 ceiling, the centre
+// reading-band mask and screen-space grain.
+float4 preview_out(VSOut i, float2 q, float3 col, float3 darkFloor)
+{
+    col = (col * (2.51 * col + 0.03)) / (col * (2.43 * col + 0.59) + 0.14);
+    col = clamp(col, 0.0, 0.85);
+    float mask = smoothstep(0.025, 0.21, abs(q.y));
+    float3 outCol = lerp(darkFloor, col, 0.24 + 0.76 * mask);
+    outCol += grain_at(i.pos.xy) * 0.022;
+    return float4(clamp(outCol, 0.0, 1.0), 1);
+}
+
+// ---------------------------------------------------------------------------
+// Per-theme entry points, in THEMES order (themes.rs).
+// ---------------------------------------------------------------------------
+
+/* 0: Blurry · Riso Halftone */
+float4 PSRiso(VSOut i) : SV_Target
+{
+    Ctx c = context(i);
+    float2 uv_warped = c.reduced
+        ? c.q
+        : c.q + flow_warp(c.q, c.t) + radial_bass_surge(c.q, motion.y, motion.z);
     float n = 0.48
-        + 0.25 * sin(3.0 * uv_warped.x + t) * cos(4.0 * uv_warped.y - t)
-        + 0.21 * cos(2.0 * uv_warped.x + 4.0 * uv_warped.y + t)
-        + 0.08 * sin(5.0 * uv_warped.x - 3.0 * uv_warped.y - t);
-    // Protect the reading band across the whole lyric, including long lines.
-    float2 p = uv_warped;
-    float rim = smoothstep(0.07, 0.47, abs(q.y));
-    float pulse = reduced ? 0.0 : motion.z * (1.0 - motion.y);
+        + 0.25 * sin(3.0 * uv_warped.x + c.t) * cos(4.0 * uv_warped.y - c.t)
+        + 0.21 * cos(2.0 * uv_warped.x + 4.0 * uv_warped.y + c.t)
+        + 0.08 * sin(5.0 * uv_warped.x - 3.0 * uv_warped.y - c.t);
+    float rim = smoothstep(0.07, 0.47, abs(c.q.y));
+    float pulse = c.reduced ? 0.0 : motion.z * (1.0 - motion.y);
     float2 px = floor(i.pos.xy);
-    float noise = frac(52.982 * frac(dot(px, float2(0.06711056, 0.00583715)))) - 0.5;
-    float3 col;
-    if (flags.w < 0.5)
-    {
-        // Riso. A diagonal screen printed over a soft two-ink wash.
-        float2 cell = frac(float2(px.x+px.y, px.y-px.x)/12.0) - 0.5;
-        float wave = saturate(n + pulse*0.20);
-        float radius = 0.12 + 0.34*wave;
-        float dots = 1.0 - smoothstep(radius-0.055,radius+0.055,length(cell));
-        float3 pigment = gradient(0.66*smoothstep(0.28,0.82,wave));
-        col = lerp(stop3.rgb, pigment, (0.17+0.76*dots)*(0.20+0.80*rim)) + noise*0.028;
-    }
-    else
-    {
-        // Night. Fixed 5x7 glyphs scaled to 10x14 pixels, animated luminance.
-        float2 cell = floor(px/float2(12,16));
-        float2 uv = (cell*float2(12,16)+float2(6,8))*float2(ddx(i.uv.x),ddy(i.uv.y));
-        float2 s = (uv-0.5)*float2(motion.w,1.0);
-        if (!reduced) s += radial_bass_surge(s,motion.y,motion.z);
-        float band = s.y + 0.27*sin(3.7*s.x+t) + 0.15*cos(6.0*s.x-t);
-        float lum = saturate(0.17+0.77*exp(-32.0*band*band)+pulse*0.23);
-        float2 g = floor((px-cell*float2(12,16))*0.5);
-        float2 d = abs(g-float2(2,3));
-        bool glyph = lum < 0.31 ? (d.x==0 && g.y==5) :
-                     lum < 0.48 ? (d.x==0 && d.y==2) :
-                     lum < 0.65 ? (d.x+d.y<=2 && min(d.x,d.y)==0) :
-                     lum < 0.81 ? (d.x==d.y) : (d.x==1 || d.y==1);
-        float mask = (glyph && g.x<5 && g.y<7) ? 1.0 : 0.0;
-        col = lerp(stop0.rgb, gradient(lum), (0.09+0.85*mask)*(0.21+0.79*rim));
-    }
+    float noise = grain_at(px);
+    // A diagonal screen printed over a soft two-ink wash.
+    float2 cell = frac(float2(px.x + px.y, px.y - px.x) / 12.0) - 0.5;
+    float wave = saturate(n + pulse * 0.20);
+    float radius = 0.12 + 0.34 * wave;
+    float dots = 1.0 - smoothstep(radius - 0.055, radius + 0.055, length(cell));
+    float3 pigment = gradient(0.66 * smoothstep(0.28, 0.82, wave));
+    float3 col = lerp(stop3.rgb, pigment, (0.17 + 0.76 * dots) * (0.20 + 0.80 * rim)) + noise * 0.028;
     return float4(saturate(col), 1.0);
+}
+
+/* 1: ASCII · Night */
+float4 PSNight(VSOut i) : SV_Target
+{
+    Ctx c = context(i);
+    float2 px = floor(i.pos.xy);
+    float rim = smoothstep(0.07, 0.47, abs(c.q.y));
+    float pulse = c.reduced ? 0.0 : motion.z * (1.0 - motion.y);
+    // Fixed 5x7 glyphs scaled to 10x14 pixels, animated luminance.
+    float2 cell = floor(px / float2(12, 16));
+    float2 uv = (cell * float2(12, 16) + float2(6, 8)) * float2(ddx(i.uv.x), ddy(i.uv.y));
+    float2 s = (uv - 0.5) * float2(motion.w, 1.0);
+    if (!c.reduced) s += radial_bass_surge(s, motion.y, motion.z);
+    float band = s.y + 0.27 * sin(3.7 * s.x + c.t) + 0.15 * cos(6.0 * s.x - c.t);
+    float lum = saturate(0.17 + 0.77 * exp(-32.0 * band * band) + pulse * 0.23);
+    float2 g = floor((px - cell * float2(12, 16)) * 0.5);
+    float2 d = abs(g - float2(2, 3));
+    bool glyph = lum < 0.31 ? (d.x == 0 && g.y == 5) :
+                 lum < 0.48 ? (d.x == 0 && d.y == 2) :
+                 lum < 0.65 ? (d.x + d.y <= 2 && min(d.x, d.y) == 0) :
+                 lum < 0.81 ? (d.x == d.y) : (d.x == 1 || d.y == 1);
+    float mask = (glyph && g.x < 5 && g.y < 7) ? 1.0 : 0.0;
+    float3 col = lerp(stop0.rgb, gradient(lum), (0.09 + 0.85 * mask) * (0.21 + 0.79 * rim));
+    return float4(saturate(col), 1.0);
+}
+
+/* 2: Tide · Liquid Beats */
+float4 PSTide(VSOut i) : SV_Target
+{
+    Ctx c = context(i);
+    if (c.reduced) return float4(stop0.rgb, 1);
+    return float4(saturate(tide(c.q, c.t)), 1);
+}
+
+/* 3: Speaker Liquid */
+float4 PSSpeaker(VSOut i) : SV_Target
+{
+    Ctx c = context(i);
+    if (c.reduced) return float4(stop0.rgb, 1);
+    float3 rgb = speaker(2 * c.q);
+    float mask = smoothstep(0.025, 0.22, abs(c.q.y));
+    return float4(saturate(lerp(stop0.rgb, rgb, 0.22 + 0.78 * mask) + grain_at(i.pos.xy) * 0.025), 1);
+}
+
+/* 4: Smoke Ring */
+float4 PSSmoke(VSOut i) : SV_Target
+{
+    Ctx c = context(i);
+    if (c.reduced) return float4(stop0.rgb, 1);
+    // Smoke Ring keeps its post: filmic curve, 0.82 ceiling, centre
+    // reading-band mask and grain.
+    float3 ring = smokeRing(float2(c.q.x / min(1.48, motion.w), c.q.y));
+    ring = (ring * (2.51 * ring + 0.03)) / (ring * (2.43 * ring + 0.59) + 0.14);
+    ring = clamp(ring, 0.0, 0.82);
+    float mask = smoothstep(0.025, 0.21, abs(c.q.y));
+    return float4(saturate(lerp(stop0.rgb, ring, 0.24 + 0.76 * mask) + grain_at(i.pos.xy) * 0.022), 1);
+}
+
+/* 5: Chromatic ASCII · Velvet Horizon */
+float4 PSHorizon(VSOut i) : SV_Target
+{
+    Ctx c = context(i);
+    if (c.reduced) return float4(stop0.rgb, 1);
+    float3 col = themeAscii(preview_q(c), wave.x);
+    return preview_out(i, c.q, col, stop0.rgb);
+}
+
+/* 6: Prismatic Silk */
+float4 PSPrismaticSilk(VSOut i) : SV_Target
+{
+    Ctx c = context(i);
+    if (c.reduced) return float4(stop0.rgb, 1);
+    float3 col = themePrismaticSilk(preview_q(c), wave.x);
+    return preview_out(i, c.q, col, stop0.rgb);
+}
+
+/* 7: Caesar Burgundy Silk */
+float4 PSCaesarSilk(VSOut i) : SV_Target
+{
+    Ctx c = context(i);
+    if (c.reduced) return float4(stop0.rgb, 1);
+    float3 col = themeCaesarSilk(preview_q(c), wave.x);
+    return preview_out(i, c.q, col, stop0.rgb);
+}
+
+/* 8: Painted Sky · Starlight Clouds */
+float4 PSPaintedClouds(VSOut i) : SV_Target
+{
+    Ctx c = context(i);
+    if (c.reduced) return float4(stop0.rgb, 1);
+    float3 col = themePaintedClouds(preview_q(c), wave.x);
+    return preview_out(i, c.q, col, stop0.rgb);
+}
+
+/* 9: Album Art · Liquid Prism */
+float4 PSAlbumArt(VSOut i) : SV_Target
+{
+    Ctx c = context(i);
+    if (c.reduced) return float4(stop0.rgb, 1);
+    float3 col = themeAlbumArt(preview_q(c), wave.x);
+    // The album look keeps its own darker floor under the reading band.
+    return preview_out(i, c.q, col, col * 0.38);
+}
+
+/* 10: Drifting Lantern Mist */
+float4 PSLanternMist(VSOut i) : SV_Target
+{
+    Ctx c = context(i);
+    if (c.reduced) return float4(stop0.rgb, 1);
+    float3 col = themeLanternMist(preview_q(c), wave.x);
+    return preview_out(i, c.q, col, stop0.rgb);
+}
+
+/* 11: Nordic Aurora Veil */
+float4 PSAurora(VSOut i) : SV_Target
+{
+    Ctx c = context(i);
+    if (c.reduced) return float4(stop0.rgb, 1);
+    float3 col = themeAurora(preview_q(c), wave.x);
+    return preview_out(i, c.q, col, stop0.rgb);
 }

@@ -80,16 +80,67 @@ impl Action {
     }
 }
 
+/// The most labels a bar ever shows: theme, timing, hide.
+pub const MAX_LABELS: usize = 3;
+
 /// The bar's labels for one document, left to right: the named theme, the
 /// timing choice when there is one (word-timed documents have none), and the
 /// hide toggle.
-pub fn labels(theme_name: &str, timing: Option<&str>) -> Vec<(Action, String)> {
-    let mut out = vec![(Action::CycleTheme, format!("Theme: {theme_name}"))];
-    if let Some(timing) = timing {
-        out.push((Action::ToggleTiming, timing.to_string()));
+///
+/// Reused across frames: `update` clears each `String` instead of rebuilding
+/// the list, so a steady bar allocates nothing after its first paint. Both the
+/// GDI painter and the D3D renderer keep one of these.
+pub struct Labels {
+    actions: [Action; MAX_LABELS],
+    texts: [String; MAX_LABELS],
+    len: usize,
+}
+
+impl Default for Labels {
+    fn default() -> Self {
+        Self {
+            actions: [Action::CycleTheme; MAX_LABELS],
+            texts: Default::default(),
+            len: 0,
+        }
     }
-    out.push((Action::ToggleHidden, "Hide (H)".to_string()));
-    out
+}
+
+impl Labels {
+    fn push(&mut self, action: Action, text: &str) -> &mut String {
+        let index = self.len;
+        let slot = &mut self.texts[index];
+        slot.clear();
+        slot.push_str(text);
+        self.actions[index] = action;
+        self.len += 1;
+        slot
+    }
+
+    /// Refill for one document.
+    pub fn update(&mut self, theme_name: &str, timing: Option<&str>) {
+        self.len = 0;
+        self.push(Action::CycleTheme, "Theme: ")
+            .push_str(theme_name);
+        if let Some(timing) = timing {
+            self.push(Action::ToggleTiming, timing);
+        }
+        self.push(Action::ToggleHidden, "Hide (H)");
+    }
+
+    fn get(&self, index: usize) -> (Action, &str) {
+        (self.actions[index], self.texts[index].as_str())
+    }
+
+    /// The labels as the borrowed pairs `layout` takes, on the stack: the
+    /// returned array is valid for `len` entries.
+    pub fn refs(&self) -> ([(Action, &str); MAX_LABELS], usize) {
+        let mut out = [(Action::CycleTheme, ""); MAX_LABELS];
+        for (slot, index) in out.iter_mut().zip(0..self.len) {
+            *slot = self.get(index);
+        }
+        (out, self.len)
+    }
 }
 
 /// Bar type size for a screen height: one step below the chrome line so the
@@ -169,7 +220,7 @@ mod tests {
     }
 
     const LABELS: [(Action, &str); 3] = [
-        (Action::CycleTheme, "Theme: Mist · Lilac Orbs"),
+        (Action::CycleTheme, "Theme: Prismatic Silk"),
         (Action::ToggleTiming, "Timing: Forced words"),
         (Action::ToggleHidden, "Hide (H)"),
     ];
@@ -294,18 +345,23 @@ mod tests {
 
     #[test]
     fn labels_follow_the_theme_and_the_timing_choice() {
-        let both = labels("ASCII · Night", Some("Timing: Line"));
+        let mut labels = Labels::default();
+        labels.update("ASCII · Night", Some("Timing: Line"));
+        let (both, len) = labels.refs();
         assert_eq!(
-            both,
+            both[..len],
             [
-                (Action::CycleTheme, "Theme: ASCII · Night".to_string()),
-                (Action::ToggleTiming, "Timing: Line".to_string()),
-                (Action::ToggleHidden, "Hide (H)".to_string()),
+                (Action::CycleTheme, "Theme: ASCII · Night"),
+                (Action::ToggleTiming, "Timing: Line"),
+                (Action::ToggleHidden, "Hide (H)"),
             ]
         );
-        let word = labels("Mist · Lilac Orbs", None);
-        assert_eq!(word.len(), 2, "no timing choice for word-timed lyrics");
-        assert_eq!(word[0].1, "Theme: Mist · Lilac Orbs");
+        labels.update("Nordic Aurora Veil", None);
+        let (word, len) = labels.refs();
+        assert_eq!(len, 2, "no timing choice for word-timed lyrics");
+        assert_eq!(word[0].1, "Theme: Nordic Aurora Veil");
         assert_eq!(word[1].0, Action::ToggleHidden);
+        // A second update reuses the buffers instead of growing the list.
+        assert_eq!(len, 2);
     }
 }
